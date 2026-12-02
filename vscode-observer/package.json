@@ -1,0 +1,120 @@
+{
+  "name": "jimi-companion",
+  "displayName": "基米 · 编程搭档",
+  "description": "在状态栏显示模型角色，按需把选区或断点现场送入 VS Code Chat 草稿。",
+  "version": "0.1.0",
+  "publisher": "jimi-observer",
+  "private": true,
+  "engines": {
+    "vscode": "^1.135.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./src/extension.cjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "icon": "widget/codex.png",
+  "contributes": {
+    "commands": [
+      {
+        "command": "jimi.menu",
+        "category": "基米",
+        "title": "打开角色菜单"
+      },
+      {
+        "command": "jimi.ask",
+        "category": "基米",
+        "title": "问基米"
+      },
+      {
+        "command": "jimi.pickModel",
+        "category": "基米",
+        "title": "选择模型"
+      },
+      {
+        "command": "jimi.openOverview",
+        "category": "基米",
+        "title": "打开桌面用量观察台"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "jimi.ask",
+          "when": "editorTextFocus && !isInEmbeddedEditor",
+          "group": "z_commands@90"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "jimi.openOverview",
+          "when": "isWindows"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "基米",
+      "properties": {
+        "jimi.showCompanion": {
+          "type": "boolean",
+          "default": true,
+          "description": "在右下角状态栏显示角色。隐藏后仍可用命令面板或编辑器右键提问。"
+        }
+      }
+    },
+    "icons": {
+      "jimi-companion-codex": {
+        "description": "Codex 白龙娘",
+        "default": {
+          "fontPath": "./widget/characters.woff",
+          "fontCharacter": ""
+        }
+      },
+      "jimi-companion-claude": {
+        "description": "Claude 大小姐",
+        "default": {
+          "fontPath": "./widget/characters.woff",
+          "fontCharacter": ""
+        }
+      },
+      "jimi-companion-gemini": {
+        "description": "Gemini 猫娘",
+        "default": {
+          "fontPath": "./widget/characters.woff",
+          "fontCharacter": ""
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "vscode:prepublish": "node scripts/prepare.cjs",
+    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out jimi-companion.vsix"
+  },
+  "files": [
+    "src/*.cjs",
+    "characters/*/dialogue.js",
+    "widget/characters.woff",
+    "widget/*.png",
+    "README.md",
+    "LICENSE",
+    "NOTICES.md",
+    "LICENSES/*.txt"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DeerNeverStop/jimi-observer.git",
+    "directory": "vscode-observer"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

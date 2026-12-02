@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+node_modules/
+*.vsix
+*.zip
+*.asar*
+*.log
+.env
+.env.*
+*.key
+runtime.json
+runtime_server.json
+server_info.json
+diagnostics_cache.json
+undefined/
+~$*

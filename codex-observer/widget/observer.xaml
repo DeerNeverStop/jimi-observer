@@ -1,0 +1,46 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Codex 观察台挂件" WindowStyle="None" ResizeMode="NoResize"
+        Width="254" Height="286" SizeToContent="Manual" AllowsTransparency="True"
+        Background="Transparent" ShowInTaskbar="False" ShowActivated="False" Focusable="False"
+        UseLayoutRounding="True" FontFamily="Microsoft YaHei UI, Segoe UI">
+    <Grid>
+        <Grid x:Name="Bubble" Visibility="Collapsed" HorizontalAlignment="Right"
+              VerticalAlignment="Bottom" Margin="0,0,12,112" Width="222" Height="152"
+              RenderTransformOrigin=".76,.96">
+            <Canvas x:Name="BubbleArt" IsHitTestVisible="False" RenderTransformOrigin=".5,.5">
+                <Canvas.Effect><DropShadowEffect BlurRadius="20" ShadowDepth="8" Direction="270" Color="#0F172A" Opacity=".22"/></Canvas.Effect>
+                <Ellipse Canvas.Left="8" Canvas.Top="6" Width="206" Height="102" Fill="#F5FFFFFF" Stroke="#293978" StrokeThickness="2"/>
+                <Ellipse Canvas.Left="138.2" Canvas.Top="107.7" Width="23.6" Height="16.6" Fill="#F5FFFFFF" Stroke="#293978" StrokeThickness="1.6"/>
+                <Ellipse Canvas.Left="160.25" Canvas.Top="128.25" Width="15.5" Height="11.5" Fill="#F5FFFFFF" Stroke="#293978" StrokeThickness="1.5"/>
+            </Canvas>
+            <Ellipse x:Name="BubbleHit" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="17.76,7.6,0,0"
+                     Width="186.48" Height="98.8" Fill="Transparent" Cursor="Hand"/>
+            <Grid x:Name="BubbleBody" IsHitTestVisible="False" Height="102" VerticalAlignment="Top" Margin="0,6,0,6">
+              <StackPanel Width="158" VerticalAlignment="Center" HorizontalAlignment="Center">
+                  <TextBlock x:Name="SpeechText" TextWrapping="Wrap" TextAlignment="Center" FontWeight="ExtraBold"
+                             FontSize="13" LineHeight="17.55" LineStackingStrategy="BlockLineHeight" Foreground="#33418C"/>
+                  <TextBlock x:Name="ModelText" Visibility="Collapsed" TextAlignment="Center" FontSize="11" Foreground="#3B4B8C" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock x:Name="ContextText" Visibility="Collapsed" TextAlignment="Center" TextWrapping="Wrap" FontSize="10" Foreground="#5B6B88"/>
+              </StackPanel>
+            </Grid>
+        </Grid>
+        <Grid x:Name="Portrait" HorizontalAlignment="Right" VerticalAlignment="Bottom" Background="Transparent" Cursor="Hand">
+            <Image x:Name="Sprite" Width="116" Height="116" Stretch="Uniform"
+                   RenderOptions.BitmapScalingMode="HighQuality"/>
+            <Border VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="0,0,0,8"
+                    Background="#F1243035" CornerRadius="8" Padding="7,3" IsHitTestVisible="False">
+                <StackPanel Orientation="Horizontal">
+                    <Ellipse x:Name="Lamp" Width="6" Height="6" Fill="#98DBBE" Margin="0,0,4,0"/>
+                    <TextBlock x:Name="StateText" Text="待机" FontSize="10" Foreground="#FFF1FBF6"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+        <Canvas x:Name="Particles" IsHitTestVisible="False" ClipToBounds="True"/>
+        <Border x:Name="Tab" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                Margin="0,0,0,8" CornerRadius="9,0,0,9" Padding="8,6" Background="#EE293A36" Cursor="Hand"
+                ToolTip="展开 Codex 挂件">
+            <TextBlock Text="&gt;_" FontFamily="Consolas" FontSize="14" FontWeight="Bold" Foreground="#FFA8EACE"/>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Claude 娘观察台 · MCP App</title>
+<style>
+  :root {
+    --bg: var(--color-background-primary, #FAF6F1);
+    --card: var(--color-background-secondary, #FFFFFF);
+    --soft: var(--color-background-tertiary, #F4EBE2);
+    --text: var(--color-text-primary, #2C211B);
+    --muted: var(--color-text-secondary, #7A6355);
+    --border: var(--color-border-primary, rgba(168, 102, 66, 0.2));
+    --accent: #D97757;
+    --accent-soft: rgba(217, 119, 87, 0.15);
+    --amber: #D99038;
+    --green: #3A9666;
+    --hm0: rgba(154, 92, 56, 0.11);
+    --hm1: #F7D7C4;
+    --hm2: #EEAE8B;
+    --hm3: #DF8158;
+    --hm4: #B8522E;
+  }
+  [data-theme="dark"] {
+    --hm0: rgba(232, 165, 130, 0.12);
+    --hm1: #543326;
+    --hm2: #844830;
+    --hm3: #B96342;
+    --hm4: #E88B67;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font-sans, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif);
+    font-size: 13px; line-height: 1.45;
+  }
+  .shell {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px 16px; max-width: 760px; margin: 0 auto;
+  }
+  .hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand img { width: 42px; height: 42px; object-fit: contain; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 800; }
+  .brand .sub { font-size: 11.5px; color: var(--muted); }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tab {
+    border: 1px solid var(--border); background: var(--soft); color: var(--text);
+    border-radius: 999px; padding: 4px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: var(--accent); color: #fff; border-color: transparent; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .stat { background: var(--soft); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+  .stat-k { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .stat-v { font-size: 20px; font-weight: 800; margin-top: 2px; }
+  .stat-s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .bar { height: 6px; background: rgba(154, 92, 56, 0.14); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--amber)); border-radius: 99px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .row:last-child { border-bottom: none; }
+  .hm-wrap { overflow-x: auto; padding: 4px 0 6px; }
+  .hm { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 11px); gap: 3px; width: max-content; }
+  .hm-c { width: 11px; height: 11px; border-radius: 2px; background: var(--hm0); }
+  .hm-c.l1 { background: var(--hm1); }
+  .hm-c.l2 { background: var(--hm2); }
+  .hm-c.l3 { background: var(--hm3); }
+  .hm-c.l4 { background: var(--hm4); }
+  pre {
+    background: var(--soft); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+    max-height: 280px; overflow: auto; margin: 0;
+  }
+  .btn {
+    border: 1px solid var(--border); background: var(--accent); color: #fff;
+    border-radius: 8px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hdr">
+    <div class="brand">
+      <img src="__LOGO_DATA_URI__" alt="Claude 娘" />
+      <div>
+        <h1>Claude 娘观察台</h1>
+        <div class="sub" id="subLine">等待接收观测数据…</div>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-view="status">实时状态</button>
+      <button class="tab" data-view="daily">18周热力图</button>
+      <button class="tab" data-view="breakdown">上下文拆解</button>
+      <button class="tab" data-view="handoff">交接提示词</button>
+    </div>
+  </div>
+  <div id="contentArea">正在加载 Claude 娘实时遥测…</div>
+</div>
+
+<script>
+(() => {
+  let reqId = 1;
+  const pending = new Map();
+  let currentView = 'status';
+
+  function fmtTok(n) {
+    const v = Number(n) || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+    return String(Math.round(v));
+  }
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function postRpc(msg) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, '*');
+    }
+  }
+  function callHost(method, params = {}) {
+    const id = reqId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      postRpc({ jsonrpc: '2.0', id, method, params });
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error('timeout'));
+        }
+      }, 8000);
+    });
+  }
+  function reportSize() {
+    const h = Math.min(720, Math.max(180, document.documentElement.scrollHeight + 8));
+    postRpc({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h } });
+  }
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== 'object') return;
+    if (ctx.theme) document.documentElement.setAttribute('data-theme', ctx.theme);
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === 'object') {
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+          document.documentElement.style.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function renderStructured(sc) {
+    if (!sc || typeof sc !== 'object') return;
+    const area = document.getElementById('contentArea');
+    const sub = document.getElementById('subLine');
+
+    if (sc.view === 'daily' && Array.isArray(sc.days)) {
+      currentView = 'daily';
+      sub.textContent = `连续活跃 ${sc.streakDays || 0} 天 · 历史累计 ${fmtTok(sc.allTime?.totalTokens)}（缓存命中 ${sc.allTime?.cacheHitPct || 0}%）`;
+      const maxTok = Math.max(1, ...sc.days.map((d) => d.totalTokens || 0));
+      const cells = sc.days.map((d) => {
+        const r = (d.totalTokens || 0) / maxTok;
+        const lv = !d.totalTokens ? '' : r > 0.72 ? ' l4' : r > 0.42 ? ' l3' : r > 0.16 ? ' l2' : ' l1';
+        return `<div class="hm-c${lv}" title="${esc(d.date)} (${esc(d.weekday)}): ${fmtTok(d.totalTokens)} tokens · 缓存 ${d.cacheHitPct}%"></div>`;
+      }).join('');
+      const recent = [...sc.days].reverse().filter((d) => d.totalTokens > 0 || d.isToday).slice(0, 7).map((d) => `
+        <div class="row">
+          <span><b>${esc(d.date)}</b> ${esc(d.weekday)}${d.isToday ? ' · 今天' : ''}</span>
+          <span>${fmtTok(d.totalTokens)} · 缓存 ${d.cacheHitPct}% · ${esc(d.topModel || '-')}</span>
+        </div>
+      `).join('');
+      area.innerHTML = `<div class="hm-wrap"><div class="hm">${cells}</div></div><div>${recent}</div>`;
+    } else if (sc.view === 'breakdown' && sc.conversation) {
+      currentView = 'breakdown';
+      const c = sc.conversation;
+      sub.textContent = `${c.projectName} · ${c.modelLabel} · 上下文 ${c.contextPct}%`;
+      const cats = (sc.categories || []).map((cat) => `
+        <div class="row">
+          <span>${esc(cat.label)}</span>
+          <span><b>${cat.pct}%</b> (${fmtTok(cat.estTokens)})</span>
+        </div>
+      `).join('');
+      const tools = (sc.topTools || []).slice(0, 6).map((t) => `${esc(t.name)}×${t.count}`).join(' · ');
+      area.innerHTML = cats + (tools ? `<div style="margin-top:8px;font-size:11.5px;color:var(--muted)">高频工具：${tools}</div>` : '');
+    } else if (sc.view === 'handoff' && typeof sc.markdown === 'string') {
+      currentView = 'handoff';
+      sub.textContent = `Smart Handoff · ${sc.projectName || 'Claude'}`;
+      area.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:8px"><button class="btn" id="btnCopyHo">复制交接提示词</button></div><pre>${esc(sc.markdown)}</pre>`;
+      const b = document.getElementById('btnCopyHo');
+      if (b) {
+        b.onclick = async () => {
+          try { await navigator.clipboard.writeText(sc.markdown); b.textContent = '已复制 ✓'; } catch { b.textContent = '请手动复制'; }
+        };
+      }
+    } else {
+      currentView = 'status';
+      const q = sc.quota || {};
+      const c = sc.activeConv;
+      const t = sc.today || {};
+      sub.textContent = `已监控 ${sc.totalConversations || 0} 个会话 · ${sc.isThinking ? 'Claude 思考中…' : '静默守候中'}`;
+      const fhRem = q.fiveHourRemainingPct !== null && q.fiveHourRemainingPct !== undefined ? q.fiveHourRemainingPct : null;
+      const wkRem = q.weeklyRemainingPct !== null && q.weeklyRemainingPct !== undefined ? q.weeklyRemainingPct : null;
+      const ctxPct = c ? c.contextPct : 0;
+      area.innerHTML = `
+        <div class="grid">
+          <div class="stat">
+            <div class="stat-k">5 小时剩余额度</div>
+            <div class="stat-v">${fhRem !== null ? fhRem + '%' : '--'}</div>
+            <div class="bar"><i style="width:${fhRem ?? 0}%"></i></div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">7 天剩余额度</div>
+            <div class="stat-v">${wkRem !== null ? wkRem + '%' : '--'}</div>
+            <div class="bar"><i style="width:${wkRem ?? 0}%"></i></div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">活跃上下文 (${esc(c ? c.modelShort : 'Claude')})</div>
+            <div class="stat-v">${c ? ctxPct + '%' : '--'}</div>
+            <div class="bar"><i style="width:${Math.min(100, ctxPct)}%"></i></div>
+            <div class="stat-s">${c ? fmtTok(c.contextTokens) + ' / ' + fmtTok(c.maxContextTokens) : '暂无会话'}</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">今日累计消耗</div>
+            <div class="stat-v">${fmtTok(t.totalTokens)}</div>
+            <div class="stat-s">缓存命中 ${t.cacheHitPct || 0}% · ${t.rounds || 0} 轮</div>
+          </div>
+        </div>
+        ${c ? `<div class="row"><span><b>${esc(c.projectName)}</b> · ${esc(c.title)}</span><span>缓存 ${c.cacheHitPct}%${c.tokPerSec ? ' · ' + c.tokPerSec + ' tok/s' : ''}</span></div>` : ''}
+      `;
+    }
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === currentView));
+    requestAnimationFrame(reportSize);
+  }
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const view = btn.dataset.view;
+      const map = {
+        status: { name: 'claude_observer_status', arguments: {} },
+        daily: { name: 'claude_observer_daily_tokens', arguments: { days: 126 } },
+        breakdown: { name: 'claude_observer_context_breakdown', arguments: {} },
+        handoff: { name: 'claude_observer_smart_handoff', arguments: {} }
+      };
+      const spec = map[view];
+      if (!spec) return;
+      document.getElementById('contentArea').textContent = '正在加载…';
+      try {
+        const res = await callHost('tools/call', spec);
+        if (res && res.structuredContent) renderStructured(res.structuredContent);
+      } catch (e) {
+        document.getElementById('contentArea').textContent = '切换视图失败：' + e.message;
+      }
+    });
+  });
+
+  window.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
+      else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === 'ui/notifications/tool-result' && msg.params) {
+      if (msg.params.structuredContent) renderStructured(msg.params.structuredContent);
+    } else if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
+      applyHostContext(msg.params);
+    }
+  });
+
+  callHost('ui/initialize', {
+    appInfo: { name: 'claude-observer', version: '1.1.0' },
+    appCapabilities: {},
+    protocolVersion: '2026-01-26'
+  }).then((res) => {
+    if (res && res.hostContext) applyHostContext(res.hostContext);
+    postRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+    reportSize();
+  }).catch(() => {});
+})();
+</script>
+</body>
+</html>

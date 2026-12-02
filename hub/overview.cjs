@@ -1,0 +1,132 @@
+'use strict';
+
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn, spawnSync} = require('node:child_process');
+const {createInterface} = require('node:readline');
+const {setTimeout: delay} = require('node:timers/promises');
+const {home, hosts, createProviders} = require('./providers.cjs');
+const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+const panelArgs = ['-NoLogo','-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'panel.ps1')];
+
+function socketName() {
+  const key = fs.readFileSync(path.join(home,'instance.key'),'utf8').trim();
+  if (!/^[0-9a-f]{48}$/.test(key)) throw new Error('观察台安装记录无效，请重新安装。');
+  const name = 'jimi-panel-' + key;
+  return process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(os.tmpdir(),name + '.sock');
+}
+function valid(host,thread) {return hosts.includes(host) && (thread == null || (typeof thread === 'string' && /^[\w.-]{1,128}$/.test(thread)));}
+function hostThread(host,thread) {return host === 'claude' ? null : thread ?? null;}
+function control(command) {
+  const file = socketName();
+  return new Promise(resolve => {
+    let reply = '';
+    const socket = net.createConnection(file);
+    socket.setTimeout(12000,() => socket.destroy());
+    socket.on('connect',() => socket.write(JSON.stringify(command) + '\n'));
+    socket.on('data',buf => {reply += buf; if (reply.length > 1024) socket.destroy();});
+    socket.on('error',() => {});
+    socket.on('close',() => {try {resolve(JSON.parse(reply));} catch {resolve(null);}});
+  });
+}
+async function serve() {
+  const data = createProviders(), pending = new Map();
+  let panel = null, index = 0, active = null, closed = false;
+  function send(message) {if (panel?.stdin.writable) panel.stdin.write(JSON.stringify(message) + '\n');}
+  function stop() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(startup);
+    for (const socket of pending.values()) socket.end('{"ok":false}');
+    pending.clear();
+    if (ipc.listening) ipc.close();
+    send({kind:'close'});
+    panel?.stdin.end();
+    data.close();
+  }
+  function openPanel() {
+    if (panel) return;
+    panel = spawn(ps,panelArgs,{stdio:['pipe','pipe','ignore'],windowsHide:true});
+    panel.stdin.on('error',() => {});
+    panel.once('exit',stop);
+    panel.once('error',stop);
+    const lines = createInterface({input:panel.stdout});
+    lines.on('line',async line => {
+      let msg;
+      try {msg = JSON.parse(line.replace(/^\uFEFF/,''));} catch {return;}
+      if (msg.op === 'shown') {
+        pending.get(msg.id)?.end(JSON.stringify({ok:true,pid:panel.pid}));
+        pending.delete(msg.id);
+      } else if (msg.op === 'read' && active && msg.id === active.id) {
+        const request = active;
+        try {
+          const info = await data.snapshot(request.host,request.thread);
+          if (request === active) send({kind:'data',id:request.id,seq:msg.seq,info});
+        } catch {
+          if (request === active) send({kind:'failed',id:request.id,seq:msg.seq});
+        }
+      }
+    });
+  }
+  const ipc = net.createServer(socket => {
+    socket.on('error',() => {});
+    socket.setTimeout(12000,() => socket.destroy());
+    let input = '', received = false;
+    socket.on('data',buf => {
+      if (received) return;
+      input += buf;
+      if (input.length > 512) return socket.destroy();
+      if (!input.endsWith('\n')) return;
+      received = true;
+      let msg;
+      try {msg = JSON.parse(input);} catch {return socket.end('{"ok":false}');}
+      if (msg.op === 'stop') {socket.end('{"ok":true}'); stop(); return;}
+      if (msg.op !== 'open' || !valid(msg.host,msg.thread) || closed) return socket.end('{"ok":false}');
+      clearTimeout(startup);
+      openPanel();
+      const id = ++index;
+      pending.set(id,socket);
+      const deadline = setTimeout(() => {if (pending.has(id)) stop();},9500);
+      socket.once('close',() => {clearTimeout(deadline); pending.delete(id);});
+      active = {id,host:msg.host,thread:hostThread(msg.host,msg.thread)};
+      send({kind:'show',...active});
+    });
+  });
+  const startup = setTimeout(stop,20000);
+  ipc.once('error',e => {stop(); if (e.code !== 'EADDRINUSE') process.exitCode = 1;});
+  ipc.listen(socketName());
+  process.once('SIGTERM',stop);
+  process.once('SIGINT',stop);
+}
+async function open(host,thread) {
+  if (process.platform !== 'win32') throw new Error('原生观察面板需要 Windows。');
+  const message = {op:'open',host,thread:hostThread(host,thread)};
+  let result = await control(message);
+  if (!result) {
+    const child = spawn(process.execPath,[__filename,'--serve'],{detached:true,stdio:'ignore',windowsHide:true});
+    await new Promise((resolve,reject) => child.once('spawn',resolve).once('error',reject));
+    child.unref();
+    for (let i=0; i<50 && !result; i++) {await delay(100); result = await control(message);}
+  }
+  if (!result?.ok) throw new Error('原生观察面板未能打开。');
+  return result;
+}
+async function main([action,host = 'codex',flag,thread,...extra]) {
+  if (action === '--serve') return serve();
+  if (action === '--stop') {await control({op:'stop'}); return;}
+  if (action === '--check') {
+    const check = spawnSync(ps,[...panelArgs,'-Check'],{windowsHide:true,encoding:'utf8',timeout:20000});
+    if (check.error || check.status !== 0) throw new Error('原生面板自检失败。' + (check.stderr || check.error?.message || ''));
+    console.log(check.stdout.trim());
+    return;
+  }
+  if (!['--open','--status'].includes(action) || !valid(host,thread) || (!!flag && (flag !== '--thread' || !thread)) || extra.length) throw new Error('用法：overview.cjs --open 或 --status [gemini|claude|codex] [--thread ID]');
+  if (action === '--open') {await open(host,thread); return;}
+  const providers = createProviders();
+  try {console.log(JSON.stringify(await providers.snapshot(host,hostThread(host,thread))));}
+  finally {providers.close();}
+}
+if (require.main === module) main(process.argv.slice(2)).catch(e => {console.error(e.message);process.exitCode = 1;});
+module.exports = {main, open, control};

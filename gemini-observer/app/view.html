@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>基米小屋</title>
+<style>/*{STYLES}*/</style>
+<main>
+  <div class="toolbar">
+    <button id="quota" aria-expanded="false" aria-controls="quotaPanel">模型额度</button>
+    <button id="settings" aria-expanded="false" aria-controls="settingsPanel">挂件设置</button>
+  </div>
+  <section id="quotaPanel" hidden>此面板无法读取账户额度。请在 Antigravity 中打开<strong>设置 → 模型</strong>，查看剩余额度和重置时间。</section>
+  <section id="settingsPanel" hidden>
+    <label>皮肤<select id="skin"><option value="purple">经典紫瞳</option><option value="heterochromia">粉金异瞳</option></select></label>
+    <label>声音<select id="soundSet"><option value="boing">Q 弹叮咚</option><option value="nya">软萌喵呜</option><option value="duck">小黄鸭</option></select></label>
+    <label>开启音效<input id="soundEnabled" type="checkbox" checked></label>
+    <label>音量<input id="volume" type="range" min="0" max="1" step=".01" value=".78"></label>
+    <label>动态效果<select id="motionMode"><option value="full">完整动效</option><option value="system">跟随系统</option></select></label>
+    <label>气泡大小<input id="bubbleScale" type="range" min=".65" max="1.6" step=".05" value="1"></label>
+    <label>表情预览<select id="preview"><option value="idle">待机</option><option value="eat">思考</option><option value="wait">等待确认</option><option value="xd">被戳啦</option><option value="grin">得意</option><option value="dizzy">头晕</option><option value="dead">倒下</option><option value="revived">复活</option></select></label>
+    <small id="saveState" role="status"></small>
+  </section>
+  <div id="stage">
+    <button id="bubble" aria-label="听下一句" hidden>
+      <svg viewBox="0 0 222 152" aria-hidden="true"><g fill="#fff" stroke="#293978">
+        <ellipse cx="111" cy="57" rx="102" ry="50" stroke-width="2"/>
+        <ellipse cx="150" cy="116" rx="11" ry="7.5" stroke-width="1.6"/>
+        <ellipse cx="168" cy="134" rx="7" ry="5" stroke-width="1.5"/>
+      </g></svg>
+      <span id="line" aria-live="polite"></span>
+    </button>
+    <button id="pet" aria-label="摸摸基米；快速三下触发彩蛋" data-pose="idle"><canvas width="360" height="360" aria-hidden="true"></canvas></button>
+  </div>
+</main>
+<script>const art = /*{ASSETS}*/;</script>
+<script>/*{DIALOGUE}*/</script>
+<script>/*{SCRIPT}*/</script>
+</html>

@@ -1,0 +1,139 @@
+'use strict';
+
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
+const { createQuotaRevivalTracker } = require('./quota-revival.js');
+const { overviewScript } = require('./overview.cjs');
+
+// A recent outcome can be shown when opening the window. Only a transition
+// seen in this same visible chat may also start a conversation.
+function createWidgetSampler(observeQuota = createQuotaRevivalTracker()) {
+  let previous;
+  let outcomeUntil = 0;
+  return function sample(selected, now = Date.now()) {
+    const sessionId = selected?.id ?? null;
+    const status = selected?.status ?? 'unknown';
+    const outcome = selected?.turnOutcome;
+    const ended = Date.parse(selected?.turnOutcomeAt);
+    const observedEnd = sessionId !== null && previous?.id === sessionId &&
+      previous.status === 'working' && status === 'idle' &&
+      now >= previous.at && now - previous.at <= 10000;
+
+    if (status !== 'idle' || !outcome) outcomeUntil = 0;
+    else if (Number.isFinite(ended)) outcomeUntil = ended <= now ? ended + 10000 : 0;
+    else if (observedEnd) outcomeUntil = now + 10000;
+    else if (sessionId !== previous?.id) outcomeUntil = 0;
+
+    let state = status;
+    if (now < outcomeUntil) state = outcome === 'aborted' ? 'interrupted' : 'done';
+    const announceCompletion = state === 'done' && observedEnd &&
+      (!Number.isFinite(ended) || ended >= previous.at);
+    previous = {id: sessionId, status, at: now};
+    return {
+      state, sessionId, announceCompletion, announceRevival: selected ? observeQuota(selected, now) : false,
+      contextPercent: selected?.context?.percent ?? null,
+      quotaRemainingPercent: selected?.quotaRemainingPercent ?? null, model: selected?.model ?? null
+    };
+  };
+}
+
+// Many Codex sessions can initialize an MCP server at once. Keep a single
+// PowerShell UI process and release ownership when its MCP connection ends.
+function startWidget(telemetry) {
+  if (process.platform !== 'win32' || process.env.CODEX_OBSERVER_NO_WIDGET === '1') return () => {};
+  const identity = [os.homedir(), process.env.CODEX_HOME || '', process.env.SESSIONNAME || ''].join('|');
+  const digest = createHash('sha256').update(identity).digest('hex').slice(0, 24);
+  const pipe = '\\\\.\\pipe\\jimi-codex-observer-' + digest;
+  let lock, child, timer, retry;
+  let stopped = false;
+
+  function release() {
+    clearTimeout(timer);
+    if (child) {
+      child.stdin.end();
+      child = null;
+    }
+    if (lock?.listening) lock.close();
+    lock = null;
+  }
+
+  function retryLater() {
+    release();
+    if (!stopped) retry = setTimeout(elect, 45000 + Math.random() * 30000);
+  }
+
+  function launch() {
+    try {
+      if (stopped) return;
+      const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const script = path.join(__dirname, '..', 'widget', 'observer.ps1');
+      const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
+        '-File', script, '-NodePath', process.execPath];
+      const overview = overviewScript();
+      if (overview) args.push('-OverviewScript', overview);
+      const proc = spawn(executable, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+      child = proc;
+      let visible = false;
+      let reading = false;
+      // A tab switch interrupts observing work. An exhausted quota, however,
+      // may genuinely reset while the window is away; keep its evidence.
+      const observeQuota = createQuotaRevivalTracker();
+      let sample = createWidgetSampler(observeQuota);
+      function send(data) {
+        if (child === proc && proc.stdin.writable && !proc.stdin.writableEnded) {
+          proc.stdin.write(JSON.stringify(data) + '\n');
+        }
+      }
+      async function refresh() {
+        if (reading || !visible || child !== proc) return;
+        reading = true;
+        const currentSample = sample;
+        try {
+          const { selected } = await telemetry.snapshot({recent: true});
+          if (visible && sample === currentSample) send(sample(selected));
+        } catch {
+          if (visible && sample === currentSample) send(sample(null));
+        } finally {
+          reading = false;
+          if (visible && child === proc) timer = setTimeout(refresh, 4000);
+        }
+      }
+      proc.stdin.on('error', () => {}); // A host can close the pipe while a sample is in flight.
+      proc.once('error', () => { if (child === proc) retryLater(); });
+      proc.once('exit', () => { if (child === proc) retryLater(); });
+      createInterface({input: proc.stdout}).on('line', line => {
+        if (line !== 'visible' && line !== 'hidden') return;
+        visible = line === 'visible';
+        if (!visible) sample = createWidgetSampler(observeQuota);
+        clearTimeout(timer);
+        if (visible) void refresh();
+      });
+      send(sample(null));
+    } catch {
+      retryLater();
+    }
+  }
+
+  function elect() {
+    if (stopped) return;
+    const candidate = net.createServer(socket => socket.end());
+    lock = candidate;
+    candidate.once('error', retryLater);
+    candidate.listen(pipe, () => {
+      if (stopped) { candidate.close(); return; }
+      void launch();
+    });
+  }
+  elect();
+  return () => {
+    stopped = true;
+    clearTimeout(retry);
+    release();
+  };
+}
+
+module.exports = { startWidget, createWidgetSampler };

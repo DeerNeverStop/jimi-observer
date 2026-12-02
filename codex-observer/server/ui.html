@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Codex 观察台</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page: #f3f6f8;
+      --card: #fff;
+      --ink: #192d3a;
+      --muted: #546977;
+      --border: #d5dfe4;
+      --track: #e8eef1;
+      --accent: #126a78;
+      --tint: #daf0f1;
+      --warning: #aa6222;
+      --hero: #193746;
+      --hero-text: #f1fafc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #111c23;
+        --card: #182730;
+        --ink: #ecf4f6;
+        --muted: #a3b7c0;
+        --border: #354851;
+        --track: #2b3e49;
+        --accent: #82d8d7;
+        --tint: #26454b;
+        --warning: #e9ac65;
+        --hero: #1d3846;
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--ink);
+      font: 15px/1.55 "Inter", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    main { width: min(100%, 960px); margin: auto; padding: 32px 24px; }
+    header, .controls, .title-row, .quota-head, .sync, .identity { display: flex; align-items: center; gap: 10px; }
+    header { justify-content: space-between; flex-wrap: wrap; gap: 16px; }
+    h1, h2, h3, p, dl, dd { margin: 0; }
+    h1 { font-size: clamp(22px, 4vw, 29px); line-height: 1.2; letter-spacing: -.035em; }
+    h2 { font-size: 17px; line-height: 1.4; }
+    h3 { font-size: 14px; font-weight: 600; }
+    .mark {
+      width: 40px; height: 40px; display: grid; place-content: center;
+      color: #d5f6ef; background: #213b47; border-radius: 12px;
+      font: bold 23px/1 Consolas, monospace;
+    }
+    .identity { gap: 13px; }
+    .sync, .minor { color: var(--muted); font-size: 12px; }
+    .sync { gap: 7px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+    .sync[data-state="ok"] .dot { background: #448b72; }
+    .sync[data-state="error"] .dot { background: var(--warning); }
+    .controls { flex-wrap: wrap; margin: 23px 0 16px; }
+    .controls label { font-size: 13px; font-weight: 600; }
+    select, button {
+      min-height: 36px; border: 1px solid var(--border); border-radius: 9px;
+      background: var(--card); color: var(--ink); font: inherit; font-size: 13px;
+    }
+    select { width: min(100%, 400px); padding: 6px 8px; text-overflow: ellipsis; }
+    button { cursor: pointer; padding: 6px 14px; }
+    button:hover { border-color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .notice { margin: 0 0 14px; color: var(--warning); font-size: 14px; }
+    .empty, .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 17px; padding: 20px;
+    }
+    .empty p { margin-top: 6px; color: var(--muted); }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; align-items: stretch; }
+    .hero {
+      position: relative; isolation: isolate; overflow: hidden; min-width: 0;
+      color: var(--hero-text); background: var(--hero); border: 1px solid #355260;
+      border-radius: 17px; padding: 21px 22px;
+    }
+    .hero .title-row { justify-content: space-between; flex-wrap: wrap; }
+    .badge {
+      border-radius: 20px; padding: 2px 9px;
+      background: #2e4c59; color: #d9eaf0; font-size: 12px;
+    }
+    .badge[data-state="working"] { background: #28565c; color: #bbf7ea; }
+    .hero-value { font-size: clamp(42px, 7vw, 61px); font-weight: 650; line-height: 1.13; letter-spacing: -.055em; }
+    .hero-readout {
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(108px, 34%);
+      gap: 14px; align-items: center; margin: 12px 0 16px;
+    }
+    .hero-readout dl { min-width: 0; }
+    .hero dt { margin-bottom: 4px; color: #c1d4dd; font-size: 13px; }
+    .fraction { margin-top: 4px; color: #d2e3e9; font-size: 13px; overflow-wrap: anywhere; }
+    .companion { min-width: 0; margin: 0; display: grid; justify-items: center; gap: 3px; }
+    .portrait { display: block; width: min(100%, 110px); height: 104px; object-fit: contain; user-select: none; }
+    .companion figcaption {
+      padding: 4px 8px; border-radius: 9px; background: #304e60; color: #eef6ff;
+      font-size: 12px; line-height: 1.5; text-align: center; text-wrap: balance; overflow-wrap: anywhere;
+    }
+    progress {
+      display: block; appearance: none; width: 100%; height: 7px; border: 0;
+      border-radius: 10px; overflow: hidden; background: var(--track); color: var(--accent);
+    }
+    progress::-webkit-progress-bar { background: var(--track); border-radius: inherit; }
+    progress::-webkit-progress-value { background: var(--accent); border-radius: inherit; }
+    progress::-moz-progress-bar { background: var(--accent); border-radius: inherit; }
+    .hero progress { --track: #395563; --accent: #87ddd2; }
+    progress[data-high="true"] { --accent: var(--warning); }
+    .hero progress[data-high="true"] { --accent: #f4bd77; }
+    .session-detail { margin-top: 12px; color: #c1d4dd; font-size: 12px; overflow-wrap: anywhere; }
+    .session-detail code { font: inherit; font-family: Consolas, monospace; }
+    .panel { min-width: 0; }
+    .quota { padding-top: 15px; }
+    .quota + .quota { border-top: 1px solid var(--border); margin-top: 14px; }
+    .quota-head { justify-content: space-between; margin-bottom: 7px; }
+    .quota-head span { color: var(--accent); font-weight: 650; white-space: nowrap; }
+    .quota .minor { margin-top: 5px; }
+    .tokens { grid-column: 1 / -1; }
+    .tokens .title-row { justify-content: space-between; flex-wrap: wrap; }
+    .token-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 15px; }
+    .token-grid > div { padding: 0 18px; border-left: 1px solid var(--border); min-width: 0; }
+    .token-grid > div:first-child { padding-left: 0; border-left: 0; }
+    .token-grid dt { color: var(--muted); font-size: 13px; }
+    .token-grid dd { font-size: clamp(22px, 4vw, 32px); font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+    .token-note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 660px) {
+      main { padding: 20px 14px; }
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .controls { gap: 6px; }
+      select { flex: 1; min-width: 0; }
+      .token-grid > div { padding: 0 8px; }
+    }
+    @media (max-width: 380px) {
+      .token-grid { grid-template-columns: 1fr; gap: 12px; }
+      .token-grid > div { border-left: 0; padding: 0; }
+      .hero, .panel { padding: 16px; }
+      .hero-readout { gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(90px, 36%); }
+      .portrait { width: min(100%, 90px); height: 86px; }
+    }
+    @media (max-width: 275px) {
+      .hero-readout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="identity"><span class="mark" aria-hidden="true">&gt;_</span><h1>Codex 观察台</h1></div>
+      <div id="sync" class="sync"><span class="dot" aria-hidden="true"></span><span id="sync-text">正在读取本机记录…</span></div>
+    </header>
+    <div class="controls">
+      <label for="session-picker">会话</label>
+      <select id="session-picker"><option value="">自动选择</option></select>
+      <button type="button" id="refresh">刷新</button>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section id="empty" class="empty" hidden><h2 id="empty-title"></h2><p id="empty-text"></p></section>
+    <div id="layout" class="layout" hidden>
+      <section class="hero" aria-labelledby="context-title">
+        <div class="title-row"><h2 id="context-title">上下文</h2><span id="activity" class="badge"></span></div>
+        <div class="hero-readout">
+          <dl><dt>窗口占用</dt><dd id="context-percent" class="hero-value"></dd><dd id="context-size" class="fraction"></dd></dl>
+          <figure class="companion" aria-label="白龙娘">
+            <img id="portrait" class="portrait" src="assets/frames/idle.png" width="110" height="104" alt="">
+            <figcaption id="companion-line"></figcaption>
+          </figure>
+        </div>
+        <progress id="context-bar" aria-label="上下文窗口占用" value="0" max="100" hidden></progress>
+        <p class="session-detail"><span id="selection"></span><span id="model"></span><br><code id="session-id"></code></p>
+      </section>
+      <section class="panel" aria-labelledby="quota-title"><h2 id="quota-title">套餐额度</h2><div id="limits"></div></section>
+      <section class="panel tokens" aria-labelledby="tokens-title">
+        <div class="title-row"><h2 id="tokens-title">会话 Token 用量</h2><span id="sample-time" class="minor"></span></div>
+        <dl class="token-grid">
+          <div><dt>累计 Token</dt><dd id="total"></dd></div>
+          <div><dt>输入 Token</dt><dd id="input"></dd><dd><p class="token-note" id="cached"></p></dd></div>
+          <div><dt>输出 Token</dt><dd id="output"></dd><dd><p class="token-note" id="reasoning"></p></dd></div>
+        </dl>
+      </section>
+    </div>
+  </main>
+  <script src="dialogue.js"></script>
+  <script src="quota-revival.js"></script>
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const picker = byId('session-picker');
+    const pageOptions = new URLSearchParams(location.search);
+    const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
+    const percentages = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+    const dateTime = new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    });
+    const clock = new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
+    const valid = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+    const count = n => valid(n) ? numbers.format(n) : '—';
+    const percent = n => valid(n) ? percentages.format(n) + '%' : '—';
+    function formatDate(value) {
+      if (typeof value !== 'string') return '';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '' : dateTime.format(date);
+    }
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+    function paintProgress(bar, value) {
+      bar.hidden = !valid(value);
+      if (bar.hidden) return;
+      bar.max = 100;
+      bar.value = Math.min(100, value);
+      bar.dataset.high = String(value >= 85);
+    }
+    function updatePicker(sessions, wanted) {
+      const options = [{ value: '', label: '自动选择' }];
+      for (const item of sessions) {
+        if (typeof item.id !== 'string' || !item.id) continue;
+        options.push({ value: item.id, label: [
+          formatDate(item.updatedAt), item.model, item.id.slice(-8)
+        ].filter(Boolean).join(' · ') });
+      }
+      if (wanted && !options.some(option => option.value === wanted)) {
+        options.push({ value: wanted, label: '已选择 · ' + wanted.slice(-8) });
+      }
+      const unchanged = picker.options.length === options.length && options.every((item, index) =>
+        picker.options[index].value === item.value && picker.options[index].textContent === item.label);
+      if (!unchanged) picker.replaceChildren(...options.map(item => new Option(item.label, item.value)));
+      picker.value = wanted;
+    }
+    function quotaTitle(limit) {
+      const minutes = limit.windowMinutes;
+      if (!valid(minutes) || !minutes) return limit.name ? String(limit.name) + ' 额度' : '额度窗口';
+      if (minutes === 10080) return '每周额度';
+      if (minutes % 1440 === 0) return count(minutes / 1440) + ' 天额度';
+      if (minutes % 60 === 0) return count(minutes / 60) + ' 小时额度';
+      return count(minutes) + ' 分钟额度';
+    }
+    function paintLimits(limits) {
+      const panel = byId('limits');
+      panel.replaceChildren();
+      if (!limits?.length) {
+        panel.append(element('p', '本次会话尚无额度记录。', 'quota minor'));
+        return;
+      }
+      for (const limit of limits) {
+        const group = element('div', '', 'quota');
+        const heading = element('div', '', 'quota-head');
+        const title = quotaTitle(limit);
+        heading.append(element('h3', title), element('span',
+          valid(limit.usedPercent) ? '已用 ' + percent(limit.usedPercent) : '用量未知'));
+        const bar = element('progress');
+        bar.setAttribute('aria-label', title + '已用比例');
+        paintProgress(bar, limit.usedPercent);
+        const reset = formatDate(limit.resetsAt);
+        const sample = formatDate(limit.sampledAt);
+        const details = element('p', reset ? '重置时间 ' + reset : '重置时间未知', 'minor');
+        if (sample) details.append(element('br'), '额度记录 ' + sample);
+        group.append(heading, bar, details);
+        panel.append(group);
+      }
+    }
+    function empty(title, description) {
+      clearTimeout(poseTimer);
+      lastCompanion = null;
+      observeRevival(null);
+      byId('layout').hidden = true;
+      byId('empty-title').textContent = title;
+      byId('empty-text').textContent = description;
+      byId('empty').hidden = false;
+    }
+    let lastCompanion = null;
+    let poseTimer;
+    const observeRevival = createQuotaRevivalTracker();
+    const dialogue = ObserverDialogue.createDialogue();
+    const outcomeDuration = { completed: 5500, aborted: 10000 };
+    function paintCompanion(session, outcomeUntil, revivedUntil = 0) {
+      clearTimeout(poseTimer);
+      let pose = 'idle';
+      let line = '';
+      const remaining = outcomeUntil - Date.now();
+      const quota = session.quotaRemainingPercent;
+      if (quota === 0) {
+        pose = 'dead';
+        line = dialogue.first('quotaEmpty');
+      } else if (quota > 0 && revivedUntil > Date.now()) {
+        pose = 'revived';
+        line = dialogue.first('quotaRevived');
+        poseTimer = setTimeout(() => paintCompanion(session, outcomeUntil), revivedUntil - Date.now());
+      } else if (valid(quota) && quota < 20) {
+        pose = 'dizzy';
+        line = dialogue.first('quotaLow');
+      } else if (remaining > 0) {
+        if (session.turnOutcome === 'completed') {
+          pose = 'proud';
+          line = dialogue.first('panelDone');
+        } else {
+          line = dialogue.first('panelInterrupted');
+        }
+        poseTimer = setTimeout(() => paintCompanion(session, 0), remaining);
+      } else if (session.status === 'working' || session.status === 'idle') {
+        if (valid(session.context?.percent) && session.context.percent >= 85) {
+          pose = 'focus';
+          line = dialogue.first('panelFocus');
+        } else if (session.status === 'working') {
+          pose = 'think';
+          line = dialogue.first('panelWorking');
+        } else {
+          line = dialogue.first('panelIdle');
+        }
+      }
+      const portrait = byId('portrait');
+      const src = 'assets/frames/' + pose + '.png';
+      if (portrait.getAttribute('src') !== src) {
+        portrait.hidden = false;
+        portrait.src = src;
+      }
+      const caption = byId('companion-line');
+      if (caption.textContent !== line) caption.textContent = line;
+    }
+    function updateCompanion(session) {
+      const now = Date.now();
+      const previous = lastCompanion?.id === session.id ? lastCompanion : null;
+      const revivedUntil = observeRevival(session, now) ? now + 5000 :
+        (session.quotaRemainingPercent > 0 ? previous?.revivedUntil ?? 0 : 0);
+      const duration = outcomeDuration[session.turnOutcome];
+      let outcomeUntil = 0;
+      if (duration && session.status === 'idle') {
+        const ended = Date.parse(session.turnOutcomeAt);
+        if (Number.isFinite(ended)) {
+          if (ended <= now) outcomeUntil = ended + duration;
+        } else if (previous?.status === 'working' && now - previous.seen <= 10000) {
+          outcomeUntil = now + duration;
+        } else if (previous?.outcome === session.turnOutcome) {
+          outcomeUntil = previous.outcomeUntil;
+        }
+      }
+      lastCompanion = { id: session.id, status: session.status, seen: now, outcome: session.turnOutcome, outcomeUntil, revivedUntil };
+      paintCompanion(session, outcomeUntil, revivedUntil);
+    }
+    function render(snapshot, requestedId) {
+      updatePicker(snapshot.sessions, requestedId);
+      const session = snapshot.selected;
+      if (!session || (requestedId && session.id !== requestedId)) {
+        if (requestedId) empty('找不到这段会话', '可以切换到其他近期会话，也可以恢复自动选择。');
+        else if (snapshot.selection === 'thread') empty('当前聊天尚无本地记录', '稍后数据会自动更新，也可以从上方列表选择其他近期会话。');
+        else empty('还没有会话记录', '在 Codex 发送一条消息后，这里会自动更新。');
+        return;
+      }
+      byId('empty').hidden = true;
+      byId('layout').hidden = false;
+      byId('selection').textContent = ({ requested: '选中的会话', thread: '当前线程', recent: '最近活动会话' })[snapshot.selection] || '会话';
+      byId('model').textContent = session.model ? ' · ' + session.model : '';
+      byId('session-id').textContent = session.id;
+      const activity = byId('activity');
+      activity.textContent = ({ working: '进行中', idle: '空闲' })[session.status] || '活动状态未知';
+      activity.dataset.state = session.status || 'unknown';
+      updateCompanion(session);
+      const context = session.context || {};
+      byId('context-percent').textContent = percent(context.percent);
+      byId('context-size').textContent = valid(context.used) || valid(context.window)
+        ? count(context.used) + ' / ' + count(context.window) + ' Token' : '尚无窗口用量记录';
+      paintProgress(byId('context-bar'), context.percent);
+      const usage = session.usage || {};
+      for (const key of ['total', 'input', 'output']) byId(key).textContent = count(usage[key]);
+      const cacheShare = valid(usage.cached) && valid(usage.input) && usage.input > 0
+        ? '（' + percent(usage.cached * 100 / usage.input) + '）' : '';
+      byId('cached').textContent = '含缓存输入 ' + count(usage.cached) + cacheShare;
+      byId('reasoning').textContent = '含推理 ' + count(usage.reasoning);
+      const sampleTime = formatDate(session.sampledAt);
+      byId('sample-time').textContent = sampleTime ? '最近采样 ' + sampleTime : '尚无 Token 采样';
+      paintLimits(session.limits);
+    }
+    let activeRequest = null;
+    let timer;
+    let lastSelection;
+    function schedule() {
+      clearTimeout(timer);
+      if (!document.hidden) timer = setTimeout(refresh, 5000);
+    }
+    async function refresh() {
+      clearTimeout(timer);
+      if (activeRequest) activeRequest.abort();
+      const request = new AbortController();
+      activeRequest = request;
+      const deadline = setTimeout(() => request.abort(), 15000);
+      const requestedId = picker.value;
+      if (lastSelection !== undefined && lastSelection !== requestedId) {
+        byId('layout').hidden = true;
+        byId('empty').hidden = true;
+      }
+      try {
+        const url = new URL('api/status', document.baseURI);
+        if (requestedId) url.searchParams.set('sessionId', requestedId);
+        else if (pageOptions.get('recent') === '1') url.searchParams.set('recent', '1');
+        else if (pageOptions.get('threadId')) url.searchParams.set('threadId', pageOptions.get('threadId'));
+        const response = await fetch(url, { signal: request.signal, cache: 'no-store', credentials: 'omit' });
+        if (!response.ok) throw new Error('status');
+        const snapshot = await response.json();
+        if (!Array.isArray(snapshot.sessions)) throw new Error('snapshot');
+        if (activeRequest !== request) return;
+        render(snapshot, requestedId);
+        lastSelection = requestedId;
+        byId('notice').hidden = true;
+        byId('sync').dataset.state = 'ok';
+        byId('sync-text').textContent = '已同步 ' + clock.format(new Date());
+      } catch {
+        if (activeRequest !== request) return;
+        byId('sync').dataset.state = 'error';
+        byId('sync-text').textContent = '连接中断';
+        const showing = !byId('layout').hidden;
+        const notice = byId('notice');
+        notice.textContent = showing ? '暂时无法连接观察台，下面保留上次读数。' : '';
+        notice.hidden = !showing;
+        if (!showing) empty('无法读取本机观察台', '确认 Codex 观察台正在运行后，点击刷新。');
+      } finally {
+        clearTimeout(deadline);
+        if (activeRequest === request) {
+          activeRequest = null;
+          schedule();
+        }
+      }
+    }
+    byId('portrait').addEventListener('error', event => { event.target.hidden = true; });
+    picker.addEventListener('change', refresh);
+    byId('refresh').addEventListener('click', refresh);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearTimeout(timer);
+      else refresh();
+    });
+    refresh();
+  </script>
+</body>
+</html>

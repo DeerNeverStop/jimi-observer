@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex-observer": {
+      "command": "node",
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME", "CODEX_THREAD_ID", "CODEX_OBSERVER_NO_WIDGET", "JIMI_OBSERVER_HOME", "ANTIGRAVITY_CONFIG_DIR", "LOCALAPPDATA"],
+      "args": ["./server/mcp.cjs"]
+    }
+  }
+}

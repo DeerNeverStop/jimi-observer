@@ -1,0 +1,16 @@
+{
+  "name": "codex-observer",
+  "version": "1.5.3",
+  "description": "Codex 桌面伴生挂件与本地会话用量面板",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Codex 观察台",
+    "shortDescription": "查看近期会话的上下文、Token 与额度",
+    "developerName": "基米观察台",
+    "category": "Developer Tools",
+    "capabilities": ["Read"],
+    "logo": "./assets/frames/idle.png",
+    "brandColor": "#7762A3",
+    "defaultPrompt": ["打开 Codex 观察台", "查看这个 Codex 会话的用量"]
+  }
+}

@@ -1,0 +1,658 @@
+"""Real Qt mouse events and bubbles with an isolated Claude host and quota feed."""
+import os
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "widget"))
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets
+import claude_widget as cw
+
+
+class QuotaWidgetTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+        if not QtGui.QFontDatabase.families():
+            fonts = Path(os.environ["WINDIR"]) / "Fonts"
+            for name in ("segoeui.ttf","segoeuib.ttf","seguisym.ttf","msyh.ttc","msyhbd.ttc"):
+                QtGui.QFontDatabase.addApplicationFont(str(fonts / name))
+
+    def setUp(self):
+        self.tracker = Mock()
+        self.tracker.find_claude_window.return_value = None
+        bridge = Mock()
+        bridge.get_json.return_value = {"ok": True, "prefs": {"soundEnabled": False, "customQuotes": ["私人判词"]}}
+        for target, replacement in (
+            ("motion_enabled", lambda: True),
+            ("Win32ClaudeTracker", lambda: self.tracker),
+            ("apply_no_activate_style", lambda hwnd: None),
+            ("get_window_dpr", lambda hwnd: 1),
+            ("get_window_phys_rect", lambda hwnd: None),
+        ):
+            self.enterContext(patch.object(cw, target, replacement))
+        self.enterContext(patch.object(cw.ClaudeMascotWidget, "_write_diag"))
+        self.enterContext(patch.object(cw.ClaudeMascotWidget, "_trigger_async_poll"))
+        self.w = cw.ClaudeMascotWidget(bridge)
+        self.w._poll_timer.stop()
+        self.expected = cw.Dialogue()
+        self.addCleanup(self.expected.close)
+        self.calls = self.enterContext(patch.object(self.w.bubble, "show_bubble", wraps=self.w.bubble.show_bubble))
+        self.host = SimpleNamespace(hwnd=10, pid=20, right=650, bottom=500)
+
+    def tearDown(self):
+        for timer in (self.w._anim_timer, self.w._track_timer):
+            timer.stop()
+        self.w.bubble.close()
+        self.w.detail_card.close()
+        self.w.close()
+        self.w.dialogue.close()
+
+    def host_visible(self, visible):
+        self.tracker.find_claude_window.return_value = self.host if visible else None
+        self.w._tick_window_follow()
+        self.app.processEvents()
+
+    def status(self, fh=None, week=None, alerts=None, context=0, conv_id=None, thinking=False):
+        now = int(time.time() * 1000)
+        quota = {}
+        for window, pct in (("fiveHour", fh), ("weekly", week)):
+            quota.update({window + "RemainingPct": pct, window + "SampleAt": now - 1000,
+                          window + "ValidUntilMs": now + 60000})
+        self.w.status_fetched.emit({"ok": True, "quota": quota, "activeConv": {"contextPct": context, "id": conv_id},
+                                    "isThinking": thinking, "waitingAlerts": alerts or []})
+
+    def click(self, target):
+        QtTest.QTest.mouseClick(target, QtCore.Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+
+    def body(self):
+        self.assertTrue(self.w.bubble.isVisible())
+        return self.w.bubble.body
+
+    def check_scene(self, event):
+        lines = self.expected.next(event)
+        self.assertEqual(self.w._ambient_scene, event)
+        self.assertEqual(self.body(), lines[0])
+        return lines
+
+    def test_opening_quota_clicks_and_reentry(self):
+        self.status(19.9, 70)
+        self.assertFalse(self.w.bubble.isVisible())
+        self.tracker.last_layer_mode = "sandwiched-covered"
+        self.host_visible(True)
+        self.assertFalse(self.w.bubble.isVisible())
+        self.tracker.last_layer_mode = "topmost-uncovered"
+        self.host_visible(True)
+        self.check_scene("opening")
+        self.assertEqual(self.w._effective_expr(), "dizzy")
+        QtTest.QTest.qWait(2700)
+        low = self.check_scene("quotaLow")
+        self.assertEqual(self.w._effective_expr(), "dizzy")
+        self.click(self.w.bubble)
+        self.assertEqual(self.body(), low[1])
+        self.status(19, 45)
+        self.assertEqual(self.calls.call_count, 3)
+        self.host_visible(False)
+        self.host_visible(True)
+        self.assertFalse(self.w.bubble.isVisible())
+        self.status(2, 0)
+        empty = self.check_scene("quotaEmpty")
+        self.click(self.w)
+        self.assertEqual(self.body(), empty[1])
+        self.assertEqual(self.w._effective_expr(), "dead")
+        self.status()
+        self.assertFalse(self.w.bubble.isVisible())
+        self.status(40, 0)
+        self.assertFalse(self.w.bubble.isVisible())
+        self.status(20, 60)
+        with patch.object(cw.time, "localtime", return_value=SimpleNamespace(tm_hour=12)):
+            self.assertFalse(self.w._is_overworked())
+            self.status(20, 60, context=81)
+            self.assertTrue(self.w._is_overworked())
+        self.status(20, 0.01)
+        low = self.check_scene("quotaLow")
+        self.click(self.w)
+        self.assertEqual(self.body(), low[1])
+        self.click(self.w.bubble)
+        self.assertEqual(self.body(), "私人判词")
+
+    def test_approval_defers_opening_and_latest_band_while_collapsed(self):
+        alert = {"convId": "a", "kind": "permission", "toolName": "test", "label": "操作待确认", "summary": "测试请求"}
+        self.status(15, alerts=[alert])
+        self.host_visible(True)
+        self.assertEqual(self.body(), "操作待确认\n测试请求")
+        self.click(self.w)
+        self.status(0, alerts=[alert])
+        self.assertEqual(self.calls.call_count, 1)
+        self.assertEqual(self.w._effective_expr(), "strict")
+        self.status(0)
+        self.check_scene("opening")
+        self.click(self.w)
+        self.check_scene("quotaEmpty")
+        self.w.collapse_to_corner_tab()
+        self.status(15)
+        self.assertFalse(self.w.bubble.isVisible())
+        self.click(self.w)
+        self.check_scene("quotaLow")
+        self.status(10, alerts=[alert])
+        self.assertEqual(self.body(), "操作待确认\n测试请求")
+        self.assertIsNone(self.w.dialogue.take_reply())
+        self.assertEqual(self.w._effective_expr(), "strict")
+
+    def test_dock_uses_actual_hwnd_extent_across_display_dpi_transitions(self):
+        self.host_visible(True)
+        for target_dpr,actual_w,actual_h in ((2.,140,150),(1.,280,300),(1.25,175,188)):
+            with patch.object(cw,"get_window_phys_rect",return_value=(-60,19,-60+actual_w,19+actual_h)):
+                x,y,w,h=self.w._compute_target_phys_pos(-123,486,target_dpr)
+                self.assertEqual((w,h),(actual_w,actual_h))
+                self.assertEqual((x+actual_w,y+actual_h),(-123,486))
+
+    def test_quota_pose_survives_gestures_but_not_expiry_or_conversation_change(self):
+        self.enterContext(patch.object(cw.time,"localtime",return_value=SimpleNamespace(tm_hour=12)))
+        self.w._opening_pending = False
+        self.host_visible(True)
+        for key in ("dizzy","dead"):
+            self.assertTrue((cw.FRAMES_DIR / (key+".png")).is_file())
+            self.assertFalse(self.w._frames[key].isNull())
+            self.assertNotEqual(self.w._frames[key].toImage(),self.w._frames["tired"].toImage())
+        self.assertNotEqual(self.w._frames["dizzy"].toImage(),self.w._frames["dead"].toImage())
+        for fh, weekly, frame in ((19.99,40,"dizzy"), (83,0,"dead"), (.01,None,"dizzy")):
+            self.status(fh, weekly, conv_id="A", thinking=True)
+            self.assertEqual(self.w._effective_expr(),frame)
+            self.w.dialogue.reset_taps()
+            for _ in range(3):
+                self.click(self.w)
+                self.assertEqual(self.w._effective_expr(),frame)
+            self.assertEqual(self.w._override_expr,"")
+            self.w.bubble.hide()
+            self.assertEqual(self.w._effective_expr(),frame)
+        self.status(20,100,conv_id="A",thinking=True)
+        self.assertEqual(self.w._effective_expr(),"think")
+        self.status(30,0,conv_id="A",thinking=True)
+        self.assertEqual(self.w._effective_expr(),"dead")
+        self.w.status["quota"]["weeklyValidUntilMs"] = time.time()*1000-1
+        self.w.status_fetched.emit({"ok":True,"unchanged":True})
+        self.assertEqual(self.w._effective_expr(),"think")
+        self.w._present_ambient()
+        self.assertFalse(self.w.bubble.isVisible())
+        self.status(19,40,conv_id="A")
+        self.assertEqual(self.w._effective_expr(),"dizzy")
+        self.assertTrue(self.w.bubble.isVisible())
+        self.status(None,None,conv_id="B",context=90)
+        self.assertEqual(self.w._effective_expr(),"tired")
+        self.assertFalse(self.w.bubble.isVisible())
+        self.assertIsNone(self.w.dialogue.take_reply())
+        self.assertEqual(self.w._pending_quota_scene,"")
+        self.status(20,60,conv_id="B")
+        self.assertEqual(self.w._effective_expr(),"idle")
+        self.status(0,10,conv_id="B",alerts=[{"convId":"B","kind":"permission"}])
+        self.assertEqual(self.w._effective_expr(),"strict")
+        self.status(0,10,conv_id="B")
+        self.assertEqual(self.w._effective_expr(),"dead")
+        self.status(False,None,conv_id="B")
+        self.assertEqual(self.w._effective_expr(),"idle")
+
+    def test_revival_requires_new_positive_samples_from_all_witnessed_exhausted_windows(self):
+        now = int(time.time()*1000)
+        latch = cw.QuotaRevival()
+        def sample(pct, seq, generation):
+            return pct,now-20000+seq,now+60000+generation
+        z = sample(0,1,0)
+        positive = sample(73,2,1)
+        low = sample(12,2,1)
+        def observe(fh=None, weekly=None, *, chat="A", source="first-profile", watching=True):
+            quota = {"sourcePath":source}
+            for window, value in (("fiveHour",fh),("weekly",weekly)):
+                if value is not None:
+                    for suffix,v in zip(("RemainingPct","SampleAt","ValidUntilMs"),value):
+                        quota[window+suffix] = v
+            msg={"activeConv":{"id":chat},"quota":quota}
+            latch.observe(msg,watching)
+            return msg
+        observe(positive,low)
+        self.assertFalse(latch.start())                             # Already positive at launch
+        observe(z,z,chat="B",watching=False)
+        observe(positive,low,chat="B")
+        self.assertFalse(latch.start())                             # Never saw the exhausted sprite
+        observe(z,z,chat="C")
+        observe(positive,None,chat="C")
+        self.assertFalse(latch.start())                             # One of two spent windows is missing
+        observe(positive,z,chat="C")
+        self.assertFalse(latch.start())                             # One remains depleted
+        expired=(47,now-1000,now-1)
+        observe(positive,expired,chat="C")
+        self.assertFalse(latch.start())
+        msg=observe(positive,low,chat="C")
+        self.assertTrue(latch.start())
+        deadline=latch.pose_until
+        self.assertTrue(latch.active(msg))
+        observe(positive,low,chat="C")
+        self.assertFalse(latch.start())
+        self.assertEqual(latch.pose_until,deadline)
+        observe(z,z,chat="C")
+        observe(positive,low,chat="C")
+        self.assertFalse(latch.start())                             # Replaying old records is silent
+        observe(z,z,chat="D")
+        observe(sample(4,1,4),low,chat="D")
+        self.assertFalse(latch.start())                             # Same timestamp edited in place
+        observe(sample(4,3,0),sample(89,3,0),chat="D")
+        self.assertFalse(latch.start())                             # Window itself never advanced
+        observe(positive,low,chat="E")
+        self.assertFalse(latch.start())                             # Different conversation
+        observe(z,z,chat="F")
+        observe(positive,low,chat="F",source="second-profile")
+        self.assertFalse(latch.start())                             # Different account source
+        observe(z,None,chat=None)
+        observe(positive,None,chat=None)
+        self.assertFalse(latch.start())                             # Unknown conversation identity
+
+    def test_revival_pose_reply_approval_and_return_to_dizzy(self):
+        self.enterContext(patch.object(cw.time,"localtime",return_value=SimpleNamespace(tm_hour=12)))
+        self.w._opening_pending = False
+        self.host_visible(True)
+        t=int(time.time()*1000)-5000
+        def status(pct,seq,*,alerts=()):
+            self.w.status_fetched.emit({"ok":True,"activeConv":{"id":"A"},"isThinking":True,
+                "waitingAlerts":list(alerts),"quota":{"sourcePath":"first-profile",
+                "fiveHourRemainingPct":pct,"fiveHourSampleAt":t+seq*300,"fiveHourValidUntilMs":t+60000+seq*300}})
+        self.assertTrue((cw.FRAMES_DIR/"revived.png").is_file())
+        self.assertFalse(self.w._frames["revived"].isNull())
+        self.assertNotEqual(self.w._frames["revived"].toImage(),self.w._frames["dead"].toImage())
+        status(0,1)
+        self.assertEqual(self.w._effective_expr(),"dead")
+        alert={"convId":"A","kind":"permission","label":"等待审批"}
+        status(12,2,alerts=[alert])
+        self.assertEqual(self.w._effective_expr(),"strict")
+        self.assertEqual(self.w.bubble._mode,"alert")
+        self.click(self.w)
+        self.assertEqual(self.w.bubble._mode,"alert")
+        status(12,2)
+        revived=self.check_scene("quotaRevived")
+        self.assertEqual(self.w._effective_expr(),"revived")
+        deadline=self.w._revival.pose_until
+        self.assertAlmostEqual(deadline-time.monotonic(),5.,delta=.35)
+        self.click(self.w.bubble)
+        self.assertEqual(self.body(),revived[1])
+        self.click(self.w)
+        self.click(self.w)
+        self.click(self.w)
+        self.assertEqual(self.w._effective_expr(),"revived")
+        self.assertEqual(self.w._revival.pose_until,deadline)
+        status(12,2)
+        self.assertEqual(self.w._revival.pose_until,deadline)
+        with patch.object(cw.time,"monotonic",return_value=deadline+.001):
+            self.w._present_ambient()
+            self.assertEqual(self.w._effective_expr(),"dizzy")
+            self.check_scene("quotaLow")
+            status(12,2)
+            self.assertEqual(self.w._effective_expr(),"dizzy")
+        status(0,3)
+        status(67,4)
+        self.assertEqual(self.w._effective_expr(),"revived")
+        self.w.status["quota"]["fiveHourValidUntilMs"]=t
+        self.w._present_ambient()
+        self.assertEqual(self.w._effective_expr(),"think")
+        self.assertNotEqual(self.w._ambient_scene,"quotaRevived")
+        self.w._advance_poke_bubble()
+        self.assertNotEqual(self.w._effective_expr(),"revived")
+
+    def test_revival_dialogue_remains_answerable_after_the_five_second_portrait(self):
+        self.w._opening_pending = False
+        self.host_visible(True)
+        t=int(time.time()*1000)-5000
+        for i,pct in enumerate((0,12)):
+            self.w.status_fetched.emit({"ok":True,"activeConv":{"id":"A"},"quota":{"sourcePath":"test-profile",
+                "weeklyRemainingPct":pct,"weeklySampleAt":t+i*500,"weeklyValidUntilMs":t+60000+i*500}})
+        lines=self.check_scene("quotaRevived")
+        self.assertEqual(self.w._effective_expr(),"revived")
+        self.assertAlmostEqual(self.w._revival.reply_until-self.w._revival.pose_until,3.,delta=.001)
+        QtTest.QTest.qWait(6900)
+        self.assertEqual(self.w._effective_expr(),"dizzy")
+        self.assertEqual(self.body(),lines[0])
+        self.assertEqual(self.w._ambient_scene,"quotaRevived")
+        self.click(self.w.bubble)
+        self.assertEqual(self.body(),lines[1])
+        self.assertEqual(self.w._effective_expr(),"dizzy")
+        QtTest.QTest.qWait(1300)
+        self.assertEqual(self.body(),lines[1])       # The second bubble gets its usual reading time
+        self.w.bubble.hide()
+        self.w._present_ambient()
+        self.check_scene("quotaLow")
+
+    def test_docked_clip_edges_during_bob_press_release_combo_and_window_moves(self):
+        from math import ceil, pi
+        widget = self.w
+        point = QtCore.QPointF
+        rgba = QtGui.QImage.Format.Format_ARGB32_Premultiplied
+        # Paint only the actual source sprite's two cut rows, preserving their original alpha.
+        sprite = widget._frames["shy"].toImage()
+        width, height = sprite.width(), sprite.height()
+        strips = QtGui.QImage(sprite.size(),rgba)
+        strips.fill(QtCore.Qt.GlobalColor.transparent)
+        for x in range(width):
+            strips.setPixelColor(x,height-1,sprite.pixelColor(x,height-1))
+        for y in range(height):
+            strips.setPixelColor(width-1,y,sprite.pixelColor(width-1,y))
+        self.assertGreater(sum(bool(strips.pixelColor(width-1,y).alpha()) for y in range(height)),height//3)
+        self.assertGreater(sum(bool(strips.pixelColor(x,height-1).alpha()) for x in range(width)),width//2)
+        frames = []
+        for phase,duration in (("press",.070),("poke",.380),("combo",2.2)):
+            for n in range(ceil(duration*60)+1):
+                frames.append((phase,min(duration,n/60),0.))
+        for i in range(11):
+            frames.append(("",0.,i*pi/5))
+        widget._motion = True
+        for size in (72,116,220):
+            widget.prefs["size"] = size
+            widget._resize_for_prefs()
+            half=size/2
+            target=QtCore.QRectF(-half,-half,size,size)
+            for dpr in (1.,1.25,2.):
+                for right,bottom in ((-300,554),(1080,754),(2521,-90)):
+                    px,py,pw,ph = widget._compute_target_phys_pos(right,bottom,dpr)
+                    self.assertEqual((px+pw,py+ph),(right,bottom))
+                for index,(phase,elapsed,bob) in enumerate(frames):
+                    motion=widget._poke_motion
+                    motion.phase, motion.started = phase,0.
+                    motion.from_scale = (1.,1.) if phase=="press" else (1.06,.87)
+                    widget._phase=bob
+                    transform = widget._portrait_transform(size,elapsed,dpr)
+                    right_top=transform.map(point(half,-half))
+                    right_bottom=transform.map(point(half,half))
+                    left_bottom=transform.map(point(-half,half))
+                    gutter=1/dpr-1e-7
+                    self.assertGreaterEqual(min(right_top.x(),right_bottom.x()),widget.width()+gutter)
+                    self.assertGreaterEqual(min(left_bottom.y(),right_bottom.y()),widget.height()+gutter)
+                    if index%8==0 or phase not in ("poke","combo"):
+                        canvas=QtGui.QImage(round(widget.width()*dpr),round(widget.height()*dpr),rgba)
+                        canvas.setDevicePixelRatio(dpr)
+                        canvas.fill(QtCore.Qt.GlobalColor.transparent)
+                        painter=QtGui.QPainter(canvas)
+                        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+                        painter.setWorldTransform(transform)
+                        painter.drawImage(target,strips,QtCore.QRectF(strips.rect()))
+                        painter.end()
+                        image=canvas.constBits().tobytes()
+                        self.assertEqual(image.count(0),len(image),(size,dpr,phase,elapsed))
+
+    def test_shared_mouse_controls_and_standalone_fallback(self):
+        self.host_visible(True)
+        self.assertEqual(self.w.width() - self.w._pad_left, 116)
+        self.assertEqual(self.w.height() - self.w._pad_top, 116)
+        self.click(self.w)
+        self.assertEqual(self.body(), "私人判词")
+        self.click(self.w)
+        self.assertEqual(self.body(), "私人判词")
+        self.assertIsNone(self.w.dashboard)
+        self.click(self.w)
+        self.assertEqual(self.body(), self.expected.next("playful")[0])
+        QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.RightButton)
+        self.w.bridge.open_shared_overview.assert_called_once_with()
+        self.assertFalse(self.w.detail_card.isVisible())
+        self.w.bridge.open_shared_overview.return_value = None
+        with patch.object(QtWidgets.QToolTip, "showText") as notice:
+            QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.RightButton)
+            notice.assert_called_once()
+        self.assertFalse(self.w.detail_card.isVisible())
+        self.w.bridge.open_shared_overview.return_value = False
+        QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.RightButton)
+        self.assertTrue(self.w.detail_card.isVisible())
+        self.w.detail_card.hide()
+        with patch.object(self.w, "open_settings_dialog") as settings:
+            QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.RightButton, QtCore.Qt.KeyboardModifier.ShiftModifier)
+            settings.assert_called_once_with()
+        QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.MiddleButton)
+        self.assertTrue(self.w._collapsed)
+        self.assertEqual(self.w.size(), QtCore.QSize(30, 30))
+        self.assertFalse(self.w.bubble.isVisible())
+        self.click(self.w)
+        self.assertFalse(self.w._collapsed)
+        self.assertEqual(self.w.width() - self.w._pad_left, 116)
+        self.assertFalse(self.w.bubble.isVisible())
+
+    def test_gemini_audio_gestures_and_motion_preference(self):
+        self.w._opening_pending = False
+        self.host_visible(True)
+        self.w.prefs["soundEnabled"] = True
+        gem = {"soundSet":"nya", "motionMode":"system"}
+        self.enterContext(patch.object(self.w.feedback, "gemini", lambda: gem))
+        self.w.feedback.shared = True
+        voices = self.w.feedback.voices = Mock()
+        reduced = self.enterContext(patch.object(cw, "motion_enabled", return_value=False))
+        self.w._check_prefs_at = 0
+        self.w._tick_animation()
+        self.assertFalse(self.w._motion)
+        left = QtCore.Qt.MouseButton.LeftButton
+        for _ in range(3):
+            self.click(self.w)
+        self.assertEqual([c.args[0].stem for c in voices.play.call_args_list],
+                         ["nya_press","nya_release","nya_press","nya_release","nya_press","combo_chime"])
+        self.assertEqual(self.w._effective_expr(), "tsundere")
+        self.assertEqual(self.w._particles, [])
+        self.assertEqual(self.w._poke_motion.phase, "")
+        self.assertEqual(self.body(), self.expected.next("playful")[0])
+        voices.play.reset_mock()
+        self.click(self.w.bubble)
+        QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.MiddleButton)
+        self.click(self.w)
+        QtTest.QTest.mouseClick(self.w, QtCore.Qt.MouseButton.RightButton)
+        voices.play.assert_not_called()
+        QtTest.QTest.mousePress(self.w,left)
+        self.w._press_started -= .751
+        QtTest.QTest.mouseRelease(self.w,left)
+        self.assertEqual([c.args[0].stem for c in voices.play.call_args_list],["nya_press"])
+        gem.pop("motionMode")
+        self.w._check_prefs_at = 0
+        self.w._tick_animation()
+        self.assertTrue(self.w._motion)
+        gem["motionMode"] = "full"
+        self.w._check_prefs_at = 0
+        self.w._tick_animation()
+        self.assertTrue(self.w._motion)
+        self.click(self.w)
+        self.assertEqual(len(self.w._particles),3)
+        self.assertEqual(self.w._poke_motion.phase,"poke")
+        gem["motionMode"] = "system"
+        reduced.return_value = True
+        self.w._check_prefs_at = 0
+        self.w._tick_animation()
+        self.assertTrue(self.w._motion)
+        reduced.return_value = False
+        self.w._check_prefs_at = 0
+        self.w._tick_animation()
+        self.assertFalse(self.w._particles)
+        self.assertEqual(self.w._poke_motion.phase,"")
+
+    def test_thought_bubble_wrapping_scale_flip_hit_and_capture(self):
+        self.host_visible(True)
+        self.w._track_timer.stop()
+        self.w._anim_timer.stop()
+        bubble = self.w.bubble
+        phrase = self.expected.pool("poke")[5][0]
+        bubble.show_bubble("角色标题",phrase,"多余的提示",auto_hide_ms=8000)
+        self.assertEqual((bubble.title,bubble.footer),("",""))
+        self.assertEqual("".join(row[0] for row in bubble._rows),phrase)
+        self.assertEqual(len(bubble._rows),2)
+        screen = self.app.primaryScreen().availableGeometry()
+        for scale in (.65,1,1.6):
+            bubble.configure(scale,False)
+            self.w.move(screen.right()-self.w.width()-10,screen.bottom()-self.w.height()-10)
+            self.w._position_bubble()
+            self.assertEqual((bubble.left,bubble.below),(False,False))
+            self.assertEqual(bubble.size(),QtCore.QSize(round(222*scale),round(152*scale)))
+            self.w.move(screen.left(),screen.top())
+            self.w._position_bubble()
+            self.assertEqual((bubble.left,bubble.below),(True,True))
+            self.assertTrue(screen.contains(bubble.geometry()))
+            self.assertFalse(bubble.grab().isNull())
+        bubble.configure(1,False)
+        self.w.move(screen.right()-self.w.width()-10,screen.bottom()-self.w.height()-10)
+        self.w._position_bubble()
+        self.w._set_temp_expr("shy",1)
+        capture = os.environ.get("JIMI_BUBBLE_CAPTURE_DIR")
+        if capture:
+            scene = bubble.geometry().united(self.w.geometry())
+            canvas = QtGui.QImage(scene.size(),QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+            canvas.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(canvas)
+            painter.drawPixmap(self.w.pos()-scene.topLeft(), self.w.grab())
+            painter.drawPixmap(bubble.pos()-scene.topLeft(),bubble.grab())
+            painter.end()
+            folder=Path(capture)
+            folder.mkdir(parents=True,exist_ok=True)
+            self.assertTrue(canvas.save(str(folder/"claude-bubble.png")))
+        point = QtCore.QPointF(bubble.width()/2,bubble.height()/3)
+        self.app.sendEvent(bubble,QtGui.QEnterEvent(point,point,point))
+        self.assertFalse(bubble._timer.isActive())
+        self.app.sendEvent(bubble,QtCore.QEvent(QtCore.QEvent.Type.Leave))
+        self.assertTrue(bubble._timer.isActive())
+        self.click(bubble)
+        self.assertEqual(self.body(),"私人判词")
+        self.status(alerts=[{"convId":"test","kind":"permission","projectName":"气泡测试","label":"终端命令待授权","summary":"git status"}])
+        self.assertEqual(bubble._mode,"alert")
+        self.assertTrue(bubble.windowFlags() & QtCore.Qt.WindowType.WindowTransparentForInput)
+        self.assertIn("气泡测试",bubble.title)
+        self.assertTrue(bubble._timer.isActive())
+        self.assertLessEqual(bubble._timer.remainingTime(),4200)
+        self.assertEqual(bubble.body,"终端命令待授权\ngit status")
+
+    def test_text_ink_centered_in_ellipse_for_dialogue_and_approval(self):
+        bubble = self.w.bubble
+        for text, title, footer, count in (("我有点头晕。","","",1), ("这行说完。\n再接一句。","","",2),
+                                            ("这行说完。\n再接一句。\n还有一句。","","",3),
+                                            ("等待许可\n查看工作区","【项目】确认","先看清请求。",4)):
+            for below in (False,True):
+                for left in (False,True):
+                    bubble.configure(1,False,left,below)
+                    bubble.show_bubble(title,text,footer,mode="alert" if title else "normal",auto_hide_ms=0)
+                    self.assertEqual(len(bubble._rows),count)
+                    img=bubble.grab().toImage()
+                    colors={QtGui.QColor(row[3]).rgb() for row in bubble._rows}
+                    cy=95 if below else 57
+                    xs,ys=[],[]
+                    for y in range(cy-40,cy+41):
+                        for x in range(30,193):
+                            if img.pixelColor(x,y).rgb() in colors:
+                                xs.append(x)
+                                ys.append(y)
+                    self.assertTrue(xs)
+                    self.assertAlmostEqual((min(xs)+max(xs))/2,111,delta=3)
+                    self.assertAlmostEqual((min(ys)+max(ys))/2,cy,delta=2.5)
+
+    def test_windows_reuses_approval_bubble_without_intercepting_next_click(self):
+        # The offscreen Qt plugin cannot reveal stale WS_EX_TRANSPARENT bits on a real HWND.
+        import subprocess
+        program = """
+import ctypes
+from ctypes import wintypes
+from PySide6 import QtCore, QtWidgets
+from speech_bubble import SpeechBubbleWindow
+app = QtWidgets.QApplication([])
+bubble = SpeechBubbleWindow()
+bubble.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+for approval in (False, True, False):
+    bubble.show_bubble('项目', '终端命令待审核', mode='alert' if approval else 'normal', click_through=approval)
+    app.processEvents()
+    style = ctypes.windll.user32.GetWindowLongW(wintypes.HWND(int(bubble.winId())), -20)
+    assert style & 0x08000000
+    assert bool(style & 0x20) == approval
+bubble.close()
+"""
+        env = {**os.environ,"QT_QPA_PLATFORM":"windows","PYTHONIOENCODING":"utf-8"}
+        subprocess.run([sys.executable,"-c",program],env=env,check=True,
+                       cwd=Path(__file__).resolve().parents[1]/"widget",timeout=10)
+
+    def test_launch_shared_overview_with_registered_node(self):
+        with tempfile.TemporaryDirectory(prefix="Claude 统一挂件 ") as folder, patch.dict(os.environ, {
+            "JIMI_OBSERVER_HOME": folder, "CLAUDE_OBSERVER_DATA_DIR": folder, "CLAUDE_OBSERVER_NODE_EXE": "",
+        }):
+            root = Path(folder)
+            node = shutil.which("node")
+            self.assertIsNotNone(node)
+            (root / "runtime.json").write_text(json.dumps({"node": node}), encoding="utf-8")
+            bridge = cw.LocalServerBridge()
+            self.assertFalse(bridge.open_shared_overview())
+            (root / "overview.cjs").write_text(
+                "require('node:fs').writeFileSync('args.json', JSON.stringify(process.argv.slice(2)));",
+                encoding="utf-8")
+            launch = cw.subprocess.Popen
+            children = []
+            def start(*args, **kwargs):
+                children.append(launch(*args, **kwargs))
+                return children[-1]
+            with patch.object(cw.subprocess, "Popen", start):
+                self.assertTrue(bridge.open_shared_overview())
+            self.assertEqual(children[0].wait(timeout=3), 0)
+            result = root / "args.json"
+            self.assertEqual(json.loads(result.read_text(encoding="utf-8")), ["--open", "claude"])
+
+    def test_press_release_reentry_cancel_and_fold(self):
+        self.w._opening_pending = False
+        self.host_visible(True)
+        self.w._set_temp_expr("idle", 1)
+        center = QtCore.QPoint(self.w.width() - 55, self.w.height() - 55)
+        left = QtCore.Qt.MouseButton.LeftButton
+        capture = os.environ.get("JIMI_MOTION_CAPTURE_DIR")
+        def frame(name):
+            self.w.repaint()
+            pixmap = self.w.grab()
+            self.assertFalse(pixmap.isNull())
+            if capture:
+                target = QtGui.QImage(160,160,QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+                target.fill(QtCore.Qt.GlobalColor.transparent)
+                painter = QtGui.QPainter(target)
+                painter.drawPixmap(138 - self.w.width(), 138 - self.w.height(), pixmap)
+                painter.end()
+                folder = Path(capture)
+                folder.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(target.save(str(folder / (name + ".png"))))
+            return self.w._poke_motion.sample(time.monotonic())
+
+        self.assertEqual(frame("idle"), (1,1,1,1,0,0))
+        QtTest.QTest.mousePress(self.w, left, pos=center)
+        QtTest.QTest.qWait(105)
+        self.assertEqual(frame("pressed")[:2], (1.06,.87))
+        QtTest.QTest.qWait(75)
+        self.assertEqual(self.w._poke_motion.sample(time.monotonic())[:2], (1.06,.87))
+        self.assertEqual(self.calls.call_count, 0)
+        QtTest.QTest.mouseRelease(self.w, left, pos=center)
+        QtTest.QTest.qWait(145)
+        ox, oy, ix, iy, angle, _ = frame("overshoot")
+        self.assertLess(ox*ix, 1)
+        self.assertGreater(oy*iy, 1.025)
+        self.assertGreater(angle, 1)
+        self.assertEqual(self.body(), "私人判词")
+        QtTest.QTest.qWait(350)
+        self.assertEqual(frame("settled"), (1,1,1,1,0,0))
+        self.assertEqual(self.w._effective_expr(), "shy")
+        QtTest.QTest.mouseClick(self.w,left,pos=center)
+        QtTest.QTest.mouseClick(self.w,left,pos=center)
+        self.assertEqual(self.w._poke_motion.phase, "combo")
+        self.assertEqual(self.body(), self.expected.next("playful")[0])
+        QtTest.QTest.qWait(240)
+        self.assertLess(self.w._poke_motion.sample(time.monotonic())[-1], -2)
+        QtTest.QTest.mousePress(self.w,left,pos=center)
+        self.assertEqual(self.w._poke_motion.phase, "press")
+        QtTest.QTest.mouseMove(self.w, center + QtCore.QPoint(15,0))
+        QtTest.QTest.mouseRelease(self.w,left,pos=center + QtCore.QPoint(15,0))
+        self.assertEqual(self.calls.call_count, 3)
+        self.assertEqual(self.w._poke_motion.phase, "")
+        QtTest.QTest.mousePress(self.w,left,pos=center)
+        self.w.collapse_to_corner_tab()
+        self.w.expand_from_corner_tab()
+        QtTest.QTest.mouseRelease(self.w,left,pos=center)
+        self.assertEqual(self.calls.call_count, 3)
+        self.assertEqual(self.w._poke_motion.sample(time.monotonic()), (1,1,1,1,0,0))
+
+
+if __name__ == "__main__":
+    unittest.main()

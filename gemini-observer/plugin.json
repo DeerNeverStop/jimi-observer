@@ -1,0 +1,7 @@
+{
+  "name": "jimi-observer-sidecar",
+  "displayName": "基米小屋",
+  "version": "1.0.0",
+  "description": "在 Antigravity 侧栏摸摸基米、听她接话，或查看官方额度入口。",
+  "logo": "assets/logo.png"
+}
