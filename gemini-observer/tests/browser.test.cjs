@@ -22,7 +22,7 @@ test('Chromium renders both skins, all poses, centered dialogue, audio, real poi
     const child=spawn(browser,['--headless=new','--no-first-run','--disable-background-networking',
       '--disable-extensions','--mute-audio','--remote-debugging-pipe','--user-data-dir='+profile,'about:blank'],
       {windowsHide:true,stdio:['ignore','ignore','ignore','pipe','pipe']});
-    const exited = once(child,'exit');
+    const exited = once(child,'close');
     let sequence=0, session;
     const pending=new Map();
     let buffer='';
@@ -40,13 +40,23 @@ test('Chromium renders both skins, all poses, centered dialogue, audio, real poi
     });
     const call=(method,params={},sid=session)=>new Promise((resolve,reject)=>{
       const id=++sequence; pending.set(id,{resolve,reject});
-      child.stdio[3].write(JSON.stringify({id,method,params,sessionId:sid})+'\0');
+      const request={id,method,params};
+      if (sid) request.sessionId=sid;
+      child.stdio[3].write(JSON.stringify(request)+'\0');
     });
     t.after(async()=>{
-      if (child.exitCode===null) { void call('Browser.close',{},null).catch(()=>{}); await Promise.race([exited,pause(1000)]); }
+      if (child.exitCode===null) { void call('Browser.close',{},null).catch(()=>{}); await Promise.race([exited,pause(3000)]); }
       if (child.exitCode===null) child.kill();
       await exited;
-      fs.rmSync(profile,{recursive:true,force:true,maxRetries:8,retryDelay:120});
+      // A macOS Chromium helper can still finish a profile write as the parent closes.
+      // Retry the traversal, not just the rmdir of a directory that gained a new file.
+      for (let attempt=0;;attempt++) {
+        try { await fs.promises.rm(profile,{recursive:true,force:true}); break; }
+        catch (error) {
+          if (!['ENOTEMPTY','EBUSY','EPERM'].includes(error.code) || attempt>=12) throw error;
+          await pause(100 + attempt * 75);
+        }
+      }
     });
     const targets=await call('Target.getTargets');
     const target=targets.targetInfos.find(t=>t.type==='page');

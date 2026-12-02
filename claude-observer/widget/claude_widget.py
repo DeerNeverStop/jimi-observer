@@ -1533,15 +1533,13 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._tick_window_follow()
 
     def _compute_target_phys_pos(self, right: int, bottom: int, target_dpr: float) -> tuple[int, int, int, int]:
-        # For an existing HWND, use the extent Windows actually moves. A remote
-        # display transition can leave GetDpiForWindow at 192 while Qt's WinDisc
-        # backing store has already switched to 96 DPI (or vice versa).
-        rect = get_window_phys_rect(int(self.winId())) if self.isVisible() else None
-        if rect and rect[2] > rect[0] and rect[3] > rect[1]:
-            phys_w, phys_h = rect[2] - rect[0], rect[3] - rect[1]
-        else:
-            phys_w = round(self.width() * target_dpr)
-            phys_h = round(self.height() * target_dpr)
+        # The Qt fixed size describes the whole raster, including the room left
+        # of the hair and soul. A layered HWND can retain its previous physical
+        # extent after reconnect or a monitor change. Refit it instead of using
+        # that stale extent to choose the next anchor.
+        dpr = self.devicePixelRatioF() if self.isVisible() else target_dpr
+        pixels = self.minimumSize() * dpr  # QSize rounds half-pixels exactly like Qt's backing store.
+        phys_w, phys_h = pixels.width(), pixels.height()
         inset = 5 if self._collapsed else 0
         return right - phys_w - inset, bottom - phys_h - inset, phys_w, phys_h
 

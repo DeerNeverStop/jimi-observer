@@ -148,13 +148,14 @@ class QuotaWidgetTest(unittest.TestCase):
         self.assertIsNone(self.w.dialogue.take_reply())
         self.assertEqual(self.w._effective_expr(), "strict")
 
-    def test_dock_uses_actual_hwnd_extent_across_display_dpi_transitions(self):
+    def test_dock_matches_qt_raster_across_display_dpi_transitions(self):
         self.host_visible(True)
-        for target_dpr,actual_w,actual_h in ((2.,140,150),(1.,280,300),(1.25,175,188)):
-            with patch.object(cw,"get_window_phys_rect",return_value=(-60,19,-60+actual_w,19+actual_h)):
-                x,y,w,h=self.w._compute_target_phys_pos(-123,486,target_dpr)
-                self.assertEqual((w,h),(actual_w,actual_h))
-                self.assertEqual((x+actual_w,y+actual_h),(-123,486))
+        for qt_dpr,target_dpr,old_w,old_h in ((1.,2.,280,300),(2.,1.,140,150),(1.5,1.5,140,150),(1.25,2.,175,149),(1.75,1.,140,150)):
+            with patch.object(self.w,"devicePixelRatioF",return_value=qt_dpr), \
+                    patch.object(cw,"get_window_phys_rect",return_value=(-60,19,-60+old_w,19+old_h)):
+                x,y,w,h = self.w._compute_target_phys_pos(-123,486,target_dpr)
+                self.assertEqual(QtCore.QSize(w,h),QtCore.QSize(140,150)*qt_dpr)
+                self.assertEqual((x+w,y+h),(-123,486))
 
     def test_quota_pose_survives_gestures_but_not_expiry_or_conversation_change(self):
         self.enterContext(patch.object(cw.time,"localtime",return_value=SimpleNamespace(tm_hour=12)))
@@ -370,6 +371,10 @@ class QuotaWidgetTest(unittest.TestCase):
                     right_bottom=transform.map(point(half,half))
                     left_bottom=transform.map(point(-half,half))
                     gutter=1/dpr-1e-7
+                    # The two dock edges may bleed, but the hair and soul on
+                    # the free side must stay inside the actual painting area.
+                    left_top=transform.map(point(-half,-half))
+                    self.assertGreaterEqual(min(left_top.x(),left_bottom.x()),1/dpr,(size,dpr,phase,elapsed))
                     self.assertGreaterEqual(min(right_top.x(),right_bottom.x()),widget.width()+gutter)
                     self.assertGreaterEqual(min(left_bottom.y(),right_bottom.y()),widget.height()+gutter)
                     if index%8==0 or phase not in ("poke","combo"):
@@ -547,6 +552,50 @@ class QuotaWidgetTest(unittest.TestCase):
                     self.assertTrue(xs)
                     self.assertAlmostEqual((min(xs)+max(xs))/2,111,delta=3)
                     self.assertAlmostEqual((min(ys)+max(ys))/2,cy,delta=2.5)
+
+    def test_stale_native_extent_repaired_in_both_axes_and_right_bottom_remain_docked(self):
+        # QWidget's fixed logical size can survive a display transition while
+        # the real layered window keeps its old physical size, clipping the art.
+        import subprocess
+        program = r"""
+from PySide6 import QtCore, QtWidgets
+import win32_tracker as win
+import claude_widget as cw
+app=QtWidgets.QApplication([])
+window=QtWidgets.QWidget(None, QtCore.Qt.WindowType.FramelessWindowHint | QtCore.Qt.WindowType.Tool)
+window.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+window.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground)
+window.setFixedSize(140,150)
+window._collapsed=False
+window.show()
+app.processEvents()
+hwnd=int(window.winId())
+tracker=win.Win32ClaudeTracker()
+tracker.find_covering_window_above=lambda *_:0
+try:
+    dpr=window.devicePixelRatioF()
+    # Target-monitor DPI can lag Qt's actual canvas on remote desktop reconnect.
+    left,top,_,_=win.get_window_phys_rect(hwnd)
+    expected=window.minimumSize()*dpr
+    right,bottom=left+expected.width(),top+expected.height()
+    target=cw.ClaudeMascotWidget._compute_target_phys_pos(window, right,bottom, dpr+.5)
+    x,y,w,h=target
+    assert (w,h)==(expected.width(),expected.height())
+    assert (x+w,y+h)==(right,bottom)
+    flags=win.SWP_NOACTIVATE|win.SWP_NOZORDER|win.SWP_NOSENDCHANGING
+    for bad_w,bad_h in ((w-36,h),(w,h-27),(w-36,h-27),(w+32,h+21)):
+        # Include the already-correct origin: the old early return masked this case.
+        win.user32.SetWindowPos(hwnd, None, x,y,bad_w,bad_h,flags)
+        assert win.get_window_phys_rect(hwnd)==(x,y,x+bad_w,y+bad_h)
+        tracker.sync_bonded_layer(hwnd,0,0,*target)
+        app.processEvents()
+        assert win.get_window_phys_rect(hwnd)==(x,y,right,bottom), (target,win.get_window_phys_rect(hwnd))
+finally:
+    window.close()
+"""
+        env = {**os.environ, "QT_QPA_PLATFORM":"windows", "PYTHONIOENCODING":"utf-8"}
+        subprocess.run([sys.executable,"-c",program],env=env,check=True,
+                       cwd=Path(__file__).resolve().parents[1]/"widget",timeout=15)
 
     def test_windows_reuses_approval_bubble_without_intercepting_next_click(self):
         # The offscreen Qt plugin cannot reveal stale WS_EX_TRANSPARENT bits on a real HWND.

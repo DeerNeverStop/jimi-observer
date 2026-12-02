@@ -498,41 +498,35 @@ class Win32ClaudeTracker:
         covering_hwnd = self.find_covering_window_above(target_hwnd, target_pid, region, own_hwnds)
         cur_rect = get_window_phys_rect(widget_hwnd)
         pos_match = bool(cur_rect and cur_rect[0] == int(phys_x) and cur_rect[1] == int(phys_y))
+        size_match = bool(cur_rect and cur_rect[2] - cur_rect[0] == phys_w and cur_rect[3] - cur_rect[1] == phys_h)
+        flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        if pos_match:
+            flags |= SWP_NOMOVE
+        if size_match:
+            flags |= SWP_NOSIZE
         ex = int(user32.GetWindowLongW(wt.HWND(widget_hwnd), GWL_EXSTYLE))
         is_top = bool(ex & WS_EX_TOPMOST)
 
         if covering_hwnd == 0:
             self.last_insert_after = -1
             self.last_layer_mode = "topmost-uncovered"
-            if is_top and pos_match:
+            if is_top and pos_match and size_match:
                 return
-            if is_top and not pos_match:
-                flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-                user32.SetWindowPos(wt.HWND(widget_hwnd), HWND_TOP, int(phys_x), int(phys_y), 0, 0, flags)
-                return
-            flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-            if pos_match:
-                flags |= SWP_NOMOVE
-            user32.SetWindowPos(wt.HWND(widget_hwnd), HWND_TOPMOST, int(phys_x), int(phys_y), 0, 0, flags)
+            if is_top:
+                flags |= SWP_NOZORDER
+            insert_after = HWND_TOPMOST
         else:
             self.last_insert_after = covering_hwnd
             self.last_layer_mode = "sandwiched-covered"
             if is_top:
                 user32.SetWindowPos(
-                    wt.HWND(widget_hwnd),
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
+                    wt.HWND(widget_hwnd), HWND_NOTOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 )
-            elif pos_match and self._is_sandwiched_between(widget_hwnd, covering_hwnd, target_hwnd, own_hwnds):
+            elif pos_match and size_match and self._is_sandwiched_between(widget_hwnd, covering_hwnd, target_hwnd, own_hwnds):
                 return
-            flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-            if pos_match and not is_top:
-                flags |= SWP_NOMOVE
-            user32.SetWindowPos(wt.HWND(widget_hwnd), wt.HWND(covering_hwnd), int(phys_x), int(phys_y), 0, 0, flags)
+            insert_after = wt.HWND(covering_hwnd)
+        user32.SetWindowPos(wt.HWND(widget_hwnd), insert_after, phys_x, phys_y, phys_w, phys_h, flags)
 
     def sync_bubble_layer(
         self,

@@ -402,6 +402,7 @@ function handleToolCall(name, args = {}) {
 }
 
 function sendMessage(msg) {
+  if (shuttingDown) return;
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
@@ -516,13 +517,18 @@ function gracefulShutdown(reason) {
   appendLog(`shutdown triggered by ${reason}`);
   stopManagedWidget();
   engine.dispose();
-  process.exit(0);
+  // The client can close stdin immediately after sending a request. On macOS
+  // and Linux stdout pipes are asynchronous; the embedded card can exceed the
+  // pipe buffer. EOF must deliver every queued JSON-RPC response in full.
+  process.stdin.destroy();
+  if (!process.stdout.destroyed) process.stdout.end();
 }
 
 process.stdin.on('end', () => gracefulShutdown('stdin-eof'));
 process.stdin.on('close', () => gracefulShutdown('stdin-close'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.stdout.on('error', () => gracefulShutdown('stdout-closed'));
 
 if (HOST_PPID > 0) {
   const hostWatchdog = setInterval(() => {

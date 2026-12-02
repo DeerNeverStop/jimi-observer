@@ -17,7 +17,8 @@ import Foundation
         self.screen = screen
         NSWindow.allowsAutomaticWindowTabbing = false
         let width = min(410, screen.width * 0.48), height = min(290, screen.height * 0.52)
-        self.windows = [0.12, 0.75].enumerated().map { i, fraction in
+        let positions: [CGFloat] = [0.12, 0.75]
+        self.windows = positions.enumerated().map { i, fraction in
             let rect = CGRect(x: screen.minX + (screen.width - width) * fraction,
                               y: screen.minY + (screen.height - height - 36) * fraction,
                               width: width, height: height)

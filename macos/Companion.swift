@@ -119,7 +119,6 @@ class InteractionView: NSView {
 
 class PetView: InteractionView {
     var image: NSImage?
-    var mask: NSBitmapImageRep?
     var label = ""
     var collapsed = false
     var motion = true
@@ -156,13 +155,12 @@ class PetView: InteractionView {
     func accepts(_ point: CGPoint) -> Bool {
         guard bounds.contains(point) else { return false }
         if collapsed { return true }
-        guard let mask = mask, bounds.width > 0, bounds.height > 0 else { return false }
+        guard let image = image, bounds.width > 0, bounds.height > 0 else { return false }
         let p = point.applying(transform(at: ProcessInfo.processInfo.systemUptime).inverted())
         guard bounds.contains(p) else { return false }
-        let x = Int(limit(p.x / bounds.width * CGFloat(mask.pixelsWide), 0, CGFloat(mask.pixelsWide - 1)))
-        // NSBitmapImageRep pixel rows follow the underlying CGImage (top to bottom).
-        let y = Int(limit((1 - p.y / bounds.height) * CGFloat(mask.pixelsHigh), 0, CGFloat(mask.pixelsHigh - 1)))
-        return (mask.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.08
+        let pixel = 1 / max(1, window?.backingScaleFactor ?? 1)
+        return image.hitTest(CGRect(x: p.x - pixel / 2, y: p.y - pixel / 2, width: pixel, height: pixel),
+                             withDestinationRect: bounds, context: nil, hints: nil, flipped: isFlipped)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -297,12 +295,9 @@ final class AudioBank {
 
 struct Sprite {
     let image: NSImage
-    let mask: NSBitmapImageRep
     init?(_ file: String) {
-        guard file.hasPrefix("/"), let img = NSImage(contentsOfFile: file),
-              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        guard file.hasPrefix("/"), let img = NSImage(contentsOfFile: file), img.isValid else { return nil }
         image = img
-        mask = NSBitmapImageRep(cgImage: cg)
     }
 }
 
@@ -470,7 +465,6 @@ struct Sprite {
         let key = temporary.isEmpty ? base : temporary
         let sprite = sprites[key] ?? sprites["idle"]
         pet.image = sprite?.image
-        pet.mask = sprite?.mask
         pet.resting = !["dead","dizzy"].contains(key)
         pet.needsDisplay = true
     }
@@ -677,39 +671,57 @@ func selfTest() {
                 require((f.y == 0) == bubble.above && (f.x == 1) == bubble.tailRight, "bubble direction")
             }
         }
-        for degrees in stride(from: -2.0, through: 2, by: 0.1) {
-            let t = spriteTransform(size: CGSize(width:s,height:s), angle: CGFloat(degrees) * .pi / 180, sx:1.06, sy:0.87)
-            for y in [CGFloat(0),s] {
-                require(CGPoint(x:s,y:y).applying(t).x >= s - 0.00001, "right cut line")
-                require(CGPoint(x:0,y:y).applying(t).x >= -0.00001, "left outline kept inside")
+        for (sx,sy) in [(0.97,1.04),(1.0,1.022),(1.06,0.87),(1.04 * 1.06,0.94 * 0.87)] {
+            for degrees in stride(from: -2.0, through: 2, by: 0.1) {
+                let t = spriteTransform(size: CGSize(width:s,height:s), angle: CGFloat(degrees) * .pi / 180, sx:CGFloat(sx), sy:CGFloat(sy))
+                for y in [CGFloat(0),s] {
+                    require(CGPoint(x:s,y:y).applying(t).x >= s - 0.00001, "right cut line")
+                    require(CGPoint(x:0,y:y).applying(t).x >= -0.00001, "left outline kept inside")
+                }
+                for x in [CGFloat(0),s] { require(CGPoint(x:x,y:0).applying(t).y < 0.00001, "bottom cut line") }
             }
-            for x in [CGFloat(0),s] { require(CGPoint(x:x,y:0).applying(t).y < 0.00001, "bottom cut line") }
         }
     }
 }
 
 @MainActor func uiSmoke() {
-    // A solid fixture makes every point clickable. Rendering reads no other window and sends no system events.
-    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:16,pixelsHigh:16,
-        bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,
-        bytesPerRow:0,bitsPerPixel:0), let screen = NSScreen.main else {
-        require(false, "AppKit window server and pixel buffer required")
+    // Exercise shipped artwork with real alpha; capture only the test view, never another app or the screen.
+    guard let screen = NSScreen.main else {
+        require(false, "AppKit window server required")
         return
     }
-    for x in 0..<16 { for y in 0..<16 { bitmap.setColor(.systemPurple, atX: x, y: y) } }
-    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-    defer { try? FileManager.default.removeItem(at:file) }
-    guard let png = bitmap.representation(using:.png, properties:[:]), (try? png.write(to:file)) != nil else {
-        require(false, "PNG fixture"); return
-    }
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    let frameDir = root.appendingPathComponent("codex-observer/assets/frames", isDirectory: true)
+    let files = Dictionary(uniqueKeysWithValues: ["idle","dizzy","revived"].map { ($0,frameDir.appendingPathComponent($0+".png").path) })
     var output = [Message]()
     let widget = Companion(host:"codex", sender: { output.append($0) })
     defer { widget.stop() }
     let fake = CGRect(x:(screen.visibleFrame.midX - 250).rounded(),y:(screen.visibleFrame.midY - 160).rounded(),width:500,height:320)
     var subject: CGRect? = fake
     widget.testWindow = { subject.map { ($0,42) } }
-    widget.receive(["type":"configure","frames":["idle":file.path,"dizzy":file.path,"revived":file.path],"size":116])
+    widget.receive(["type":"configure","frames":files,"size":116])
     require(widget.visible && widget.petPanel.isVisible && widget.petPanel.frame.maxX == fake.maxX, "real panel shown")
+    for role in ["codex","claude"] {
+        let url = root.appendingPathComponent(role+"-observer/assets/frames/idle.png")
+        guard let sprite = Sprite(url.path),
+              let sampled = widget.pet.bitmapImageRepForCachingDisplay(in:widget.pet.bounds) else {
+            require(false,"packaged PNG and backing bitmap: " + role); return
+        }
+        widget.pet.image = sprite.image
+        widget.pet.motion = false
+        widget.pet.needsDisplay = true
+        widget.pet.displayIfNeeded()
+        widget.pet.cacheDisplay(in:widget.pet.bounds,to:sampled)
+        let y = sampled.pixelsHigh / 2
+        let centerAlpha = sampled.colorAt(x:sampled.pixelsWide / 2,y:y)?.alphaComponent ?? 0
+        let leftAlpha = sampled.colorAt(x:1,y:y)?.alphaComponent ?? 1
+        require(centerAlpha > 0.8 && leftAlpha < 0.1, "rendered PNG alpha: \(role), center=\(centerAlpha), left=\(leftAlpha)")
+        require(widget.pet.accepts(CGPoint(x:58,y:58)) && !widget.pet.accepts(CGPoint(x:1,y:58)),
+                "hit testing matches rendered pixels: " + role)
+        require(widget.pet.accepts(CGPoint(x:114,y:2)) && !widget.pet.accepts(CGPoint(x:114,y:114)),
+                "opaque lower right and transparent upper right: " + role)
+    }
+    widget.updateImage()
     let point = CGPoint(x:widget.petPanel.frame.midX,y:widget.petPanel.frame.midY)
     var eventTrace = [String]()
     func mouse(_ view: InteractionView, _ type: NSEvent.EventType, _ p: CGPoint, _ modifiers: NSEvent.ModifierFlags = []) {
@@ -731,7 +743,7 @@ func selfTest() {
     let tapped = output.filter { $0["type"] as? String == "tap" }
     let local = widget.petPanel.convertPoint(fromScreen:point)
     require(tapped.count == 3 && tapped.last?["combo"] as? Bool == true,
-            "real panel three clicks (emitted=\(tapped), panel=\(widget.petPanel.frame), view=\(widget.pet.bounds), local=\(local), mask=\(String(describing: widget.pet.mask?.colorAt(x:8,y:8)?.alphaComponent)), accepts=\(widget.pet.accepts(local)), events=\(eventTrace))")
+            "real panel three clicks (emitted=\(tapped), panel=\(widget.petPanel.frame), view=\(widget.pet.bounds), local=\(local), accepts=\(widget.pet.accepts(local)), events=\(eventTrace))")
     mouse(widget.pet,.rightMouseDown,point)
     require(output.last?["type"] as? String == "quota", "right click")
     for top in [false,true] {
