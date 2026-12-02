@@ -7,6 +7,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const {once} = require('node:events');
+const {execFileSync,spawn} = require('node:child_process');
 const {setTimeout:delay} = require('node:timers/promises');
 const {createMacMarket,macCli} = require('../mac-install.cjs');
 const {isDesktopHost,quotaText,startMacWidget} = require('../server/macos.cjs');
@@ -14,7 +15,22 @@ const {createWidgetSampler} = require('../server/widget.cjs');
 
 test('Desk app ancestors qualify; launching its bundled CLI in a terminal does not', () => {
   const rows = {45:'32 /Applications/Codex.app/Contents/Resources/codex',32:'12 /Applications/Codex.app/Contents/MacOS/Codex'};
-  assert.equal(isDesktopHost(45,pid => rows[pid]),true);
+  const metadata = {CFBundleIdentifier:'com.openai.codex',CFBundleExecutable:'Codex'};
+  const host = () => isDesktopHost(45,pid => rows[pid],() => metadata);
+  assert.equal(host(),true);
+  rows[32] = '12 /Applications/My Test Folder/ChatGPT.app/Contents/MacOS/ChatGPT';
+  metadata.CFBundleExecutable = 'ChatGPT';
+  assert.equal(host(),true);
+  rows[32] = '12 /Applications/My Test Folder/My Renamed App.app/Contents/MacOS/ChatGPT';
+  assert.equal(host(),true);
+  metadata.CFBundleIdentifier = 'com.openai.chat';
+  assert.equal(host(),false);
+  metadata.CFBundleIdentifier = 'com.openai.codex';
+  rows[32] = '12 /Applications/My Test Folder/My Renamed App.app/Contents/MacOS/helper';
+  assert.equal(host(),false);
+  rows[32] = '12 /Applications/ChatGPT.app/Contents/Frameworks/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper';
+  metadata.CFBundleIdentifier = 'com.openai.codex.helper'; metadata.CFBundleExecutable = 'ChatGPT Helper';
+  assert.equal(host(),false);
   rows[32] = '3 /bin/zsh';
   rows[3] = '2 /Applications/Codex.app/Contents/MacOS/Codex';
   assert.equal(isDesktopHost(45,pid => rows[pid]),false);
@@ -23,6 +39,28 @@ test('Desk app ancestors qualify; launching its bundled CLI in a terminal does n
   const stop = startMacWidget(null,null,{desktop:()=>false,launch:()=>assert.fail('terminal opened a widget')});
   stop();
 });
+
+test('Darwin ps and binary plist identify a running main executable in a renamed bundle',
+  {skip:process.platform !== 'darwin'}, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(),'jimi desktop host '));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const contents = path.join(dir,'Renamed With Spaces.app','Contents');
+    const app = path.join(contents,'MacOS','Test Host');
+    fs.mkdirSync(path.dirname(app),{recursive:true});
+    fs.copyFileSync('/bin/sleep',app); fs.chmodSync(app,0o755);
+    const plist = path.join(contents,'Info.plist');
+    function identify(id) {
+      fs.writeFileSync(plist,'<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>'+
+        id+'</string><key>CFBundleExecutable</key><string>Test Host</string></dict></plist>');
+      execFileSync('/usr/bin/plutil',['-convert','binary1',plist]);
+    }
+    identify('com.openai.codex');
+    const child = spawn(app,['25'],{stdio:'ignore'});
+    t.after(()=>{ if (child.exitCode === null) child.kill(); });
+    await once(child,'spawn');
+    assert.equal(isDesktopHost(child.pid),true);
+    identify('com.openai.chat'); assert.equal(isDesktopHost(child.pid),false);
+  });
 
 test('macOS widget samples local usage, shares one owner and takes over after its MCP exits', {timeout:5000}, async t => {
   const probe = net.createServer();

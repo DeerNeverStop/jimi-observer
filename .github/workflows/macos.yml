@@ -26,10 +26,11 @@ jobs:
           uname -m
           sh macos/build-universal.sh
           macos/bin/JimiWidget --ui-smoke
+          node macos/window-tracking-smoke.cjs
       - name: Run project tests
         run: |
           python3 -B -X utf8 对白改稿/sync.py --check
-          node --test tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
+          node --test --test-concurrency=2 tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
       - name: Exercise clean installation, registration, health checks and removal
         run: |
           npm install --global @openai/codex@0.163.0

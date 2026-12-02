@@ -66,16 +66,16 @@ function samePath(a, b) {
 
 function findMarket() {
   const entries = cli('marketplace', 'list').marketplaces.filter(row => row.name === market);
-  if (entries.some(row => !samePath(row.root, marketRoot))) {
+  if (entries.some(row => !samePath(row.root, marketRoot) && !(mac && samePath(row.root, root)))) {
     throw new Error('已存在其他来源的同名市场 ' + market + '。请从已登记的原目录管理观察台。');
   }
-  return entries.length > 0;
+  return entries[0] || null;
 }
 
 function plugins() {
   const rows = cli('list', '--marketplace', market, '--available');
   for (const row of [...rows.installed, ...rows.available].filter(row => row.pluginId === selector)) {
-    if (row.source?.source !== 'local' || !(mac ? macMarket.accepts(row.source.path) : samePath(row.source.path, __dirname))) {
+    if (row.source?.source !== 'local' || !(samePath(row.source.path, __dirname) || macMarket?.accepts(row.source.path))) {
       throw new Error('同名插件指向不同的来源目录，已停止操作。');
     }
   }
@@ -97,20 +97,25 @@ function checkCache(dir) {
 
 function install() {
   const existing = findMarket();
+  // Verify the registered source before writing any managed installation files.
+  const before = plugins();
+  const legacy = mac && existing && samePath(existing.root,root);
+  if (legacy && [...before.available,...before.installed].some(row => row.pluginId !== selector)) {
+    throw new Error('旧市场还含有其他插件，请先单独迁移该市场。');
+  }
   if (mac) {
     macMarket.prepare();
     nativeRuntime().installRuntime('codex');
   }
-  // Assert an existing entry's source before adding or replacing a cached plugin.
-  const before = plugins();
   const previous = before.installed.find(row => row.pluginId === selector);
   const version = require('./.codex-plugin/plugin.json').version;
-  if (existing && previous?.enabled && previous.version === version) {
+  if (existing && !legacy && previous?.enabled && previous.version === version) {
     const cached = path.join(home, 'plugins', 'cache', market, plugin, version);
     if (!differingRuntimeFile(cached)) return {message: 'Codex 观察台已是当前版本。', version, path: cached};
   }
-  if (!existing) cli('marketplace', 'add', marketRoot);
+  if (legacy) cli('marketplace','remove',market);
   try {
+    if (!existing || legacy) cli('marketplace', 'add', marketRoot);
     if (![...plugins().available, ...before.installed].some(row => row.pluginId === selector)) {
       throw new Error('本地市场没有列出 ' + selector + '。');
     }
@@ -119,6 +124,12 @@ function install() {
     checkCache(result.installedPath);
     return { message: previous ? 'Codex 观察台已更新。' : 'Codex 观察台已安装。', version: result.version, path: result.installedPath };
   } catch (error) {
+    // The CLI retains installed plugin records when unregistering a market.
+    // Restore the original registration if the switch did not complete.
+    if (legacy) {
+      if (samePath(findMarket()?.root, marketRoot)) cli('marketplace','remove',market);
+      if (!findMarket()) cli('marketplace','add',root);
+    }
     // Leave any successfully installed plugin available for inspection or retry.
     if (!existing && findMarket() && plugins().installed.length === 0) cli('marketplace', 'remove', market);
     throw error;

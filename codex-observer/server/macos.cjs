@@ -17,7 +17,13 @@ function parentProcess(pid) {
     {encoding:'utf8', timeout:1000, stdio:['ignore','pipe','ignore']}).trim();
 }
 
-function isDesktopHost(pid = process.ppid, read = parentProcess) {
+function bundleInfo(bundle) {
+  const file = path.join(bundle,'Contents','Info.plist');
+  return JSON.parse(execFileSync('/usr/bin/plutil',['-convert','json','-o','-',file],
+    {encoding:'utf8',timeout:1000,stdio:['ignore','pipe','ignore']}));
+}
+
+function isDesktopHost(pid = process.ppid, read = parentProcess, info = bundleInfo) {
   const visited = new Set();
   while (pid > 1 && visited.size < 24 && !visited.has(pid)) {
     visited.add(pid);
@@ -26,8 +32,17 @@ function isDesktopHost(pid = process.ppid, read = parentProcess) {
     if (!row) return false;
     // The bundled CLI can also run from Terminal. Only the GUI executable
     // itself proves that this MCP process belongs to a desktop host.
-    if (/\/Codex\.app\/Contents\/MacOS\/Codex$/i.test(row[2])) return true;
-    if (/\/(?:Terminal|iTerm2|zsh|bash|fish|tcsh|nu|pwsh|login)$/i.test(row[2])) return false;
+    const app = /^(\/.*\.app)\/Contents\/MacOS\/([^/]+)$/i.exec(row[2]);
+    if (app) {
+      try {
+        const metadata = info(app[1]);
+        if (metadata.CFBundleExecutable === app[2]) {
+          if (metadata.CFBundleIdentifier === 'com.openai.codex') return true;
+          if (metadata.CFBundleIdentifier === 'com.openai.chat') return false;
+        }
+      } catch { /* The process or its bundle can disappear during an update. */ }
+    }
+    if (/(?:^|\/)(?:Terminal|iTerm2|zsh|bash|fish|tcsh|nu|pwsh|login)$/i.test(row[2])) return false;
     pid = Number(row[1]);
   }
   return false;
@@ -89,14 +104,16 @@ function startMacWidget(telemetry, createSampler, {
     lock.listen(listen, () => {
       if (stopped || owner !== lock) { lock.close(); return; }
       const observeQuota = createQuotaRevivalTracker();
-      let sample = createSampler(observeQuota);
+      let sample = createSampler(observeQuota), generation = 0;
       try {
         const stop = launch({role:'codex', root:path.resolve(__dirname,'..'),
           getSnapshot:async () => {
+            const epoch = generation;
             const selected = (await telemetry.snapshot({recent:true})).selected;
+            if (epoch !== generation || owner !== lock) return {};
             return {...sample(selected), quotaText:quotaText(selected)};
           },
-          onVisibility:visible => { if (!visible) sample = createSampler(observeQuota); },
+          onVisibility:visible => { if (!visible) { generation++; sample = createSampler(observeQuota); } },
           onExit:() => retry(lock)
         });
         if (owner === lock) stopView = stop;

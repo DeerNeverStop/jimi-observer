@@ -52,8 +52,10 @@ func visiblePart(_ host: CGRect, screens: [CGRect]) -> CGRect? {
 func avatarRect(host: CGRect, size: CGFloat, collapsed: Bool, fraction: CGPoint) -> CGRect {
     let w = min(host.width, collapsed ? 48 : size)
     let h = min(host.height, collapsed ? 28 : size)
-    return CGRect(x: (host.minX + (host.width - w) * limit(fraction.x, 0, 1)).rounded(),
-                  y: (host.minY + (host.height - h) * limit(fraction.y, 0, 1)).rounded(), width: w, height: h)
+    let x = host.minX + (host.width - w) * limit(fraction.x, 0, 1)
+    let y = host.minY + (host.height - h) * limit(fraction.y, 0, 1)
+    return CGRect(x: limit(x.rounded(), host.minX, host.maxX - w),
+                  y: limit(y.rounded(), host.minY, host.maxY - h), width: w, height: h)
 }
 
 struct BubbleLayout {
@@ -68,9 +70,9 @@ struct BubbleLayout {
         let size = CGSize(width: 222 * ratio, height: 152 * ratio)
         tailRight = pet.midX > host.midX
         let tailX = CGFloat(tailRight ? 168 : 54) * ratio
-        frame = CGRect(x: limit(pet.midX - tailX, host.minX, host.maxX - size.width).rounded(),
-                       y: limit(above ? pet.maxY - pet.height * 0.2 : pet.minY + pet.height * 0.2 - size.height,
-                                host.minY, host.maxY - size.height).rounded(), width: size.width, height: size.height)
+        let y = above ? pet.maxY - pet.height * 0.2 : pet.minY + pet.height * 0.2 - size.height
+        frame = CGRect(x: limit((pet.midX - tailX).rounded(), host.minX, host.maxX - size.width),
+                       y: limit(y.rounded(), host.minY, host.maxY - size.height), width: size.width, height: size.height)
     }
 }
 
@@ -99,11 +101,18 @@ class InteractionView: NSView {
     var onUp: ((CGPoint) -> Void)?
     var onQuota: (() -> Void)?
     var onCollapse: (() -> Void)?
+    private var optionClick = false
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     func screenPoint(_ e: NSEvent) -> CGPoint { window?.convertPoint(toScreen: e.locationInWindow) ?? .zero }
-    override func mouseDown(with event: NSEvent) { onDown?(screenPoint(event)) }
-    override func mouseDragged(with event: NSEvent) { onDrag?(screenPoint(event)) }
-    override func mouseUp(with event: NSEvent) { onUp?(screenPoint(event)) }
+    override func mouseDown(with event: NSEvent) {
+        optionClick = event.modifierFlags.contains(.option) && onCollapse != nil
+        if optionClick { onCollapse?() } else { onDown?(screenPoint(event)) }
+    }
+    override func mouseDragged(with event: NSEvent) { if !optionClick { onDrag?(screenPoint(event)) } }
+    override func mouseUp(with event: NSEvent) {
+        if !optionClick { onUp?(screenPoint(event)) }
+        optionClick = false
+    }
     override func rightMouseDown(with event: NSEvent) { onQuota?() }
     override func otherMouseDown(with event: NSEvent) { if event.buttonNumber == 2 { onCollapse?() } }
 }
@@ -697,9 +706,9 @@ func selfTest() {
     widget.receive(["type":"configure","frames":["idle":file.path,"dizzy":file.path,"revived":file.path],"size":116])
     require(widget.visible && widget.petPanel.isVisible && widget.petPanel.frame.maxX == fake.maxX, "real panel shown")
     let point = CGPoint(x:widget.petPanel.frame.midX,y:widget.petPanel.frame.midY)
-    func mouse(_ view: InteractionView, _ type: NSEvent.EventType, _ p: CGPoint) {
+    func mouse(_ view: InteractionView, _ type: NSEvent.EventType, _ p: CGPoint, _ modifiers: NSEvent.ModifierFlags = []) {
         guard let window = view.window, let e = NSEvent.mouseEvent(with:type,location:window.convertPoint(fromScreen:p),
-              modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+              modifierFlags:modifiers,timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
               context:nil,eventNumber:1,clickCount:1,pressure:1) else { require(false,"native mouse event"); return }
         switch type {
         case .leftMouseDown: view.mouseDown(with:e)
@@ -729,9 +738,14 @@ func selfTest() {
     require(output.last?["source"] as? String == "bubble", "bubble reply")
     let backing = widget.pet.convertToBacking(widget.pet.bounds)
     require(abs(backing.width - widget.pet.bounds.width * widget.petPanel.backingScaleFactor) <= 1, "backing scale")
-    widget.collapse(true,notify:true)
+    var foldPoint = CGPoint(x: widget.petPanel.frame.midX, y: widget.petPanel.frame.midY)
+    mouse(widget.pet,.leftMouseDown,foldPoint,.option)
+    mouse(widget.pet,.leftMouseUp,foldPoint,.option)
     require(widget.petPanel.frame.width == 48 && !widget.bubblePanel.isVisible, "collapse")
-    widget.collapse(false,notify:true)
+    foldPoint = CGPoint(x: widget.petPanel.frame.midX, y: widget.petPanel.frame.midY)
+    mouse(widget.pet,.leftMouseDown,foldPoint,.option)
+    mouse(widget.pet,.leftMouseUp,foldPoint,.option)
+    require(widget.petPanel.frame.width == 116 && output.last?["collapsed"] as? Bool == false, "Option-click restore without a tap")
     subject = fake.offsetBy(dx:20,dy:8)
     widget.follow()
     require(widget.petPanel.frame.maxX == fake.maxX + 20, "host moves")

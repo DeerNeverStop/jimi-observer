@@ -1,6 +1,6 @@
 # Codex 观察台
 
-Windows 版 Codex 的右下角会出现一只 GPT 白龙娘。她随会话变换表情，能提醒你额度快用光了，也会问你是谁写的代码。
+在 Windows 或 macOS 的 Codex 桌面窗口中，GPT 白龙娘会随最近活跃的会话变换表情，提醒你额度快用光了，也会问你是谁写的代码。
 
 ![GPT 白龙娘六种日常表情](./docs/expressions.png)
 
@@ -11,7 +11,7 @@ Windows 版 Codex 的右下角会出现一只 GPT 白龙娘。她随会话变换
 | 左键点角色 | 按下时压扁，松手时回弹并说话。默认 8 秒内再点可以接下句 |
 | 点击气泡 | 安静地接话。鼠标悬停时可停下来读 |
 | 1.5 秒内连点三下 | 触发专属表情、对白和星星音效 |
-| 右键点角色 | 合集打开 Codex 用量面板。独立安装显示当前会话摘要 |
+| 右键点角色 | macOS 打开 Codex 原生用量卡，可看有效额度窗口和重置时间。Windows 合集打开 Codex 用量面板，独立安装显示会话摘要 |
 | 中键点角色，然后点角标 | 收起、展开 |
 | 在聊天里要求查看用量 | 工具读取当前会话的上下文、Token 和额度记录 |
 
@@ -19,11 +19,11 @@ Windows 版 Codex 的右下角会出现一只 GPT 白龙娘。她随会话变换
 
 <img src="./assets/frames/dizzy.png" width="116" alt="低额度"> <img src="./assets/frames/dead.png" width="116" alt="额度耗尽"> <img src="./assets/frames/revived.png" width="116" alt="额度刷新">
 
-合集跟随 Gemini 面板的静音、音量和三种点击音色设置。默认使用 Boing，音量为 78%。默认播放完整动效。选择跟随系统后，关闭 Windows 动画仍能切换表情和接话。
+合集跟随 Gemini 面板的静音、音量和三种点击音色设置。默认使用 Boing，音量为 78%，并播放完整动效。选择跟随系统后，挂件会读取系统的动画或减少动态效果设置。
 
 ## 安装与检查
 
-在 Windows 上安装 Node.js 和支持 `codex plugin add` 的 Codex CLI，然后从完整仓库使用合集安装器，或进入本目录运行下列命令。独立安装会登记上一级目录的本地插件市场。请保留上一级的 `.agents/plugins/marketplace.json` 和本插件目录。重新打开 Codex 后生效。[合集安装说明](../README.md)
+安装 Node.js 22 和支持 `codex plugin add` 的 Codex CLI，使用合集安装器，或从完整仓库进入本目录运行下列命令。Windows 使用上一级目录的本地市场，请保留原位置。macOS 14 或以上支持 Apple Silicon 和 Intel；从源码安装原生挂件需要 Xcode Command Line Tools。含通用挂件的 Mac 发布包可直接使用随包程序。重新打开桌面应用后生效。[合集安装说明](../README.md)
 
 ```powershell
 node setup.cjs
@@ -31,6 +31,8 @@ node setup.cjs --doctor
 ```
 
 卸载运行 `node setup.cjs --uninstall`。使用 `node --test tests/*.test.cjs` 运行源测试。将 `CODEX_OBSERVER_NO_WIDGET` 设为 `1`，可单独使用会话查询工具。
+
+macOS 安装时将当前 Node 的完整路径写入本地市场副本，Dock 启动的客户端也可以找到它。更换或移动 Node 后，重新运行安装命令。该副本位于 `CODEX_HOME/jimi-observer-marketplace`，默认使用 `~/.codex`；原生挂件运行时位于 `~/Library/Application Support/JimiObserver/mac-runtime/codex`。挂件识别承载 Codex 的桌面应用，包括使用相同应用标识的 ChatGPT 和原 Codex。终端 CLI 可以独立查询用量。多个桌面聊天共用一个挂件。
 
 ## 署名与许可
 

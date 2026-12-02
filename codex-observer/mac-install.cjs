@@ -4,17 +4,32 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const {createHash, randomUUID} = require('node:crypto');
+const {execFileSync} = require('node:child_process');
 
-function macCli(env = process.env, user = os.homedir(), executable = process.execPath) {
+function indexedBundles() {
+  try {
+    return execFileSync('/usr/bin/mdfind',['-0','kMDItemCFBundleIdentifier == "com.openai.codex"'],
+      {encoding:'utf8',timeout:3000,stdio:['ignore','pipe','ignore']}).split('\0').filter(Boolean);
+  } catch { return []; }
+}
+
+function macCli(env = process.env, user = os.homedir(), executable = process.execPath, discover = indexedBundles) {
   const paths = (env.PATH || '').split(':').filter(dir => path.isAbsolute(dir));
+  const appDirs = [path.join(user,'Applications'),'/Applications'];
   const names = [...paths, path.dirname(executable), path.join(user,'.local','bin'), path.join(user,'.codex','bin'),
-    '/opt/homebrew/bin', '/usr/local/bin', path.join(user,'Applications','Codex.app','Contents','Resources'),
-    '/Applications/Codex.app/Contents/Resources'].map(dir => path.join(dir,'codex'));
-  for (const name of names) {
+    '/opt/homebrew/bin', '/usr/local/bin', ...appDirs.flatMap(dir =>
+      ['ChatGPT.app','Codex.app'].map(name => path.join(dir,name,'Contents','Resources')))].map(dir => path.join(dir,'codex'));
+  function runnable(name) {
     try {
-      if (fs.statSync(name).isFile()) { fs.accessSync(name,fs.constants.X_OK); return [name]; }
-    } catch { /* Try the next installed CLI. */ }
+      if (fs.statSync(name).isFile()) { fs.accessSync(name,fs.constants.X_OK); return true; }
+    } catch { /* Not installed here. */ }
+    return false;
   }
+  const standard = names.find(runnable);
+  if (standard) return [standard];
+  const bundled = discover().filter(p => path.isAbsolute(p) && p.endsWith('.app'))
+    .map(p => path.join(p,'Contents','Resources','codex')).find(runnable);
+  if (bundled) return [bundled];
   throw new Error('找不到 Codex CLI。请安装支持 codex plugin 的 Codex CLI，再运行安装器。');
 }
 
@@ -34,10 +49,25 @@ function createMacMarket(home, repository, files, executable = process.execPath)
     } catch { return false; }
   }
 
+  function regularPath(file) {
+    // Only follow the user's configured home itself. A link subsequently
+    // inserted inside our managed directory must never redirect file writes
+    // or uninstall cleanup into somebody else's project.
+    const relative = path.relative(root,file);
+    if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) return false;
+    let part = root;
+    for (const component of relative.split(path.sep)) {
+      part = path.join(part,component);
+      const stat = fs.lstatSync(part,{throwIfNoEntry:false});
+      if (stat?.isSymbolicLink()) return false;
+    }
+    return true;
+  }
+
   function accepts(source) {
     if (!managed() || typeof source !== 'string') return false;
     const parts = path.relative(contents,path.resolve(source)).split(path.sep);
-    return parts.length === 2 && /^[0-9a-f]{64}$/.test(parts[0]) && parts[1] === 'codex-observer';
+    return parts.length === 2 && /^[0-9a-f]{64}$/.test(parts[0]) && parts[1] === 'codex-observer' && regularPath(source);
   }
 
   function payload(name) {
@@ -56,6 +86,7 @@ function createMacMarket(home, repository, files, executable = process.execPath)
     } catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (!managed()) throw new Error('本地市场目录已被其他程序使用。');
     const manifest = path.join(root,marketFile);
+    if (!regularPath(manifest) || !regularPath(contents)) throw new Error('本地市场被重定向，请检查安装目录。');
     if (fs.existsSync(manifest) && !selected()) throw new Error('本地市场清单已被手动修改。');
     fs.mkdirSync(contents,{recursive:true});
     const hashes = Object.fromEntries(files.map(name => [name,sha(payload(name))]));
@@ -84,7 +115,7 @@ function createMacMarket(home, repository, files, executable = process.execPath)
         catch (error) { if (!fs.existsSync(dir)) throw error; }
       } finally { fs.rmSync(stage,{recursive:true,force:true}); }
     }
-    for (const name of files) if (sha(fs.readFileSync(path.join(target,name))) !== hashes[name])
+    for (const name of files) if (!regularPath(path.join(target,name)) || sha(fs.readFileSync(path.join(target,name))) !== hashes[name])
       throw new Error('本地市场源码已被改动，请保留修改后再安装。');
     fs.mkdirSync(path.dirname(manifest),{recursive:true});
     const temp = manifest + '.' + randomUUID() + '.tmp';
@@ -96,39 +127,40 @@ function createMacMarket(home, repository, files, executable = process.execPath)
   function selected() {
     if (!managed()) return null;
     const file = path.join(root,marketFile);
-    if (!fs.existsSync(file)) return null;
+    if (!regularPath(file) || !fs.existsSync(file)) return null;
     try {
       const bytes = fs.readFileSync(file);
       const entry = JSON.parse(bytes).plugins.find(p => p.name === 'codex-observer');
       const dir = entry && path.resolve(root,entry.source.path);
-      return accepts(dir) && fs.readFileSync(path.join(dir,'..','marketplace.json')).equals(bytes) ? dir : null;
+      const copy = dir && path.join(dir,'..','marketplace.json');
+      return accepts(dir) && regularPath(copy) && fs.readFileSync(copy).equals(bytes) ? dir : null;
     } catch { return null; }
   }
 
   function dropEmpty(dir) {
-    if (fs.existsSync(dir) && fs.lstatSync(dir).isDirectory() && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+    if (regularPath(dir) && fs.existsSync(dir) && fs.lstatSync(dir).isDirectory() && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
   }
 
   function remove() {
     if (!managed()) return;
     const spec = path.join(root,marketFile);
     if (selected()) fs.unlinkSync(spec);
-    for (const item of fs.existsSync(contents) ? fs.readdirSync(contents,{withFileTypes:true}) : []) {
+    for (const item of regularPath(contents) && fs.existsSync(contents) ? fs.readdirSync(contents,{withFileTypes:true}) : []) {
       if (!item.isDirectory() || !/^[0-9a-f]{64}$/.test(item.name)) continue;
       const dir = path.join(contents,item.name), receipt = path.join(dir,'receipt.json');
-      if (!fs.existsSync(receipt)) continue;
+      if (!regularPath(receipt) || !fs.existsSync(receipt)) continue;
       const raw = fs.readFileSync(receipt);
       if (sha(raw) !== item.name) continue;
       const {hashes,market} = JSON.parse(raw);
       const parents = new Set();
       for (const name of files) {
         const file = path.join(dir,'codex-observer',name);
-        if (fs.existsSync(file) && fs.lstatSync(file).isFile() && sha(fs.readFileSync(file)) === hashes[name]) fs.unlinkSync(file);
+        if (regularPath(file) && fs.existsSync(file) && fs.lstatSync(file).isFile() && sha(fs.readFileSync(file)) === hashes[name]) fs.unlinkSync(file);
         for (let d = path.dirname(file); d !== dir; d = path.dirname(d)) parents.add(d);
       }
       [...parents].sort((a,b) => b.length - a.length).forEach(dropEmpty);
       const savedSpec = path.join(dir,'marketplace.json');
-      if (fs.existsSync(savedSpec)) {
+      if (regularPath(savedSpec) && fs.existsSync(savedSpec)) {
         try {
           const value = JSON.parse(fs.readFileSync(savedSpec));
           value.plugins[0].source.path = './codex-observer';
