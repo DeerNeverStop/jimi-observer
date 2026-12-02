@@ -33,6 +33,13 @@ function removeEmpty(dir) {
   try { fs.rmdirSync(dir); }
   catch(e) { if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(e.code)) throw e; }
 }
+function installBytes(file) {
+  const content = fs.readFileSync(path.join(__dirname,file));
+  if (file !== 'mcp_config.json' || process.platform !== 'darwin') return content;
+  const manifest = JSON.parse(content);
+  manifest.mcpServers.companion.command = process.execPath;
+  return Buffer.from(JSON.stringify(manifest,null,2)+'\n');
+}
 function run(action, config) {
   const pluginDir = path.join(path.resolve(config),'plugins',pluginId);
   if (lookup(pluginDir)?.isSymbolicLink()) throw Error('同名插件路径是符号链接。');
@@ -42,7 +49,7 @@ function run(action, config) {
   const state = () => {
     const different = files.filter(file => {
       const dest = safeFile(pluginDir,file);
-      return !lookup(dest)?.isFile() || !fs.readFileSync(dest).equals(fs.readFileSync(path.join(__dirname,file)));
+      return !lookup(dest)?.isFile() || !fs.readFileSync(dest).equals(installBytes(file));
     });
     return {pluginId,pluginDir,pluginInstalled:!!lookup(safeFile(pluginDir,'plugin.json')),
       healthy:different.length===0, different, integration:'mcp-apps-aux-pane'};
@@ -67,7 +74,7 @@ function run(action, config) {
       }
       return {...state(),removed:true};
     }
-    const collected = Object.fromEntries(files.map(name => [name,fs.readFileSync(path.join(__dirname,name))]));
+    const collected = Object.fromEntries(files.map(name => [name,installBytes(name)]));
     const hashes = Object.fromEntries(files.map(name => [name,digest(collected[name])]));
     for (const name of files) {
       const dest = safeFile(pluginDir,name);

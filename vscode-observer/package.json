@@ -2,7 +2,7 @@
   "name": "jimi-companion",
   "displayName": "基米 · 编程搭档",
   "description": "在状态栏显示模型角色，按需把选区或断点现场送入 VS Code Chat 草稿。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "jimi-observer",
   "private": true,
   "engines": {
@@ -58,7 +58,7 @@
       "commandPalette": [
         {
           "command": "jimi.openOverview",
-          "when": "isWindows"
+          "when": "isWindows || isMac"
         }
       ]
     },

@@ -1,0 +1,58 @@
+name: macOS compatibility
+on:
+  push:
+    branches: [feat/macos, main]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Build and check the universal native widget
+        run: |
+          uname -m
+          sh macos/build-universal.sh
+          macos/bin/JimiWidget --ui-smoke
+      - name: Run project tests
+        run: |
+          python3 -B -X utf8 对白改稿/sync.py --check
+          node --test tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
+      - name: Exercise clean installation, registration, health checks and removal
+        run: |
+          npm install --global @openai/codex@0.163.0
+          node macos/install-smoke.cjs
+      - name: Package the macOS download
+        if: matrix.runner == 'macos-15'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
+          archive="$RUNNER_TEMP/jimi-observer-macos-universal-1.5.0.zip"
+          git archive --format=zip --prefix=jimi-observer/ -o "$archive" HEAD
+          install -m 755 macos/bin/JimiWidget "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin/"
+          (cd "$RUNNER_TEMP/mac-release" && zip -q "$archive" jimi-observer/macos/bin/JimiWidget)
+          mkdir "$RUNNER_TEMP/jimi-unpacked"
+          unzip -q "$archive" -d "$RUNNER_TEMP/jimi-unpacked"
+          cd "$RUNNER_TEMP/jimi-unpacked/jimi-observer"
+          test -x macos/install.command
+          test -x macos/bin/JimiWidget
+          node macos/install-smoke.cjs
+      - name: Save tested archive
+        if: matrix.runner == 'macos-15'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-universal-release
+          path: ${{ runner.temp }}/jimi-observer-macos-universal-1.5.0.zip
+          if-no-files-found: error
+          retention-days: 7

@@ -5,7 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 
 const hosts = ['gemini', 'claude', 'codex'];
-const home = path.resolve(process.env.JIMI_OBSERVER_HOME || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'JimiObserver'));
+const base = process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support') :
+  process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+const home = path.resolve(process.env.JIMI_OBSERVER_HOME || path.join(base, 'JimiObserver'));
 const num = value => Number.isFinite(value) && value >= 0 ? value : null;
 const pct = value => num(value) !== null && value <= 100 ? value : null;
 const clean = value => typeof value === 'string' ? value.trim().slice(0, 120) || null : null;

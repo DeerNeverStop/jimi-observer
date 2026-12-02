@@ -15,7 +15,7 @@ function socketName() {
   const key = fs.readFileSync(path.join(home,'instance.key'),'utf8').trim();
   if (!/^[0-9a-f]{48}$/.test(key)) throw new Error('观察台安装记录无效，请重新安装。');
   const name = 'jimi-panel-' + key;
-  return process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(os.tmpdir(),name + '.sock');
+  return process.platform === 'win32' ? '\\\\.\\pipe\\' + name : path.join(os.tmpdir(),'jimi-' + key.slice(0,24) + '.sock');
 }
 function valid(host,thread) {return hosts.includes(host) && (thread == null || (typeof thread === 'string' && /^[\w.-]{1,128}$/.test(thread)));}
 function hostThread(host,thread) {return host === 'claude' ? null : thread ?? null;}
@@ -48,7 +48,9 @@ async function serve() {
   }
   function openPanel() {
     if (panel) return;
-    panel = spawn(ps,panelArgs,{stdio:['pipe','pipe','ignore'],windowsHide:true});
+    const mac = process.platform === 'darwin';
+    panel = spawn(mac ? process.execPath : ps,mac ? [path.join(__dirname,'mac-panel.cjs')] : panelArgs,
+      {stdio:['pipe','pipe','ignore'],windowsHide:true});
     panel.stdin.on('error',() => {});
     panel.once('exit',stop);
     panel.once('error',stop);
@@ -101,7 +103,7 @@ async function serve() {
   process.once('SIGINT',stop);
 }
 async function open(host,thread) {
-  if (process.platform !== 'win32') throw new Error('原生观察面板需要 Windows。');
+  if (!['win32','darwin'].includes(process.platform)) throw new Error('原生观察面板需要 Windows 或 macOS。');
   const message = {op:'open',host,thread:hostThread(host,thread)};
   let result = await control(message);
   if (!result) {
@@ -117,6 +119,12 @@ async function main([action,host = 'codex',flag,thread,...extra]) {
   if (action === '--serve') return serve();
   if (action === '--stop') {await control({op:'stop'}); return;}
   if (action === '--check') {
+    if (process.platform === 'darwin') {
+      const check = spawnSync(path.join(home,'mac-runtime','panel','JimiWidget'),['--self-test'],{encoding:'utf8',timeout:20000});
+      if (check.error || check.status !== 0) throw new Error('AppKit 面板自检失败。' + (check.stderr || check.error?.message || ''));
+      console.log(JSON.stringify({ok:true,native:'AppKit',roles:3,singleHost:true}));
+      return;
+    }
     const check = spawnSync(ps,[...panelArgs,'-Check'],{windowsHide:true,encoding:'utf8',timeout:20000});
     if (check.error || check.status !== 0) throw new Error('原生面板自检失败。' + (check.stderr || check.error?.message || ''));
     console.log(check.stdout.trim());

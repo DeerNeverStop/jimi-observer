@@ -5,7 +5,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {spawnSync} = require('node:child_process');
 const {hosts, home} = require('./hub/providers.cjs');
-const version = '1.4.0';
+const version = '1.5.0';
+const mac = process.platform === 'darwin';
 const root = __dirname;
 const launcher = path.join(home,'overview.cjs');
 const marker = path.join(home,'active.json');
@@ -15,11 +16,11 @@ const claudeRuntime = [
   ...['idle','think','strict','shy','proud','tsundere','tired','dizzy','dead','revived'].map(n => 'assets/frames/' + n + '.png'),
   ...['boing_press','boing_release','nya_press','nya_release','duck_press','duck_release','combo_chime','review_alert'].map(n => 'assets/sounds/' + n + '.wav'),
   ...['claude_widget.py','dialogue_client.py','win32_tracker.py','feedback.py','speech_bubble.py','dialogue.js'].map(n => 'widget/' + n),
-  ...['mcp_server.cjs','python_runtime.cjs','telemetry.cjs','http_server.cjs','ui.html','mcp_app.html'].map(n => 'server/' + n)
+  ...['mcp_server.cjs','macos_widget.cjs','python_runtime.cjs','telemetry.cjs','http_server.cjs','ui.html','mcp_app.html'].map(n => 'server/' + n)
 ];
 const files = {
   'LICENSE':'LICENSE', 'NOTICES.md':'NOTICES.md', 'LICENSES/antigravity-observer-MIT.txt':'LICENSES/antigravity-observer-MIT.txt',
-  ...Object.fromEntries(['overview.cjs','providers.cjs','panel.xaml','panel.ps1','PanelHost.cs'].map(name => [name,'hub/' + name])),
+  ...Object.fromEntries(['overview.cjs','providers.cjs','mac-panel.cjs','panel.xaml','panel.ps1','PanelHost.cs'].map(name => [name,'hub/' + name])),
   'engines/codex.cjs':'codex-observer/server/telemetry.cjs',
   ...Object.fromEntries(claudeRuntime.map(file => ['claude/' + file,'claude-observer/' + file]))
 };
@@ -50,6 +51,7 @@ function run(script,args = [], quiet = false) {
 }
 function installCore() {
   const old = registered();
+  if (mac) require('./macos/runtime.cjs').installRuntime('panel');
   if (!old && fs.existsSync(launcher) && !fs.readFileSync(launcher).equals(source('hub/launcher.cjs'))) throw new Error('目标目录的 overview.cjs 已被占用。');
   const release = digest(), dir = path.join(home,'releases',release);
   for (const [file,src] of Object.entries(files)) {
@@ -78,12 +80,12 @@ async function checkCore() {
     if (!fs.readFileSync(path.join(home,'releases',record.release,file)).equals(source(src))) throw new Error('安装文件与源码不一致：' + file);
   }
   const view = JSON.parse(run(launcher,['--check'],true));
-  if (!view.ok || view.native !== 'WPF' || view.roles !== 3 || !view.singleHost) throw new Error('原生控件自检失败。');
+  if (!view.ok || view.native !== (mac ? 'AppKit' : 'WPF') || view.roles !== 3 || !view.singleHost) throw new Error('原生控件自检失败。');
   for (const host of hosts) {
     const status = JSON.parse(run(launcher,['--status',host],true));
     if (status.host !== host || !Array.isArray(status.limits)) throw new Error('状态接口异常：' + host);
   }
-  console.log('共享观察台通过：原生 WPF 面板、三个宿主的状态接口和安装文件均已校验。');
+  console.log('共享观察台通过：'+view.native+' 面板、三个宿主的状态接口和安装文件均已校验。');
 }
 function removeCore() {
   const record = registered();
@@ -113,6 +115,7 @@ function removeCore() {
   }
   for (const f of [marker,key,launcher]) fs.rmSync(f,{force:true});
   removeEmpty(releases);
+  if (mac) require('./macos/runtime.cjs').removeRuntime('panel');
   console.log('共享程序已卸载，个人数据保留。');
 }
 function removeEmpty(dir) {try {fs.rmdirSync(dir);} catch(e) {if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(e.code)) throw e;}}
@@ -123,7 +126,7 @@ function verifyAdapter(host, nativeSetup) {
     if (state.pluginId === 'jimi-observer-sidecar' && state.pluginInstalled && state.healthy) return;
     throw new Error('Gemini 官方侧栏未完成安装。');
   }
-  const normalize = file => path.resolve(file).toLowerCase();
+  const normalize = file => mac ? path.resolve(file) : path.resolve(file).toLowerCase();
   const expected = normalize(path.join(path.dirname(nativeSetup),'server','mcp_server.cjs'));
   const configs = state.mcpInstalledPaths || [];
   if (!configs.length || !state.skillInstalled || !configs.every(file => {
@@ -180,7 +183,7 @@ async function main() {
       console.log('\n[' + host + ']');
       try {
         let nativeSetup = path.join(root,host + '-observer','setup.cjs');
-        if (host === 'claude' && registered()) {
+        if (!mac && host === 'claude' && registered()) {
           const installed = path.join(home,'releases',registered().release,'claude','setup.cjs');
           if (fs.existsSync(installed)) nativeSetup = installed;
         }

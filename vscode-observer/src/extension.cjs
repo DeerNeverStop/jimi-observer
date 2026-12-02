@@ -73,8 +73,9 @@ function activate(context) {
   }
 
   async function overview() {
-    if (process.platform !== 'win32' || !process.env.LOCALAPPDATA) return;
-    const home = process.env.JIMI_OBSERVER_HOME || path.join(process.env.LOCALAPPDATA, 'JimiObserver');
+    if (!['win32','darwin'].includes(process.platform)) return;
+    const base = process.platform === 'darwin' ? path.join(require('node:os').homedir(),'Library','Application Support') : process.env.LOCALAPPDATA;
+    const home = process.env.JIMI_OBSERVER_HOME || path.join(base, 'JimiObserver');
     const launcher = path.join(home, 'overview.cjs');
     try { await fs.access(launcher); }
     catch { throw new Error('尚未安装桌面观察台。可在基米项目根目录运行「一键安装全部插件」。'); }
