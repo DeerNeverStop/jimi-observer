@@ -67,9 +67,10 @@ function interact(role, dialogue, send, clock=Date.now) {
     const reply=dialogue.takeReply();
     if (reply) {send({type:'say',text:reply,durationMs:8000});return;}
     if (msg.source === 'bubble') return;
+    if (activePose==='revived') {say('poke','revived',Math.max(1,revivedUntil-clock()));return;}
+    if (activePose==='strict') {say('poke','strict');return;}
     const q=band(current);
     if (q==='quotaLow' || q==='quotaEmpty') {say(q);return;}
-    if (fixed) {say('poke',activePose,activePose==='revived' ? Math.max(1,revivedUntil-clock()) : 2000);return;}
     if (claude) {say('poke','shy');return;}
     const event=current.contextPercent>=85 && current.state!=='working' ? 'focus' : current.state;
     const canUse=['idle','working','done','interrupted','focus','unknown'].includes(event);

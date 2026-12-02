@@ -16,35 +16,49 @@ function panelText(info) {
   if (!info.limits.length) rows.push('尚无有效额度样本');
   return rows.join('\n');
 }
-function run() {
-  let child, selected, timer, seq=0;
-  const output=message=>process.stdout.write(JSON.stringify(message)+'\n');
+function run({source=process.stdin, sink=process.stdout, spawnPanel=spawn}={}) {
+  let child, selected, timer, rendering, seq=0;
+  const waiting = new Set();
+  const output=message=>sink.write(JSON.stringify(message)+'\n');
+  function answer(op) {
+    for (const id of waiting) output({op,id});
+    waiting.clear();
+    rendering=undefined;
+  }
   function request() {if (selected) output({op:'read',id:selected.id,seq:++seq});}
-  function close() {clearInterval(timer);selected=null;if (child) {const p=child;child=null;p.kill();}}
-  const input=createInterface({input:process.stdin});
+  function close() {clearInterval(timer);answer('notShown');selected=null;if (child) {const p=child;child=null;p.kill();}}
+  const input=createInterface({input:source});
   input.on('line', line=>{
     let m;
     try {m=JSON.parse(line);} catch {return;}
-    if (m.kind==='close') {close();input.close();process.stdin.destroy();return;}
+    if (m.kind==='close') {close();input.close();source.destroy();return;}
     if (m.kind==='show') {
       if (selected?.host!==m.host) close();
+      else if (selected.thread!==m.thread) answer('notShown');
       selected=m;
+      waiting.add(m.id);
       if (!child) {
-        const proc=spawn(path.join(home,'mac-runtime','panel','JimiWidget'),['--host',m.host,'--panel'],{stdio:['pipe','ignore','inherit']});
+        const proc=spawnPanel(path.join(home,'mac-runtime','panel','JimiWidget'),['--host',m.host,'--panel'],{stdio:['pipe','pipe','inherit']});
         child=proc;
         proc.stdin.on('error',()=>{});
-        const done=()=>{if(child===proc){close();input.close();process.stdin.destroy();}};
+        createInterface({input:proc.stdout}).on('line',line=>{
+          let reply;
+          try { reply=JSON.parse(line); } catch { return; }
+          if (child===proc && reply.type==='panel-shown' && rendering===selected?.id && reply.requestId===rendering) answer('shown');
+        });
+        const done=()=>{if(child===proc){close();input.close();source.destroy();}};
         proc.once('exit',done);proc.once('error',done);
         timer=setInterval(request,5000);
       }
-      output({op:'shown',id:m.id});request();return;
+      request();return;
     }
     if (!child || !child.stdin.writable || m.id!==selected?.id || m.seq!==seq) return;
     if (m.kind==='data' || m.kind==='failed') {
-      child.stdin.write(JSON.stringify({type:'panel',text:m.kind==='data' ? panelText(m.info) : '暂时读不到当前用量'})+'\n');
+      rendering=waiting.size ? m.id : undefined;
+      child.stdin.write(JSON.stringify({type:'panel',requestId:rendering,text:m.kind==='data' ? panelText(m.info) : '暂时读不到当前用量'})+'\n');
     }
   });
   input.on('close',close);
 }
 if(require.main===module)run();
-module.exports={panelText};
+module.exports={panelText,run};

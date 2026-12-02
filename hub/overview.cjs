@@ -58,8 +58,8 @@ async function serve() {
     lines.on('line',async line => {
       let msg;
       try {msg = JSON.parse(line.replace(/^\uFEFF/,''));} catch {return;}
-      if (msg.op === 'shown') {
-        pending.get(msg.id)?.end(JSON.stringify({ok:true,pid:panel.pid}));
+      if (msg.op === 'shown' || msg.op === 'notShown') {
+        pending.get(msg.id)?.end(JSON.stringify(msg.op === 'shown' ? {ok:true,pid:panel.pid} : {ok:false}));
         pending.delete(msg.id);
       } else if (msg.op === 'read' && active && msg.id === active.id) {
         const request = active;

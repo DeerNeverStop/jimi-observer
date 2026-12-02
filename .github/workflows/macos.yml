@@ -44,14 +44,16 @@ jobs:
       - name: Package the macOS download
         if: matrix.runner == 'macos-15'
         run: |
-          mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
+          mkdir -p "$RUNNER_TEMP/mac-release"
           archive="$RUNNER_TEMP/jimi-observer-macos-universal-1.5.0.zip"
-          git archive --format=zip --prefix=jimi-observer/ -o "$archive" HEAD
+          git archive --format=tar --prefix=jimi-observer/ HEAD | tar -x -C "$RUNNER_TEMP/mac-release" -f -
+          mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
           install -m 755 macos/bin/JimiWidget "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin/"
-          (cd "$RUNNER_TEMP/mac-release" && zip -q "$archive" jimi-observer/macos/bin/JimiWidget)
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/mac-release/jimi-observer" "$archive"
           mkdir "$RUNNER_TEMP/jimi-unpacked"
-          unzip -q "$archive" -d "$RUNNER_TEMP/jimi-unpacked"
+          ditto -x -k "$archive" "$RUNNER_TEMP/jimi-unpacked"
           cd "$RUNNER_TEMP/jimi-unpacked/jimi-observer"
+          test -f '对白改稿/三角色台词总表.xlsx'
           test -x macos/install.command
           test -x macos/bin/JimiWidget
           node macos/install-smoke.cjs

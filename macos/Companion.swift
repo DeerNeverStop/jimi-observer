@@ -591,10 +591,12 @@ final class QuotaWindow: NSWindow {
     let window: QuotaWindow
     let body = NSTextView()
     let title: String
+    let send: (Message) -> Void
     var shown = false
     var finish: () -> Void = { NSApp.terminate(nil) }
 
-    init(host: String) {
+    init(host: String, sender: @escaping (Message) -> Void = emit) {
+        send = sender
         title = ["codex": "Codex 额度", "claude": "Claude 额度", "gemini": "Gemini 额度"][host] ?? "模型额度"
         window = QuotaWindow(contentRect: CGRect(x: 0, y: 0, width: 420, height: 255),
                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -632,11 +634,16 @@ final class QuotaWindow: NSWindow {
         window.title = String(titleText.prefix(120))
         let display = String(text.prefix(100_000))
         if body.string != display { body.string = display }
-        guard !shown else { return }
-        shown = true
-        window.center()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        if !shown {
+            shown = true
+            window.center()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+        if window.isVisible, let id = m["requestId"] as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID(),
+           id.doubleValue > 0 && id.doubleValue <= 9_007_199_254_740_991 && Double(id.int64Value) == id.doubleValue {
+            send(["type":"panel-shown","requestId":id.int64Value])
+        }
     }
     func windowWillClose(_ notification: Notification) { finish() }
     func windowDidResignKey(_ notification: Notification) { if shown { finish() } }
@@ -775,12 +782,17 @@ func selfTest() {
     subject = nil
     widget.follow()
     require(!widget.petPanel.isVisible && !widget.visible && !widget.bubblePanel.isVisible, "no host")
-    let readout = Readout(host:"gemini")
+    var acknowledgments = [Message]()
+    let readout = Readout(host:"gemini", sender:{ acknowledgments.append($0) })
     readout.finish = {}
-    readout.receive(["type":"panel","text":"设置 → 模型"])
+    readout.receive(["type":"panel","text":"设置 → 模型","requestId":1])
     let window = readout.window.windowNumber
-    readout.receive(["type":"panel","title":"Gemini 额度","text":"模型额度已更新"])
+    readout.receive(["type":"panel","title":"Gemini 额度","text":"模型额度已更新","requestId":2])
     require(readout.window.windowNumber == window && readout.body.string == "模型额度已更新", "panel updates in place")
+    for invalid in [true, 0, 0.5, "3"] as [Any] {
+        readout.receive(["type":"panel","text":"设置 → 模型","requestId":invalid])
+    }
+    require(acknowledgments.compactMap { ($0["requestId"] as? NSNumber)?.intValue } == [1,2], "visible panel acknowledges exact request IDs")
     readout.window.orderOut(nil)
 }
 

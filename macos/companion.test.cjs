@@ -24,6 +24,11 @@ for (const role of ['claude','codex']) {
     ui.tap({source:'bubble'});
     if (lines.length>1) assert.equal(messages.at(-1).text,lines[1]);
     else assert.equal(messages.length,before);
+    now=1500;
+    dialogue.clearReply();
+    ui.tap({source:'pet',combo:false});
+    assert.equal(messages.at(-1).pose,'revived');
+    assert.equal(messages.at(-1).poseMs,4500);
     now=2600;
     ui.tap({source:'pet',combo:true});
     assert.equal(messages.at(-1).pose,'revived');
