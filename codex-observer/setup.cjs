@@ -11,17 +11,22 @@ const plugin = 'codex-observer';
 const selector = plugin + '@' + market;
 const home = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 const windows = process.platform === 'win32';
+const mac = process.platform === 'darwin';
 const runtimeFiles = [
   'LICENSE', 'LICENSES/antigravity-observer-MIT.txt', 'ASSET-NOTICES.md',
   '.codex-plugin/plugin.json', '.mcp.json', 'server/mcp.cjs', 'server/telemetry.cjs',
-  'server/dashboard.cjs', 'server/widget.cjs', 'server/overview.cjs', 'server/ui.html', 'server/quota-revival.js',
+  'server/dashboard.cjs', 'server/widget.cjs', 'server/macos.cjs', 'server/overview.cjs', 'server/ui.html', 'server/quota-revival.js',
   'widget/observer.ps1', 'widget/observer.xaml', 'widget/DesktopWindow.cs', 'widget/SpriteMotion.cs', 'widget/dialogue.js',
   'widget/FeedbackAudio.cs', 'widget/feedback.ps1',
   ...['boing_press','boing_release','nya_press','nya_release','duck_press','duck_release','combo_chime','review_alert'].map(name => 'assets/sounds/' + name + '.wav'),
   ...['idle', 'think', 'proud', 'shy', 'focus', 'playful', 'dizzy', 'dead', 'revived'].map(name => 'assets/frames/' + name + '.png'),
 ];
+const macMarket = mac ? require('./mac-install.cjs').createMacMarket(home, root, runtimeFiles) : null;
+const marketRoot = macMarket?.root || root;
+const nativeRuntime = () => require('../macos/runtime.cjs');
 
 function cliCommand() {
+  if (mac) return require('./mac-install.cjs').macCli();
   if (!windows) return ['codex'];
   // npm's codex.cmd needs a shell on Windows. Invoke its JS entry point
   // directly so spaces, ampersands, and non-ASCII paths remain literal.
@@ -61,7 +66,7 @@ function samePath(a, b) {
 
 function findMarket() {
   const entries = cli('marketplace', 'list').marketplaces.filter(row => row.name === market);
-  if (entries.some(row => !samePath(row.root, root))) {
+  if (entries.some(row => !samePath(row.root, marketRoot))) {
     throw new Error('已存在其他来源的同名市场 ' + market + '。请从已登记的原目录管理观察台。');
   }
   return entries.length > 0;
@@ -70,7 +75,7 @@ function findMarket() {
 function plugins() {
   const rows = cli('list', '--marketplace', market, '--available');
   for (const row of [...rows.installed, ...rows.available].filter(row => row.pluginId === selector)) {
-    if (row.source?.source !== 'local' || !samePath(row.source.path, __dirname)) {
+    if (row.source?.source !== 'local' || !(mac ? macMarket.accepts(row.source.path) : samePath(row.source.path, __dirname))) {
       throw new Error('同名插件指向不同的来源目录，已停止操作。');
     }
   }
@@ -80,7 +85,8 @@ function plugins() {
 function differingRuntimeFile(dir) {
   return runtimeFiles.find(name => {
     const target = path.join(dir, name);
-    return !fs.existsSync(target) || !fs.readFileSync(target).equals(fs.readFileSync(path.join(__dirname, name)));
+    const expected = mac ? macMarket.payload(name) : fs.readFileSync(path.join(__dirname, name));
+    return !fs.existsSync(target) || !fs.readFileSync(target).equals(expected);
   });
 }
 
@@ -91,6 +97,10 @@ function checkCache(dir) {
 
 function install() {
   const existing = findMarket();
+  if (mac) {
+    macMarket.prepare();
+    nativeRuntime().installRuntime('codex');
+  }
   // Assert an existing entry's source before adding or replacing a cached plugin.
   const before = plugins();
   const previous = before.installed.find(row => row.pluginId === selector);
@@ -99,7 +109,7 @@ function install() {
     const cached = path.join(home, 'plugins', 'cache', market, plugin, version);
     if (!differingRuntimeFile(cached)) return {message: 'Codex 观察台已是当前版本。', version, path: cached};
   }
-  if (!existing) cli('marketplace', 'add', root);
+  if (!existing) cli('marketplace', 'add', marketRoot);
   try {
     if (![...plugins().available, ...before.installed].some(row => row.pluginId === selector)) {
       throw new Error('本地市场没有列出 ' + selector + '。');
@@ -121,6 +131,10 @@ function uninstall() {
   if (!existing && rows.length) throw new Error('同名插件仍有安装记录，但市场来源无法确认。');
   if (rows.some(row => row.pluginId === selector)) cli('remove', selector);
   if (existing && plugins().installed.length === 0) cli('marketplace', 'remove', market);
+  if (mac) {
+    nativeRuntime().removeRuntime('codex');
+    macMarket.remove();
+  }
   return { message: 'Codex 观察台已卸载。' };
 }
 
@@ -140,11 +154,17 @@ function doctor() {
     const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(cached, 'widget', 'observer.ps1'), '-Check', '-NodePath', process.execPath]);
   }
+  if (mac) {
+    if (!macMarket.selected()) throw new Error('Codex 本地市场来源不完整，请重新安装。');
+    nativeRuntime().checkRuntime('codex');
+    const entry = JSON.parse(fs.readFileSync(path.join(cached,'.mcp.json'))).mcpServers['codex-observer'];
+    run(entry.command,['--check',path.join(cached,'server','mcp.cjs')]);
+  }
   return {
     message: 'Codex 观察台体检通过。', version: record.version, path: cached,
     recentSessions: sessions.length, telemetry: selected?.sampledAt ? '已读到用量样本' : '等待本地会话记录用量',
     overview: unified ? '本机观察面板启动器检查通过' : '使用挂件气泡和文字用量摘要',
-    widget: windows ? 'Windows 挂件自检通过' : '桌面挂件仅支持 Windows',
+    widget: windows ? 'Windows 挂件自检通过' : mac ? 'macOS 原生挂件自检通过' : '当前系统只提供文字用量查询',
   };
 }
 

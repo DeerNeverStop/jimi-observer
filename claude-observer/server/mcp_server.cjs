@@ -30,6 +30,7 @@ const DISABLE_WIDGET = ARGS.has('--no-widget') || process.env.CLAUDE_OBSERVER_NO
 const engine = new ClaudeTelemetryEngine();
 const HOST_PPID = Number(process.ppid) || 0;
 let managedWidgetChild = null;
+let stopMacWidget = null;
 let widgetLaunchAttempted = false;
 let cachedAppHtml = null;
 
@@ -69,6 +70,12 @@ function resolvePythonwExe() {
 function ensureManagedWidgetRunning() {
   if (DISABLE_WIDGET || widgetLaunchAttempted) return;
   widgetLaunchAttempted = true;
+  if (process.platform === 'darwin') {
+    const {startMacWidget} = require('./macos_widget.cjs');
+    stopMacWidget = startMacWidget(engine, PROJECT_ROOT, {log: appendLog});
+    return;
+  }
+  if (process.platform !== 'win32') return;
   if (!fs.existsSync(WIDGET_SCRIPT)) {
     appendLog(`widget script missing: ${WIDGET_SCRIPT}`);
     return;
@@ -112,6 +119,10 @@ function ensureManagedWidgetRunning() {
 }
 
 function stopManagedWidget() {
+  if (stopMacWidget) {
+    stopMacWidget();
+    stopMacWidget = null;
+  }
   const child = managedWidgetChild;
   managedWidgetChild = null;
   if (child && child.pid) {

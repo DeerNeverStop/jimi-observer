@@ -65,6 +65,7 @@ function resolveClaudeDesktopDataDirs() {
 
   if (process.env.CLAUDE_DESKTOP_DATA_DIR) {
     pushIfExists(process.env.CLAUDE_DESKTOP_DATA_DIR.trim());
+    if (process.platform === 'darwin') return dirs;
   }
 
   if (process.platform === 'win32') {
@@ -100,6 +101,7 @@ function resolveObserverStateDir() {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     return path.join(localAppData, 'claude-observer');
   }
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'ClaudeObserver');
   return path.join(os.homedir(), '.claude-observer');
 }
 
@@ -702,6 +704,7 @@ class ClaudeTelemetryEngine {
       }
       if (typeof msg.stop_reason === 'string') {
         entry.lastStopReason = msg.stop_reason;
+        if (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence') entry.turnEndedAt = validTs;
       }
 
       const content = Array.isArray(msg.content) ? msg.content : [];
@@ -1094,6 +1097,7 @@ class ClaudeTelemetryEngine {
       isArchived: Boolean(desktopMeta?.isArchived),
       lastFocusedAt: desktopMeta?.lastFocusedAt || 0,
       lastActivityAt,
+      turnEndedAt: entry.turnEndedAt || null,
       createdAtMs: entry.createdAtMs || lastActivityAt
     };
   }

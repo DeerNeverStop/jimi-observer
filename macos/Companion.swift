@@ -677,7 +677,7 @@ func selfTest() {
 @MainActor func uiSmoke() {
     // A solid fixture makes every point clickable. Rendering reads no other window and sends no system events.
     guard let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:16,pixelsHigh:16,
-        bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,colorSpaceName:.deviceRGB,
+        bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,
         bytesPerRow:0,bitsPerPixel:0), let screen = NSScreen.main else {
         require(false, "AppKit window server and pixel buffer required")
         return
@@ -691,7 +691,7 @@ func selfTest() {
     var output = [Message]()
     let widget = Companion(host:"codex", sender: { output.append($0) })
     defer { widget.stop() }
-    let fake = CGRect(x:screen.visibleFrame.midX - 250,y:screen.visibleFrame.midY - 160,width:500,height:320)
+    let fake = CGRect(x:(screen.visibleFrame.midX - 250).rounded(),y:(screen.visibleFrame.midY - 160).rounded(),width:500,height:320)
     var subject: CGRect? = fake
     widget.testWindow = { subject.map { ($0,42) } }
     widget.receive(["type":"configure","frames":["idle":file.path,"dizzy":file.path,"revived":file.path],"size":116])

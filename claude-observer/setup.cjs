@@ -21,6 +21,13 @@ const MCP_SERVER_PATH = path.join(PROJECT_ROOT, 'server', 'mcp_server.cjs');
 const WIDGET_SCRIPT_PATH = path.join(PROJECT_ROOT, 'widget', 'claude_widget.py');
 const SKILL_SRC_PATH = path.join(PROJECT_ROOT, 'skills', 'claude-observer', 'SKILL.md');
 const MCP_SERVER_KEY = 'claude-observer';
+const MAC_ADAPTER_ID = 'jimi-observer/claude';
+const mac = process.platform === 'darwin';
+function macRuntime() { return require('../macos/runtime.cjs'); }
+function isThisMcp(entry) {
+  return Array.isArray(entry?.args) && typeof entry.args[0] === 'string' &&
+    path.isAbsolute(entry.args[0]) && path.resolve(entry.args[0]) === path.resolve(MCP_SERVER_PATH);
+}
 const NOTICE_FILES = ['LICENSE', 'ASSET-NOTICES.md', 'LICENSES/antigravity-observer-MIT.txt'];
 
 function getStartupShortcutPath() {
@@ -41,7 +48,7 @@ function writeJsonAtomic(filePath, obj) {
   }
 }
 
-function installMcpConfigs() {
+function installMcpConfigs(validateOnly = false) {
   const dirs = resolveClaudeDesktopDataDirs();
   const updated = [];
   for (const dir of dirs) {
@@ -50,8 +57,12 @@ function installMcpConfigs() {
     if (fs.existsSync(cfgPath)) {
       try {
         cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (!cfg || typeof cfg !== 'object') cfg = {};
+        if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+          if (mac) throw new Error('invalid configuration object');
+          cfg = {};
+        }
       } catch {
+        if (mac) throw new Error('请先修复 Claude Desktop 的 JSON 配置：' + cfgPath);
         // Backup corrupt file before touching
         const bak = `${cfgPath}.bak.${Date.now()}`;
         fs.copyFileSync(cfgPath, bak);
@@ -59,16 +70,32 @@ function installMcpConfigs() {
       }
       // Keep a one-time clean backup if not already present
       const cleanBak = `${cfgPath}.claude-observer.bak`;
-      if (!fs.existsSync(cleanBak)) {
+      if (!validateOnly && !fs.existsSync(cleanBak)) {
         try { fs.copyFileSync(cfgPath, cleanBak); } catch {}
       }
+    }
+    if (mac && cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== 'object' || Array.isArray(cfg.mcpServers))) {
+      throw new Error('Claude Desktop 的 mcpServers 需要是对象：' + cfgPath);
     }
     if (!cfg.mcpServers || typeof cfg.mcpServers !== 'object') {
       cfg.mcpServers = {};
     }
+    const existing = cfg.mcpServers[MCP_SERVER_KEY];
+    if (mac && existing && !isThisMcp(existing) && existing.env?.JIMI_CLAUDE_ADAPTER !== MAC_ADAPTER_ID) {
+      throw new Error('已有其他来源的 claude-observer MCP，请从原目录先卸载：' + cfgPath);
+    }
+    if (validateOnly) continue;
+    const env = {};
+    if (mac) {
+      env.JIMI_CLAUDE_ADAPTER = MAC_ADAPTER_ID;
+      for (const name of ['JIMI_OBSERVER_HOME','CLAUDE_CONFIG_DIR','CLAUDE_DESKTOP_DATA_DIR','CLAUDE_OBSERVER_DATA_DIR','ANTIGRAVITY_CONFIG_DIR']) {
+        if (process.env[name]) env[name] = path.resolve(process.env[name]);
+      }
+    }
     cfg.mcpServers[MCP_SERVER_KEY] = {
       command: process.execPath,
-      args: [MCP_SERVER_PATH]
+      args: [MCP_SERVER_PATH],
+      ...(Object.keys(env).length ? {env} : {})
     };
     writeJsonAtomic(cfgPath, cfg);
     updated.push(cfgPath);
@@ -85,6 +112,7 @@ function uninstallMcpConfigs() {
     try {
       const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
       if (cfg && cfg.mcpServers && Object.prototype.hasOwnProperty.call(cfg.mcpServers, MCP_SERVER_KEY)) {
+        if (mac && !isThisMcp(cfg.mcpServers[MCP_SERVER_KEY])) continue;
         delete cfg.mcpServers[MCP_SERVER_KEY];
         writeJsonAtomic(cfgPath, cfg);
         cleaned.push(cfgPath);
@@ -101,6 +129,7 @@ function installSkill() {
   const dstDir = path.join(claudeDir, 'skills', 'claude-observer');
   const dstPath = path.join(dstDir, 'SKILL.md');
   fs.mkdirSync(dstDir, { recursive: true });
+  if (mac && fs.existsSync(dstPath) && !fs.readFileSync(dstPath).equals(fs.readFileSync(SKILL_SRC_PATH))) return '';
   fs.copyFileSync(SKILL_SRC_PATH, dstPath);
   return dstPath;
 }
@@ -110,6 +139,7 @@ function uninstallSkill() {
   const dstDir = path.join(claudeDir, 'skills', 'claude-observer');
   const skill = path.join(dstDir, 'SKILL.md');
   if (!fs.existsSync(skill)) return '';
+  if (mac && !fs.readFileSync(skill).equals(fs.readFileSync(SKILL_SRC_PATH))) return '';
   fs.unlinkSync(skill);
   if (fs.readdirSync(dstDir).length === 0) fs.rmdirSync(dstDir);
   return skill;
@@ -171,7 +201,7 @@ function stopRunningInstances() {
 }
 
 function checkStatus() {
-  const pyInfo = findPythonWithPySide6();
+  const pyInfo = mac ? null : findPythonWithPySide6();
   const desktopDirs = resolveClaudeDesktopDataDirs();
   const mcpInstalledPaths = [];
   for (const dir of desktopDirs) {
@@ -179,7 +209,7 @@ function checkStatus() {
     if (fs.existsSync(fp)) {
       try {
         const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        if (j?.mcpServers?.[MCP_SERVER_KEY]) mcpInstalledPaths.push(fp);
+        if (mac ? isThisMcp(j?.mcpServers?.[MCP_SERVER_KEY]) : j?.mcpServers?.[MCP_SERVER_KEY]) mcpInstalledPaths.push(fp);
       } catch {}
     }
   }
@@ -219,7 +249,14 @@ async function runDoctor() {
   };
 
   const st = checkStatus();
-  if (st.pythonRuntime) {
+  if (mac) {
+    try {
+      macRuntime().checkRuntime('claude');
+      log('PASS', 'macos_companion', 'AppKit 原生挂件通过运行时检查');
+    } catch (err) {
+      log('FAIL', 'macos_companion', err.message);
+    }
+  } else if (st.pythonRuntime) {
     log('PASS', 'python_pyside6', `PySide6 ${st.pythonRuntime.pysideVersion} + QtWidgets / QJSEngine (${st.pythonRuntime.pythonw})`);
   } else {
     log('FAIL', 'python_pyside6', '未找到包含 PySide6 QtWidgets 和 QJSEngine 的 Python 环境');
@@ -389,15 +426,34 @@ async function main() {
   }
 
   if (args.has('--stop')) {
+    if (mac) {
+      console.log('macOS 挂件由 Claude Desktop 管理，完全退出 Claude Desktop 即会关闭。');
+      return;
+    }
     stopRunningInstances();
     console.log('[claude-observer] 已停止运行中的 Claude 娘挂件与本地观测服务。');
     return;
   }
 
   if (args.has('--uninstall')) {
-    stopRunningInstances();
+    if (!mac) stopRunningInstances();
     const cleanedMcp = uninstallMcpConfigs();
+    if (mac && resolveClaudeDesktopDataDirs().some(dir => {
+      const config = path.join(dir, 'claude_desktop_config.json');
+      if (!fs.existsSync(config)) return false;
+      try { return Boolean(JSON.parse(fs.readFileSync(config, 'utf8'))?.mcpServers?.[MCP_SERVER_KEY]); }
+      catch { return true; }
+    })) {
+      console.log('已保留其他来源的 Claude MCP 注册及共享运行时。');
+      return;
+    }
     const removedSkill = uninstallSkill();
+    if (mac) {
+      macRuntime().removeRuntime('claude');
+      console.log('已移除 Claude macOS 运行时，已清理的 MCP 注册：', cleanedMcp.length);
+      console.log('重新打开 Claude Desktop 会刷新 MCP 连接。');
+      return;
+    }
     const lnk = getStartupShortcutPath();
     let removedLnk = false;
     if (lnk && fs.existsSync(lnk)) {
@@ -411,7 +467,20 @@ async function main() {
     return;
   }
 
-  // Default: Install MCP + Skill + Launchers (+ Autostart unless --no-autostart)
+  if (mac) {
+    if (!args.has('--no-mcp') && !resolveClaudeDesktopDataDirs().length) {
+      throw new Error('请先打开一次 Claude Desktop 生成配置目录，再重新运行安装。');
+    }
+    if (!args.has('--no-mcp')) installMcpConfigs(true);
+    macRuntime().installRuntime('claude');
+    const registered = args.has('--no-mcp') ? [] : installMcpConfigs();
+    installSkill();
+    console.log('已安装 Claude 原生 macOS 挂件。请完全退出并重新打开 Claude Desktop。');
+    if (registered.length) console.log('MCP 配置：', registered.join(', '));
+    return;
+  }
+
+  // Windows uses the Python widget attached to the Claude Desktop MCP lifecycle.
   const pyInfo = findPythonWithPySide6();
   if (!pyInfo) {
     console.error('[claude-observer] 错误：未找到已安装 PySide6 的 Python 环境，请先运行 pip install PySide6。');

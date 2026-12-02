@@ -1,6 +1,6 @@
 {
   "name": "codex-observer",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "description": "Codex 桌面伴生挂件与本地会话用量面板",
   "mcpServers": "./.mcp.json",
   "interface": {

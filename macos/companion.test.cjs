@@ -18,8 +18,12 @@ for (const role of ['claude','codex']) {
     now=1000;
     ui.update({...snapshot,quotaRemainingPercent:12,announceRevival:true});
     assert.equal(messages.at(-1).pose,'revived');
+    const lines=dialogue.pool('quotaRevived')[0];
+    assert.equal(messages.at(-1).text,lines[0]);
+    const before=messages.length;
     ui.tap({source:'bubble'});
-    assert.equal(messages.at(-1).text,dialogue.pool('quotaRevived')[0][1]);
+    if (lines.length>1) assert.equal(messages.at(-1).text,lines[1]);
+    else assert.equal(messages.length,before);
     now=2600;
     ui.tap({source:'pet',combo:true});
     assert.equal(messages.at(-1).pose,'revived');

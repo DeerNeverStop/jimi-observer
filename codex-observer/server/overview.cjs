@@ -9,7 +9,8 @@ const run = promisify(execFile);
 
 function overviewScript() {
   const home = process.env.JIMI_OBSERVER_HOME ||
-    (process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'JimiObserver'));
+    (process.platform === 'darwin' ? require('./macos.cjs').companionHome() :
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'JimiObserver'));
   if (!home || !path.isAbsolute(home)) return null;
   const script = path.join(home, 'overview.cjs');
   return fs.statSync(script, {throwIfNoEntry: false})?.isFile() ? script : null;

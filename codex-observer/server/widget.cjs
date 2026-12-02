@@ -44,7 +44,9 @@ function createWidgetSampler(observeQuota = createQuotaRevivalTracker()) {
 // Many Codex sessions can initialize an MCP server at once. Keep a single
 // PowerShell UI process and release ownership when its MCP connection ends.
 function startWidget(telemetry) {
-  if (process.platform !== 'win32' || process.env.CODEX_OBSERVER_NO_WIDGET === '1') return () => {};
+  if (process.env.CODEX_OBSERVER_NO_WIDGET === '1') return () => {};
+  if (process.platform === 'darwin') return require('./macos.cjs').startMacWidget(telemetry, createWidgetSampler);
+  if (process.platform !== 'win32') return () => {};
   const identity = [os.homedir(), process.env.CODEX_HOME || '', process.env.SESSIONNAME || ''].join('|');
   const digest = createHash('sha256').update(identity).digest('hex').slice(0, 24);
   const pipe = '\\\\.\\pipe\\jimi-codex-observer-' + digest;
