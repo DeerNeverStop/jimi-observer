@@ -1,21 +1,28 @@
 # 基米观察台 · Jimi Observer
 
-给 Claude Desktop、Codex 和 Google Antigravity 配一个会接话的编程搭档。Claude 大小姐和 GPT 白龙娘跟随各自的 Windows 窗口；基米猫娘住在 Antigravity 的 MCP Apps 侧栏里。另有一个可以单独安装的 VS Code 状态栏扩展。
+给 Claude Desktop、Codex 和 Google Antigravity 配一个会接话的编程搭档。Claude 大小姐和 GPT 白龙娘在 Windows 和 macOS 上跟随各自的宿主窗口；基米猫娘住在 Antigravity 的 MCP Apps 侧栏里。另有一个可以单独安装的 VS Code 状态栏扩展。
 
 ![Claude 与基米的日常、低额度、耗尽和复活立绘](./docs/Claude与Gemini额度差分.png)
 
 ## 下载和安装
 
-从 [GitHub Releases](https://github.com/DeerNeverStop/jimi-observer/releases/latest) 下载 `jimi-observer-windows-1.4.0.zip`。把整个文件夹解压到准备长期保留的位置，再双击 `一键安装全部插件.bat`。Codex 的本地插件市场会引用这个文件夹。更新后关闭再打开相应宿主即可加载。
+从 [GitHub Releases](https://github.com/DeerNeverStop/jimi-observer/releases/latest) 下载自己平台的包，完整解压到准备长期保留的位置。
 
-| 想用哪一端 | 需要的环境 | 单独安装 |
+| 平台 | 下载与启动 |
+| --- | --- |
+| macOS 14 或更高，Apple Silicon 或 Intel | 下载 `jimi-observer-macos-universal-1.5.0.zip`。在解压出的 `jimi-observer` 目录运行 `node setup.cjs`，也可双击 `macos/install.command`。原生挂件已编译进发布包。 |
+| Windows | 下载 `jimi-observer-windows-1.5.0.zip`，双击 `一键安装全部插件.bat`。 |
+| VS Code 桌面版 1.135 或更高 | 下载同一 Release 的 `jimi-companion-0.2.0.vsix`，在扩展菜单中选择「从 VSIX 安装…」。 |
+
+两种桌面平台都需要 Node.js 22.13 或更新版本。整合安装会依次配置三个宿主，安装后重新打开正在使用的宿主。也可以只装自己用的那一端。
+
+| 宿主 | 单独安装 | 依赖 |
 | --- | --- | --- |
-| Claude 大小姐 | Windows、Claude Desktop、Node.js 22、装有 PySide6 的 Python 3 | `node claude-observer/setup.cjs` |
-| Codex 白龙娘 | Windows、Codex Desktop、Node.js 22，PATH 上有支持 `codex plugin add` 的 Codex CLI | `node codex-observer/setup.cjs` |
-| 基米猫娘 | 支持 MCP Apps 辅助面板的 Antigravity、Node.js 22 | `node gemini-observer/setup.cjs` |
-| VS Code | VS Code 桌面版 1.135 或更高 | 下载同一 Release 的 `.vsix`，在扩展菜单中选择「从 VSIX 安装…」 |
+| Claude Desktop | `node claude-observer/setup.cjs` | macOS 使用原生 AppKit。Windows 使用装有 PySide6 的 Python 3，可在相应环境执行 `python -m pip install PySide6`。 |
+| 含 Codex 的 ChatGPT 桌面版，或独立 Codex Desktop | `node codex-observer/setup.cjs` | PATH 上需要支持 `codex plugin add` 的 Codex CLI。 |
+| Antigravity | `node gemini-observer/setup.cjs` | 需要支持 MCP Apps 辅助面板的版本。 |
 
-三端整合安装会依次配置各宿主。只使用其中一端时，按表格单独安装即可。Claude 缺少 PySide6 时，在要使用的 Python 环境执行 `python -m pip install PySide6`。安装后用 `一键健康体检.bat` 检查整套配置，用 `一键卸载全部插件.bat` 卸载。
+安装后运行 `node setup.cjs --doctor` 做体检，`node setup.cjs --uninstall` 卸载。单装某一端时，给该端的安装命令追加同样的参数。macOS 的共享运行文件位于 `~/Library/Application Support/JimiObserver`。如果从 Git 源码安装，编译原生组件还需要 Apple Command Line Tools。[macOS 使用与构建说明](./macos/README.md)
 
 ## 怎么玩
 
@@ -27,7 +34,7 @@
 
 ## 修改对白
 
-编辑 [三角色台词总表](./对白改稿/三角色台词总表.xlsx)，保存后双击 `一键同步台词.bat`。更新工作目录后重新安装对应组件。VS Code 版需要重新打包 VSIX。各列含义和校验命令见[对白说明](./对白改稿/总表.md)。
+编辑 [三角色台词总表](./对白改稿/三角色台词总表.xlsx)，保存后在 macOS 运行 `python3 对白改稿/sync.py`，或在 Windows 双击 `一键同步台词.bat`。更新工作目录后重新安装对应组件。VS Code 版需要重新打包 VSIX。各列含义和校验命令见[对白说明](./对白改稿/总表.md)。
 
 ## 来源与授权
 

@@ -8,7 +8,7 @@
 
 ## 安装与检查
 
-在本目录运行以下命令。安装器需要 Node.js 18 或更高版本。
+在本目录运行以下命令。使用 macOS 或 Windows 均可安装。在 Mac 上从 Dock 启动 Antigravity 时，插件会使用安装时登记的 Node.js 绝对路径。移动或升级 Node.js 后可重新运行安装器更新登记。
 
 ```sh
 node setup.cjs --install

@@ -43,6 +43,9 @@ function cliCommand() {
 function run(command, args) {
   const result = spawnSync(command, args, {
     encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 8 * 1024 * 1024,
+    // npm's CLI uses "#!/usr/bin/env node" even when its entry was found by
+    // absolute path. Finder and Dock can supply a minimal login PATH.
+    ...(mac && {env:{...process.env, PATH:[path.dirname(process.execPath),process.env.PATH].filter(Boolean).join(path.delimiter)}}),
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error((result.stderr || result.stdout || '命令未完成').trim().slice(-2400));

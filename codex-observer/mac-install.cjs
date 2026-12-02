@@ -65,9 +65,15 @@ function createMacMarket(home, repository, files, executable = process.execPath)
   }
 
   function accepts(source) {
-    if (!managed() || typeof source !== 'string') return false;
-    const parts = path.relative(contents,path.resolve(source)).split(path.sep);
-    return parts.length === 2 && /^[0-9a-f]{64}$/.test(parts[0]) && parts[1] === 'codex-observer' && regularPath(source);
+    if (!managed() || typeof source !== 'string' || !path.isAbsolute(source)) return false;
+    // Codex may report the physical path of a symlinked CODEX_HOME, e.g.
+    // a macOS temporary directory reached through the system /var alias.
+    try {
+      const relative = path.relative(fs.realpathSync.native(contents),fs.realpathSync.native(source));
+      const parts = relative.split(path.sep);
+      return parts.length === 2 && /^[0-9a-f]{64}$/.test(parts[0]) && parts[1] === 'codex-observer' &&
+        regularPath(path.join(contents,relative));
+    } catch { return false; }
   }
 
   function payload(name) {

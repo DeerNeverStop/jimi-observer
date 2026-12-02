@@ -102,6 +102,9 @@ test('Dock installation pins Node in the managed source, can switch runtime, and
   assert.equal(first.selected(),source);
   assert.equal(JSON.parse(fs.readFileSync(path.join(source,'.mcp.json'))).mcpServers['codex-observer'].command,node);
   assert.equal(first.prepare(),source);
+  const alias = path.join(home,'alias');
+  fs.symlinkSync(first.root,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(first.accepts(path.join(alias,path.relative(first.root,source))),true);
   const upgraded = createMacMarket(home,repo,files,node+'2');
   assert.notEqual(upgraded.prepare(),source); assert.ok(upgraded.accepts(source));
   const file = path.join(source,'widget','dialogue.js');

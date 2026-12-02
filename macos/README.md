@@ -1,0 +1,35 @@
+# 在 Mac 上使用基米观察台
+
+适用于 macOS 14 或更高版本。Apple Silicon 和 Intel 共用同一个下载包。Claude 与 Codex 挂件使用 AppKit；Gemini 在 Antigravity 的 MCP Apps 侧栏打开，VS Code 版仍通过 VSIX 安装。
+
+## 安装
+
+1. 安装 Node.js 22.13 或更高版本。如果要使用 Codex 挂件，请确认 `codex plugin --help` 可执行。打开一次打算使用的桌面宿主。
+2. 从 [GitHub Releases](https://github.com/DeerNeverStop/jimi-observer/releases/latest) 下载名称包含 `macos-universal` 的 ZIP，解压到固定目录。
+3. 在终端切换到解压后的 `jimi-observer`，运行 `node setup.cjs`。也可以双击 `macos/install.command`。只使用一个宿主时，可选择[单端安装命令](../README.md#下载和安装)。
+4. 退出并重新打开相应宿主。Claude 需要启用本地 MCP，Codex 需要打开一个会话。Gemini 的入口是 Antigravity 侧栏「＋ → 插件 → 基米小屋」。
+
+Claude 和 GPT 白龙娘贴在各自的前台窗口右下角。单击角色可以接话，1.5 秒内连点三次触发专属动作，右键或触控板双指点按查看该宿主的额度，按住 Option 单击或按鼠标中键可折叠、恢复。最小化宿主或切换到其他应用时挂件会隐藏。窗口定位读取公开的窗口位置和大小，安装和使用均无需授予屏幕录制、辅助功能或输入监控权限。
+
+Claude 和 Codex 从各自已有的本机用量记录读取数据。没有有效额度样本时面板显示缺少读数；挂件见过同一份额度耗尽并恢复才会复活。Gemini 侧栏保留角色点击、对白和手动表情预览，实际余额在 Antigravity 的 Settings → Models 中查看。
+
+## 体检、升级和卸载
+
+```sh
+node setup.cjs --doctor
+node setup.cjs --uninstall
+```
+
+升级时可在新版本的解压目录运行安装命令。安装器会登记本机 Node 路径，供从 Dock 启动的应用使用。移动安装源或更换 Node.js 后也可重新运行。共享运行文件保存在 `~/Library/Application Support/JimiObserver`。关闭宿主后再卸载，重新打开时注册变更生效。
+
+## 从源码构建
+
+GitHub 源码包只含 Swift 源码。Mac 上安装 Xcode Command Line Tools 后，`node setup.cjs` 可编译本机架构。需要自行构建通用二进制时，可在项目根目录运行以下命令。
+
+```sh
+sh macos/build-universal.sh
+macos/bin/JimiWidget --self-test
+macos/bin/JimiWidget --ui-smoke
+```
+
+发布包中的通用二进制使用本地签名，未做 Apple Developer ID 公证。可在 [Release](https://github.com/DeerNeverStop/jimi-observer/releases/latest) 取得 SHA-256 校验表，也可选择从源码在本机编译。[Apple 关于在 Mac 上打开应用的说明](https://support.apple.com/en-us/102445)
