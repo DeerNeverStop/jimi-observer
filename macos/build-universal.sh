@@ -9,7 +9,7 @@ done
 xcrun lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$tmp/JimiWidget"
 /usr/bin/codesign --force --sign - "$tmp/JimiWidget"
 /usr/bin/codesign --verify --strict "$tmp/JimiWidget"
-xcrun lipo -verify_arch arm64 x86_64 "$tmp/JimiWidget"
+xcrun lipo "$tmp/JimiWidget" -verify_arch arm64 x86_64
 "$tmp/JimiWidget" --self-test
 mkdir -p bin
 install -m 755 "$tmp/JimiWidget" bin/JimiWidget
