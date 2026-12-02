@@ -80,7 +80,7 @@ struct BubbleLayout {
 func spriteTransform(size: CGSize, angle: CGFloat, sx: CGFloat, sy: CGFloat) -> CGAffineTransform {
     let a = cos(angle) * sx, b = sin(angle) * sx, c = -sin(angle) * sy, d = cos(angle) * sy
     return CGAffineTransform(a: a, b: b, c: c, d: d,
-        tx: size.width * (1 - a) + max(0, -c * size.height),
+        tx: max(0, size.width * (1 - a)) + max(0, -c * size.height),
         ty: -size.width * b + min(0, b * size.width))
 }
 
@@ -252,6 +252,8 @@ final class OverlayPanel: NSPanel {
         animationBehavior = .none
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        view.frame = CGRect(origin: .zero, size: contentLayoutRect.size)
+        view.autoresizingMask = [.width, .height]
         contentView = view
     }
 }
@@ -677,7 +679,10 @@ func selfTest() {
         }
         for degrees in stride(from: -2.0, through: 2, by: 0.1) {
             let t = spriteTransform(size: CGSize(width:s,height:s), angle: CGFloat(degrees) * .pi / 180, sx:1.06, sy:0.87)
-            for y in [CGFloat(0),s] { require(CGPoint(x:s,y:y).applying(t).x >= s - 0.00001, "right cut line") }
+            for y in [CGFloat(0),s] {
+                require(CGPoint(x:s,y:y).applying(t).x >= s - 0.00001, "right cut line")
+                require(CGPoint(x:0,y:y).applying(t).x >= -0.00001, "left outline kept inside")
+            }
             for x in [CGFloat(0),s] { require(CGPoint(x:x,y:0).applying(t).y < 0.00001, "bottom cut line") }
         }
     }
@@ -706,6 +711,7 @@ func selfTest() {
     widget.receive(["type":"configure","frames":["idle":file.path,"dizzy":file.path,"revived":file.path],"size":116])
     require(widget.visible && widget.petPanel.isVisible && widget.petPanel.frame.maxX == fake.maxX, "real panel shown")
     let point = CGPoint(x:widget.petPanel.frame.midX,y:widget.petPanel.frame.midY)
+    var eventTrace = [String]()
     func mouse(_ view: InteractionView, _ type: NSEvent.EventType, _ p: CGPoint, _ modifiers: NSEvent.ModifierFlags = []) {
         guard let window = view.window, let e = NSEvent.mouseEvent(with:type,location:window.convertPoint(fromScreen:p),
               modifierFlags:modifiers,timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
@@ -717,10 +723,15 @@ func selfTest() {
         case .leftMouseDragged: view.mouseDragged(with:e)
         default: break
         }
+        if eventTrace.count < 6 {
+            eventTrace.append("\(type.rawValue) local=\(e.locationInWindow) global=\(view.screenPoint(e)) held=\(widget.startPoint != nil)")
+        }
     }
     for _ in 0..<3 { mouse(widget.pet,.leftMouseDown,point); mouse(widget.pet,.leftMouseUp,point) }
     let tapped = output.filter { $0["type"] as? String == "tap" }
-    require(tapped.count == 3 && tapped.last?["combo"] as? Bool == true, "real panel three clicks")
+    let local = widget.petPanel.convertPoint(fromScreen:point)
+    require(tapped.count == 3 && tapped.last?["combo"] as? Bool == true,
+            "real panel three clicks (emitted=\(tapped), panel=\(widget.petPanel.frame), view=\(widget.pet.bounds), local=\(local), mask=\(String(describing: widget.pet.mask?.colorAt(x:8,y:8)?.alphaComponent)), accepts=\(widget.pet.accepts(local)), events=\(eventTrace))")
     mouse(widget.pet,.rightMouseDown,point)
     require(output.last?["type"] as? String == "quota", "right click")
     for top in [false,true] {
