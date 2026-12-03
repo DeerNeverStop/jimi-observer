@@ -1,8 +1,12 @@
 using System;
-using System.IO;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace CodexObserver
@@ -22,7 +26,41 @@ namespace CodexObserver
         public struct Placement { public int X, Y, Width, Height; public bool FlipX, FlipY; }
 
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("psapi.dll")] private static extern bool EmptyWorkingSet(IntPtr hProcess);
+        [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+        public static bool IsHostForeground { get { return currentHost != IntPtr.Zero && GetForegroundWindow() == currentHost; } }
+        public static void TrimMemory()
+        {
+            try
+            {
+                GC.Collect(2, GCCollectionMode.Optimized, false);
+                EmptyWorkingSet(Process.GetCurrentProcess().Handle);
+            }
+            catch { }
+        }
+        public static bool IsShiftDown { get { return GetAsyncKeyState(0x10) < 0; } }
+        // Poll only while the portrait menu is open. A short tap between ticks can
+        // set the transition bit; the high bit also catches a held physical button.
+        public static bool MenuEscapePressed { get { return (GetAsyncKeyState(0x1B) & 0x8001) != 0; } }
+        public static int MenuMouseButtons {
+            get {
+                return (MenuButtonPressed(1) ? 1 : 0) | (MenuButtonPressed(2) ? 2 : 0) |
+                       (MenuButtonPressed(4) ? 4 : 0) | (MenuButtonPressed(5) ? 8 : 0) |
+                       (MenuButtonPressed(6) ? 16 : 0);
+            }
+        }
+        private static bool MenuButtonPressed(int button) { return (GetAsyncKeyState(button) & 0x8001) != 0; }
+        public static bool HasOtherModifierOrMouseButton {
+            get {
+                // Control, Alt, both Windows keys, then left/right/middle/X mouse buttons.
+                return GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x12) < 0 ||
+                    GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0 ||
+                    GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 ||
+                    GetAsyncKeyState(4) < 0 || GetAsyncKeyState(5) < 0 || GetAsyncKeyState(6) < 0;
+            }
+        }
         private delegate bool EnumCallback(IntPtr window, IntPtr unused);
+        private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback callback, IntPtr unused);
         [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point location);
@@ -39,6 +77,8 @@ namespace CodexObserver
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
         [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr window, int index, int value);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+        [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
         private static IntPtr cachedWindow;
         private static uint cachedPid;
@@ -46,9 +86,100 @@ namespace CodexObserver
         private static IntPtr currentHost;
         private static DateTime nextSearch;
 
+        private static readonly WinEventDelegate winEventDelegate = OnWinEvent;
+        private static readonly List<IntPtr> globalHooks = new List<IntPtr>();
+        private static readonly List<IntPtr> hostHooks = new List<IntPtr>();
+        private static uint hookedHostPid;
+        private static Action hookCallback;
+        private static bool inHookCallback;
+
         public static void EnablePerMonitorDpi()
         {
             SetThreadDpiAwarenessContext(new IntPtr(-4));
+        }
+
+        private static void SetCurrentHost(IntPtr next)
+        {
+            if (currentHost == next) return;
+            currentHost = next;
+            if (globalHooks.Count > 0)
+            {
+                uint pid = 0;
+                if (next != IntPtr.Zero) GetWindowThreadProcessId(next, out pid);
+                UpdateHostHooks(pid);
+            }
+        }
+
+        private static void UpdateHostHooks(uint pid)
+        {
+            if (hookedHostPid == pid) return;
+            for (int i = 0; i < hostHooks.Count; i++)
+            {
+                if (hostHooks[i] != IntPtr.Zero) UnhookWinEvent(hostHooks[i]);
+            }
+            hostHooks.Clear();
+            hookedHostPid = pid;
+            if (pid == 0) return;
+            const uint flags = 0x0002; // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            IntPtr h1 = SetWinEventHook(0x0008, 0x000B, IntPtr.Zero, winEventDelegate, pid, 0, flags);
+            if (h1 != IntPtr.Zero) hostHooks.Add(h1);
+            IntPtr h2 = SetWinEventHook(0x8001, 0x800B, IntPtr.Zero, winEventDelegate, pid, 0, flags);
+            if (h2 != IntPtr.Zero) hostHooks.Add(h2);
+        }
+
+        public static bool StartWinEventHooks(Action onChanged)
+        {
+            StopWinEventHooks();
+            hookCallback = onChanged;
+            if (onChanged == null) return false;
+            const uint flags = 0x0002; // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            uint[][] ranges = new uint[][] {
+                new uint[] { 0x0003, 0x0003 }, // EVENT_SYSTEM_FOREGROUND
+                new uint[] { 0x000B, 0x000B }, // EVENT_SYSTEM_MOVESIZEEND
+                new uint[] { 0x0016, 0x0017 }, // EVENT_SYSTEM_MINIMIZESTART..END
+                new uint[] { 0x8017, 0x8018 }  // EVENT_OBJECT_CLOAKED..UNCLOAKED
+            };
+            for (int i = 0; i < ranges.Length; i++)
+            {
+                IntPtr h = SetWinEventHook(ranges[i][0], ranges[i][1], IntPtr.Zero, winEventDelegate, 0, 0, flags);
+                if (h != IntPtr.Zero) globalHooks.Add(h);
+            }
+            if (currentHost != IntPtr.Zero)
+            {
+                uint pid = 0;
+                GetWindowThreadProcessId(currentHost, out pid);
+                UpdateHostHooks(pid);
+            }
+            return globalHooks.Count > 0;
+        }
+
+        public static void StopWinEventHooks()
+        {
+            hookCallback = null;
+            UpdateHostHooks(0);
+            for (int i = 0; i < globalHooks.Count; i++)
+            {
+                if (globalHooks[i] != IntPtr.Zero) UnhookWinEvent(globalHooks[i]);
+            }
+            globalHooks.Clear();
+        }
+
+        private static void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (hookCallback == null || inHookCallback) return;
+            if (eventType >= 0x8000 && (idObject != 0 || idChild != 0)) return;
+            if (eventType == 0x800B && hwnd != currentHost) return;
+            if (eventType == 0x0003 && currentHost == IntPtr.Zero) nextSearch = DateTime.MinValue;
+            try
+            {
+                inHookCallback = true;
+                hookCallback();
+            }
+            catch { }
+            finally
+            {
+                inHookCallback = false;
+            }
         }
 
         private static bool IsCodexWindow(IntPtr window, uint pid)
@@ -77,13 +208,28 @@ namespace CodexObserver
             IntPtr foreground = GetForegroundWindow();
             if (TryGetWindowCorner(foreground, out corner, out scale))
             {
-                currentHost = foreground;
+                SetCurrentHost(foreground);
                 return true;
             }
-            if (TryGetWindowCorner(currentHost, out corner, out scale) && CornerExposed(currentHost, overlay, corner, scale))
-                return true;
-            if (DateTime.UtcNow < nextSearch) return false;
-            nextSearch = DateTime.UtcNow.AddSeconds(1);
+            if (currentHost != IntPtr.Zero)
+            {
+                if (TryGetWindowCorner(currentHost, out corner, out scale))
+                {
+                    if (CornerExposed(currentHost, overlay, corner, scale)) return true;
+                }
+                else
+                {
+                    SetCurrentHost(IntPtr.Zero);
+                    nextSearch = DateTime.MinValue;
+                }
+            }
+            if (DateTime.UtcNow < nextSearch)
+            {
+                corner = new Point();
+                scale = 1;
+                return false;
+            }
+            nextSearch = DateTime.UtcNow.AddMilliseconds(2500);
             IntPtr found = IntPtr.Zero;
             EnumWindows(delegate(IntPtr window, IntPtr unused) {
                 Point point;
@@ -92,7 +238,7 @@ namespace CodexObserver
                 found = window;
                 return false;
             }, IntPtr.Zero);
-            currentHost = found;
+            SetCurrentHost(found);
             return TryGetWindowCorner(found, out corner, out scale);
         }
 
@@ -125,6 +271,24 @@ namespace CodexObserver
                 cachedHost = IsCodexWindow(window, pid);
             }
             if (!cachedHost) return false;
+            return ReadClientCorner(window, out corner, out scale);
+        }
+
+        // The VS Code adapter supplies only a previously authenticated, foreground HWND.
+        public static bool TryGetBoundCorner(IntPtr window, out Point corner, out double scale)
+        {
+            corner = new Point();
+            scale = 1;
+            if (window == IntPtr.Zero || window != GetForegroundWindow() || !IsWindowVisible(window) || IsIconic(window)) return false;
+            if (!ReadClientCorner(window, out corner, out scale)) return false;
+            SetCurrentHost(window);
+            return true;
+        }
+
+        private static bool ReadClientCorner(IntPtr window, out Point corner, out double scale)
+        {
+            corner = new Point();
+            scale = 1;
             int cloaked;
             if (DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
 
@@ -179,12 +343,79 @@ namespace CodexObserver
                 previous = IntPtr.Zero; // Top of the normal band, below every topmost window.
             SetWindowPos(window, previous, layout.X, layout.Y, layout.Width, layout.Height, flags);
         }
+
+        private static bool TrySendPanelPipe(string homeDir, string host, string threadId)
+        {
+            try
+            {
+                string keyPath = Path.Combine(homeDir, "instance.key");
+                if (!File.Exists(keyPath)) return false;
+                string key = File.ReadAllText(keyPath, Encoding.UTF8).Trim();
+                if (key.Length != 48) return false;
+                for (int i = 0; i < 48; i++)
+                {
+                    char c = key[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+                }
+                string validThread = (!String.IsNullOrEmpty(threadId) && Regex.IsMatch(threadId, @"^[\w.-]{1,128}$")) ? threadId : null;
+                string json = validThread != null
+                    ? "{\"op\":\"open\",\"host\":\"" + host + "\",\"thread\":\"" + validThread + "\"}\n"
+                    : "{\"op\":\"open\",\"host\":\"" + host + "\",\"thread\":null}\n";
+
+                using (var pipe = new NamedPipeClientStream(".", "jimi-panel-" + key, PipeDirection.InOut))
+                {
+                    pipe.Connect(120);
+                    byte[] outBytes = Encoding.UTF8.GetBytes(json);
+                    pipe.Write(outBytes, 0, outBytes.Length);
+                    pipe.Flush();
+                    byte[] buf = new byte[512];
+                    int n = pipe.Read(buf, 0, buf.Length);
+                    if (n <= 0) return false;
+                    string reply = Encoding.UTF8.GetString(buf, 0, n);
+                    return reply.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void OpenPanelAsync(string overviewScript, string nodePath, string host, string threadId, Action onFailed)
+        {
+            ThreadPool.QueueUserWorkItem(delegate {
+                try
+                {
+                    string homeDir = Path.GetDirectoryName(overviewScript);
+                    if (TrySendPanelPipe(homeDir, host, threadId)) return;
+
+                    string validThread = (!String.IsNullOrEmpty(threadId) && Regex.IsMatch(threadId, @"^[\w.-]{1,128}$")) ? threadId : null;
+                    var info = new ProcessStartInfo();
+                    info.FileName = nodePath;
+                    info.WorkingDirectory = homeDir;
+                    info.Arguments = validThread != null
+                        ? "overview.cjs --open " + host + " --thread " + validThread
+                        : "overview.cjs --open " + host;
+                    info.UseShellExecute = false;
+                    info.CreateNoWindow = true;
+                    using (var proc = Process.Start(info)) { }
+                }
+                catch
+                {
+                    if (onFailed != null) onFailed();
+                }
+            });
+        }
     }
 
     public sealed class ParentStream
     {
         private readonly object sync = new object();
         private string latest;
+        private readonly Queue<string> events;
+        public Action WakeCallback;
+        public ParentStream() {}
+        public ParentStream(bool ordered) { if (ordered) events = new Queue<string>(); }
         public volatile bool Closed;
 
         public void Start()
@@ -192,6 +423,15 @@ namespace CodexObserver
             var reader = new Thread(ReadUntilClosed);
             reader.IsBackground = true;
             reader.Start();
+        }
+
+        private void NotifyWake()
+        {
+            var cb = WakeCallback;
+            if (cb != null)
+            {
+                try { cb(); } catch { }
+            }
         }
 
         private void ReadUntilClosed()
@@ -204,12 +444,23 @@ namespace CodexObserver
                     while ((line = input.ReadLine()) != null)
                     {
                         if (line.Length == 0 || line.Length > 16384) continue;
-                        lock (sync) { latest = line; }
+                        lock (sync) {
+                            if (events == null) latest = line;
+                            else {
+                                if (events.Count == 64) events.Dequeue();
+                                events.Enqueue(line);
+                            }
+                        }
+                        NotifyWake();
                     }
                 }
             }
             catch (IOException) { /* The MCP parent disconnected. */ }
-            finally { Closed = true; }
+            finally
+            {
+                Closed = true;
+                NotifyWake();
+            }
         }
 
         public string TakeLatest()
@@ -220,6 +471,244 @@ namespace CodexObserver
                 latest = null;
                 return value;
             }
+        }
+
+        public string TakeNext()
+        {
+            lock (sync) { return events != null && events.Count > 0 ? events.Dequeue() : null; }
+        }
+    }
+
+    public sealed class DialogueEngine
+    {
+        public sealed class ReplyInfo
+        {
+            public bool active;
+            public string reply;
+        }
+
+        private struct CursorEntry
+        {
+            public int Index;
+            public string[] Group;
+        }
+
+        private readonly Dictionary<string, string[][]> catalog;
+        private readonly Dictionary<string, CursorEntry> cursors = new Dictionary<string, CursorEntry>(StringComparer.Ordinal);
+        private readonly List<string> pending = new List<string>();
+        private readonly List<long> taps = new List<long>();
+        private long expires = long.MinValue;
+
+        private DialogueEngine(Dictionary<string, string[][]> parsed)
+        {
+            catalog = parsed;
+        }
+
+        private static long NowMs()
+        {
+            return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+        }
+
+        public object ResetTaps()
+        {
+            taps.Clear();
+            return null;
+        }
+
+        public bool RegisterTap()
+        {
+            long now = NowMs();
+            for (int i = taps.Count - 1; i >= 0; i--)
+            {
+                long t = taps[i];
+                if (!(t <= now && now - t <= 1500)) taps.RemoveAt(i);
+            }
+            taps.Add(now);
+            if (taps.Count < 3) return false;
+            taps.Clear();
+            return true;
+        }
+
+        public object ClearReply()
+        {
+            expires = long.MinValue;
+            pending.Clear();
+            return null;
+        }
+
+        public ReplyInfo ReplyState()
+        {
+            if (NowMs() >= expires) ClearReply();
+            return new ReplyInfo
+            {
+                active = expires != long.MinValue,
+                reply = pending.Count > 0 ? pending[0] : null
+            };
+        }
+
+        public string TakeReply()
+        {
+            ReplyInfo state = ReplyState();
+            if (state.reply != null)
+            {
+                pending.RemoveAt(0);
+                expires = NowMs() + 8000;
+            }
+            return state.reply;
+        }
+
+        public string[][] Pool(string ev)
+        {
+            string[][] groups;
+            if (ev == null || !catalog.TryGetValue(ev, out groups))
+                throw new InvalidOperationException("Unknown dialogue event: " + ev);
+            var copy = new string[groups.Length][];
+            for (int i = 0; i < groups.Length; i++)
+                copy[i] = (string[])groups[i].Clone();
+            return copy;
+        }
+
+        public string First(string ev)
+        {
+            return Pool(ev)[0][0];
+        }
+
+        private static bool GroupsEqual(string[] a, string[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!String.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        public string[] Next(string ev)
+        {
+            string[][] choices = Pool(ev);
+            CursorEntry prev;
+            bool hasPrev = cursors.TryGetValue(ev, out prev);
+            int index = hasPrev ? (prev.Index + 1) % choices.Length : 0;
+            if (hasPrev && GroupsEqual(choices[index], prev.Group))
+            {
+                for (int offset = 1; offset < choices.Length; offset++)
+                {
+                    int other = (index + offset) % choices.Length;
+                    if (!GroupsEqual(choices[other], prev.Group))
+                    {
+                        index = other;
+                        break;
+                    }
+                }
+            }
+            string[] chosen = choices[index];
+            cursors[ev] = new CursorEntry { Index = index, Group = chosen };
+            pending.Clear();
+            for (int i = 1; i < chosen.Length; i++) pending.Add(chosen[i]);
+            expires = NowMs() + 8000;
+            return (string[])chosen.Clone();
+        }
+
+        public static DialogueEngine FromFile(string scriptPath)
+        {
+            string src = File.ReadAllText(scriptPath, Encoding.UTF8);
+            int marker = src.IndexOf("const catalog =", StringComparison.Ordinal);
+            if (marker < 0) throw new InvalidOperationException("Missing dialogue catalog in " + scriptPath);
+            int start = src.IndexOf('{', marker);
+            if (start < 0) throw new InvalidOperationException("Malformed dialogue catalog in " + scriptPath);
+            int pos = start;
+            return new DialogueEngine(ParseCatalogObject(src, ref pos));
+        }
+
+        private static void SkipWs(string s, ref int i)
+        {
+            while (i < s.Length && Char.IsWhiteSpace(s[i])) i++;
+        }
+
+        private static void Expect(string s, ref int i, char ch)
+        {
+            SkipWs(s, ref i);
+            if (i >= s.Length || s[i] != ch)
+                throw new InvalidOperationException("Expected '" + ch + "' at " + i);
+            i++;
+        }
+
+        private static string ReadJsonString(string s, ref int i)
+        {
+            Expect(s, ref i, '"');
+            var sb = new StringBuilder();
+            while (i < s.Length)
+            {
+                char c = s[i++];
+                if (c == '"') return sb.ToString();
+                if (c != '\\') { sb.Append(c); continue; }
+                if (i >= s.Length) break;
+                char esc = s[i++];
+                switch (esc)
+                {
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'n': sb.Append('\n'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 > s.Length) throw new InvalidOperationException("Short unicode escape");
+                        ushort code = UInt16.Parse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                        sb.Append((char)code);
+                        i += 4;
+                        break;
+                    default: sb.Append(esc); break;
+                }
+            }
+            throw new InvalidOperationException("Unterminated JSON string");
+        }
+
+        private static Dictionary<string, string[][]> ParseCatalogObject(string s, ref int i)
+        {
+            var dict = new Dictionary<string, string[][]>(StringComparer.Ordinal);
+            Expect(s, ref i, '{');
+            SkipWs(s, ref i);
+            if (i < s.Length && s[i] == '}') { i++; return dict; }
+            while (true)
+            {
+                string key = ReadJsonString(s, ref i);
+                Expect(s, ref i, ':');
+                var groups = new List<string[]>();
+                Expect(s, ref i, '[');
+                SkipWs(s, ref i);
+                if (i < s.Length && s[i] != ']')
+                {
+                    while (true)
+                    {
+                        var lines = new List<string>();
+                        Expect(s, ref i, '[');
+                        SkipWs(s, ref i);
+                        if (i < s.Length && s[i] != ']')
+                        {
+                            while (true)
+                            {
+                                lines.Add(ReadJsonString(s, ref i));
+                                SkipWs(s, ref i);
+                                if (i < s.Length && s[i] == ',') { i++; continue; }
+                                break;
+                            }
+                        }
+                        Expect(s, ref i, ']');
+                        groups.Add(lines.ToArray());
+                        SkipWs(s, ref i);
+                        if (i < s.Length && s[i] == ',') { i++; continue; }
+                        break;
+                    }
+                }
+                Expect(s, ref i, ']');
+                dict[key] = groups.ToArray();
+                SkipWs(s, ref i);
+                if (i < s.Length && s[i] == ',') { i++; continue; }
+                break;
+            }
+            Expect(s, ref i, '}');
+            return dict;
         }
     }
 }

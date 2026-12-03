@@ -27,7 +27,11 @@ const APP_MIME = 'text/html;profile=mcp-app';
 const ARGS = new Set(process.argv.slice(2));
 const DISABLE_WIDGET = ARGS.has('--no-widget') || process.env.CLAUDE_OBSERVER_NO_WIDGET === '1';
 
-const engine = new ClaudeTelemetryEngine();
+let _engine = null;
+function getEngine() {
+  if (!_engine) _engine = new ClaudeTelemetryEngine();
+  return _engine;
+}
 const HOST_PPID = Number(process.ppid) || 0;
 let managedWidgetChild = null;
 let stopMacWidget = null;
@@ -72,7 +76,7 @@ function ensureManagedWidgetRunning() {
   widgetLaunchAttempted = true;
   if (process.platform === 'darwin') {
     const {startMacWidget} = require('./macos_widget.cjs');
-    stopMacWidget = startMacWidget(engine, PROJECT_ROOT, {log: appendLog});
+    stopMacWidget = startMacWidget(getEngine(), PROJECT_ROOT, {log: appendLog});
     return;
   }
   if (process.platform !== 'win32') return;
@@ -94,7 +98,7 @@ function ensureManagedWidgetRunning() {
       pythonw,
       widgetArgs,
       {
-        cwd: PROJECT_ROOT,
+        cwd: require('node:os').tmpdir(),
         stdio: 'ignore',
         windowsHide: true,
         env: {
@@ -270,6 +274,7 @@ function fmtTokens(n) {
 }
 
 function handleToolCall(name, args = {}) {
+  const engine = getEngine();
   if (name === 'claude_observer_status') {
     const st = engine.getStatus({ force: true, convId: args.convId || '', noBackfill: true });
     const q = st.quota || {};
@@ -516,7 +521,7 @@ function gracefulShutdown(reason) {
   shuttingDown = true;
   appendLog(`shutdown triggered by ${reason}`);
   stopManagedWidget();
-  engine.dispose();
+  if (_engine) _engine.dispose();
   // The client can close stdin immediately after sending a request. On macOS
   // and Linux stdout pipes are asynchronous; the embedded card can exceed the
   // pipe buffer. EOF must deliver every queued JSON-RPC response in full.

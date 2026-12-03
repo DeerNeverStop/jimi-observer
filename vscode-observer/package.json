@@ -1,65 +1,27 @@
 {
   "name": "jimi-companion",
   "displayName": "基米 · 编程搭档",
-  "description": "在状态栏显示模型角色，按需把选区或断点现场送入 VS Code Chat 草稿。",
-  "version": "0.2.0",
+  "description": "右键窗口里的角色，和 AI 聊聊你选中的代码。",
+  "version": "0.4.0",
   "publisher": "jimi-observer",
   "private": true,
-  "engines": {
-    "vscode": "^1.135.0"
-  },
-  "categories": [
-    "Other"
-  ],
-  "extensionKind": [
-    "ui"
-  ],
+  "engines": { "vscode": "^1.135.0" },
+  "categories": ["Other"],
+  "extensionKind": ["ui"],
   "main": "./src/extension.cjs",
-  "activationEvents": [
-    "onStartupFinished"
-  ],
-  "capabilities": {
-    "untrustedWorkspaces": {
-      "supported": true
-    }
-  },
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": { "untrustedWorkspaces": { "supported": true } },
   "icon": "widget/codex.png",
   "contributes": {
     "commands": [
-      {
-        "command": "jimi.menu",
-        "category": "基米",
-        "title": "打开角色菜单"
-      },
-      {
-        "command": "jimi.ask",
-        "category": "基米",
-        "title": "问基米"
-      },
-      {
-        "command": "jimi.pickModel",
-        "category": "基米",
-        "title": "选择模型"
-      },
-      {
-        "command": "jimi.openOverview",
-        "category": "基米",
-        "title": "打开桌面用量观察台"
-      }
+      { "command": "jimi.wake", "category": "基米", "title": "唤醒 AI 娘" },
+      { "command": "jimi.pickModel", "category": "基米", "title": "选择模型" },
+      { "command": "jimi.openOverview", "category": "基米", "title": "打开桌面用量观察台" },
+      { "command": "jimi.restoreWorkbench", "category": "基米", "title": "还原 VS Code 原始窗口文件" }
     ],
     "menus": {
-      "editor/context": [
-        {
-          "command": "jimi.ask",
-          "when": "editorTextFocus && !isInEmbeddedEditor",
-          "group": "z_commands@90"
-        }
-      ],
       "commandPalette": [
-        {
-          "command": "jimi.openOverview",
-          "when": "isWindows || isMac"
-        }
+        { "command": "jimi.openOverview", "when": "isWindows || isMac" }
       ]
     },
     "configuration": {
@@ -68,32 +30,14 @@
         "jimi.showCompanion": {
           "type": "boolean",
           "default": true,
-          "description": "在右下角状态栏显示角色。隐藏后仍可用命令面板或编辑器右键提问。"
+          "description": "默认在窗口右下角显示角色。隐藏后可从状态栏或命令面板唤醒。"
         }
       }
     },
     "icons": {
-      "jimi-companion-codex": {
-        "description": "Codex 白龙娘",
-        "default": {
-          "fontPath": "./widget/characters.woff",
-          "fontCharacter": ""
-        }
-      },
-      "jimi-companion-claude": {
-        "description": "Claude 大小姐",
-        "default": {
-          "fontPath": "./widget/characters.woff",
-          "fontCharacter": ""
-        }
-      },
-      "jimi-companion-gemini": {
-        "description": "Gemini 猫娘",
-        "default": {
-          "fontPath": "./widget/characters.woff",
-          "fontCharacter": ""
-        }
-      }
+      "jimi-companion-codex": { "description": "Codex 白龙娘", "default": { "fontPath": "./widget/characters.woff", "fontCharacter": "\ue001" } },
+      "jimi-companion-claude": { "description": "Claude 大小姐", "default": { "fontPath": "./widget/characters.woff", "fontCharacter": "\ue002" } },
+      "jimi-companion-gemini": { "description": "Gemini 猫娘", "default": { "fontPath": "./widget/characters.woff", "fontCharacter": "\ue003" } }
     }
   },
   "scripts": {
@@ -101,16 +45,7 @@
     "vscode:prepublish": "node scripts/prepare.cjs",
     "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out jimi-companion.vsix"
   },
-  "files": [
-    "src/*.cjs",
-    "characters/*/dialogue.js",
-    "widget/characters.woff",
-    "widget/*.png",
-    "README.md",
-    "LICENSE",
-    "NOTICES.md",
-    "LICENSES/*.txt"
-  ],
+  "files": ["src/*.cjs", "webview/*.html", "characters/*/dialogue.js", "characters/*/frames/*.png", "native/widget/*.cs", "native/widget/*.ps1", "native/widget/*.xaml", "native/assets/sounds/*.wav", "widget/characters.woff", "widget/*.png", "README.md", "NOTICES.md", "LICENSE", "LICENSES/*.txt"],
   "repository": {
     "type": "git",
     "url": "https://github.com/DeerNeverStop/jimi-observer.git",

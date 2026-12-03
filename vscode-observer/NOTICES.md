@@ -1,5 +1,7 @@
-# 基米 · 编程搭档的署名和许可
+# 素材与署名
 
-扩展代码、维护脚本和新增对白由 DeerNeverStop 按 MIT 许可发布，见同目录 LICENSE。上游 Antigravity Observer 作者为 yunjuanyunshu114-byte，原 MIT 版权和许可全文随包附于 LICENSES/antigravity-observer-MIT.txt。
+扩展代码、维护脚本和新增对白由 DeerNeverStop 按 MIT 许可发布。[代码许可](./LICENSE)
 
-白龙娘、Claude 大小姐与 Gemini 猫娘的形象原案署名 **ZipZipPipe**，作者允许署名并非商业使用。Gemini 基础立绘来自 Antigravity Observer，本扩展将三位角色的立绘缩成头像和三枚图标字形。头像与 characters.woff 沿用角色美术的署名、非商用条件。商业使用这些形象须向相应权利人另行取得许可。[角色作者](https://www.pixiv.net/artworks/148186519) · [Gemini 上游](https://github.com/yunjuanyunshu114-byte/antigravity-observer/tree/f5059e9589a39c5c04eee1f2f033476aaa110ad3) · [完整来源说明](https://github.com/DeerNeverStop/jimi-observer/blob/main/NOTICES.md)
+三位角色的原案出自 ZipZipPipe 的《AI娘化》，依作者说明署名、限非商用。VS Code 版使用基米桌面观察台已有的立绘、表情和衍生头像。[角色原案](https://www.pixiv.net/artworks/148186519)
+
+Gemini 基础立绘和点击音效来自 yunjuanyunshu114-byte 的 Antigravity Observer。VS Code 版沿用原版 WAV，Gemini 表情从同一原图无损转为 PNG。[上游项目](https://github.com/yunjuanyunshu114-byte/antigravity-observer/tree/f5059e9589a39c5c04eee1f2f033476aaa110ad3) · [随包许可](./LICENSES/antigravity-observer-MIT.txt)

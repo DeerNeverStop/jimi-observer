@@ -4,28 +4,67 @@ const fs = require('node:fs/promises');
 const {spawn} = require('node:child_process');
 const {createChat, personaForModel} = require('./chat.cjs');
 const {createCompanion} = require('./companion.cjs');
-const {activeAction, captureContext} = require('./context.cjs');
+const {createFloating} = require('./floating.cjs');
+const {captureSelection} = require('./context.cjs');
 const {watchNativeModel} = require('./native-model.cjs');
+const {readModelQuota} = require('./quota.cjs');
 
 function activate(context) {
   const vscode = require('vscode');
   const companion = createCompanion(vscode, context);
-  const names = {codex: '白龙娘', claude: '克劳德大小姐', gemini: 'Gemini 猫娘'};
+  const floating = createFloating(vscode, context, {
+    onPresentation: companion.setPresentation,
+    onAction: action => handle(actions[action])
+  });
   let nativeId = null;
   let sawNativeReading = false;
   let currentRole = 'codex';
-  let currentModel = '';
-  let dialogue = null;
+  let sleeping = context.workspaceState.get('companionHidden', false);
+  let explicitlyAwake = false;
+  let menuModel = null, quotaRevision = 0, hasOpenedMenu = false;
+  let canReadQuota = false;
+  let fallbackPicker;
+  const quotaButton = {iconPath: new vscode.ThemeIcon('key'), tooltip: '读取当前账户的额度'};
+
+  function paintQuota(text, actionable = false) {
+    canReadQuota = actionable;
+    floating.setQuota(text, actionable);
+    if (fallbackPicker) {
+      fallbackPicker.title = '模型 · ' + (menuModel?.name || '由 VS Code 决定');
+      fallbackPicker.placeholder = '额度 · ' + text.replace(/\s*\n\s*/g, ' · ');
+      fallbackPicker.buttons = actionable ? [quotaButton] : [];
+    }
+  }
+
+  async function refreshQuota(interactive = false) {
+    if (interactive && !canReadQuota) return;
+    hasOpenedMenu = true;
+    const revision = ++quotaRevision;
+    if (!menuModel) { paintQuota('选定模型后显示'); return; }
+    paintQuota('读取中…');
+    let result;
+    try { result = await readModelQuota(vscode, context, menuModel, {interactive}); }
+    catch { result = {text: '暂时无法读取'}; }
+    if (quotaRevision === revision) paintQuota(result.text, result.canAuthorize === true);
+  }
+
   function update(model) {
     const source = model ? 'ask' : nativeId ? 'native' : 'default';
     const role = model ? model.persona : nativeId ? personaForModel({id: nativeId}) : 'codex';
     const name = model?.name || nativeId || '';
-    if (currentRole !== role) dialogue = null;
-    currentRole = role;
-    currentModel = name;
-    companion.setRole(source === 'default' ? null : role, name, source);
+    const nativeVendor = nativeId?.includes('/') ? nativeId.split('/')[0] : '';
+    menuModel = model || (nativeId ? {id: nativeId, name: nativeId, vendor: nativeVendor} : null);
+    quotaRevision++;
+    canReadQuota = false;
+    const standby = !role && (explicitlyAwake || !!model);
+    currentRole = standby ? 'codex' : role;
+    companion.setRole(source === 'default' ? null : currentRole, name, standby ? 'standby' : source);
+    floating.setRole(currentRole, name, menuModel ? '读取中…' : '选定模型后显示');
+    if (hasOpenedMenu && !sleeping) void refreshQuota();
   }
-  const chat = createChat(vscode, {onModel: update});
+  const chat = createChat(vscode, {onModel: update, getRememberedModelId: () => nativeId});
+  const actions = {askSelection: ask, pickModel: () => chat.pickModel(), hide,
+    menuOpened: refreshQuota, quotaDetails: () => refreshQuota(true)};
   const watcher = watchNativeModel(vscode, context, id => {
     const initial = !sawNativeReading;
     sawNativeReading = true;
@@ -37,44 +76,81 @@ function activate(context) {
     else if (!chat.getModel()) update(null);
   });
   function setVisibility() {
-    watcher.setVisible(vscode.workspace.getConfiguration('jimi').get('showCompanion', true));
+    const visible = !sleeping && (explicitlyAwake || vscode.workspace.getConfiguration('jimi').get('showCompanion', true));
+    companion.setAwake(visible);
+    watcher.setVisible(visible);
+    floating.setVisible(visible);
   }
   setVisibility();
-  context.subscriptions.push(chat, watcher, vscode.workspace.onDidChangeConfiguration(event => {
-    if (event.affectsConfiguration('jimi.showCompanion')) setVisibility();
+  context.subscriptions.push(chat, watcher, floating, vscode.workspace.onDidChangeConfiguration(event => {
+    if (event.affectsConfiguration('jimi.showCompanion')) {
+      explicitlyAwake = false;
+      sleeping = false;
+      void context.workspaceState.update('companionHidden', undefined);
+      update(chat.getModel());
+      setVisibility();
+    }
+    if (event.affectsConfiguration('workbench.statusBar.visible')) floating.refreshAnchor();
   }));
 
-  async function ask(action = activeAction(vscode)) {
-    if (action.kind === 'none') {
-      vscode.window.showInformationMessage('先打开代码文件，或在调试器中选中一个暂停的栈帧。');
+  async function ask() {
+    const snapshot = captureSelection(vscode);
+    if (!snapshot) {
+      void vscode.window.showInformationMessage('先在编辑器里选中想看的代码，再点「帮我看看」。');
       return;
     }
-    const snapshot = await captureContext(vscode, action);
     await chat.ask(snapshot);
   }
 
-  async function menu() {
-    const action = activeAction(vscode);
-    let line = '选择要做的事';
-    if (currentRole) {
-      // Read this character's bundled lines only after the user opens the menu.
-      dialogue ??= require(path.join(context.extensionPath, 'characters', currentRole, 'dialogue.js')).createDialogue();
-      line = dialogue.takeReply() ?? dialogue.next('poke')[0];
+  async function hide() {
+    sleeping = true;
+    hasOpenedMenu = false;
+    quotaRevision++;
+    explicitlyAwake = false;
+    setVisibility();
+    await context.workspaceState.update('companionHidden', true);
+  }
+
+  async function wake() {
+    sleeping = false;
+    explicitlyAwake = true;
+    update(chat.getModel());
+    setVisibility();
+    const bound = floating.refreshAnchor();
+    await context.workspaceState.update('companionHidden', undefined);
+    const statusBarHidden = () => !vscode.workspace.getConfiguration('workbench.statusBar').get('visible', true);
+    if (!bound && statusBarHidden()) {
+      const action = '显示状态栏';
+      const choice = await vscode.window.showInformationMessage('唤醒入口需要使用当前窗口的状态栏。', action);
+      if (choice === action && statusBarHidden()) await vscode.commands.executeCommand('workbench.action.toggleStatusbarVisibility');
     }
-    const choices = [];
-    if (action.kind !== 'none') choices.push({label: action.label, id: 'ask'});
-    choices.push({label: '选择模型…', id: 'model', description: currentModel || '沿用 VS Code'});
-    const choice = await vscode.window.showQuickPick(choices, {
-      title: currentRole ? '基米 · ' + names[currentRole] : '基米',
-      placeHolder: line.replace(/\s*\n\s*/g, ' ')
+  }
+
+  // The status portrait provides the same actions on platforms without the Windows widget.
+  function menu() {
+    if (fallbackPicker) { fallbackPicker.show(); return; }
+    const picker = vscode.window.createQuickPick();
+    fallbackPicker = picker;
+    picker.items = [
+      {label: '帮我看看', action: ask}, {label: '切换模型', action: actions.pickModel}, {label: '隐藏', action: hide}
+    ];
+    picker.onDidHide(() => { fallbackPicker = undefined; picker.dispose(); });
+    picker.onDidTriggerButton(button => { if (button === quotaButton) void handle(actions.quotaDetails); });
+    picker.onDidAccept(() => {
+      const item = picker.selectedItems[0];
+      picker.hide();
+      if (item) void handle(item.action);
     });
-    if (choice?.id === 'ask') await ask(action);
-    if (choice?.id === 'model') await chat.pickModel();
+    void refreshQuota();
+    picker.show();
   }
 
   async function overview() {
-    if (!['win32','darwin'].includes(process.platform)) return;
-    const base = process.platform === 'darwin' ? path.join(require('node:os').homedir(),'Library','Application Support') : process.env.LOCALAPPDATA;
+    if (!['win32', 'darwin'].includes(process.platform)) return;
+    const base = process.platform === 'darwin'
+      ? path.join(require('node:os').homedir(), 'Library', 'Application Support')
+      : process.env.LOCALAPPDATA;
+    if (!base) return;
     const home = process.env.JIMI_OBSERVER_HOME || path.join(base, 'JimiObserver');
     const launcher = path.join(home, 'overview.cjs');
     try { await fs.access(launcher); }
@@ -89,15 +165,29 @@ function activate(context) {
     });
   }
 
+  async function handle(run) {
+    try { await run(); }
+    catch (error) {
+      void vscode.window.showWarningMessage('基米：' + (error?.message || '操作未完成。'));
+    }
+  }
+
+  async function restoreWorkbench() {
+    const appRoot = vscode.env?.appRoot;
+    if (!appRoot) return;
+    const {uninstallWorkbenchHud} = require('./workbench-hud.cjs');
+    const res = uninstallWorkbenchHud(appRoot);
+    if (res.ok) {
+      const choice = await vscode.window.showInformationMessage('已还原 VS Code 原始窗口文件，重载窗口后生效。', '立即重载');
+      if (choice === '立即重载') await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
+  }
+
   for (const [command, run] of Object.entries({
-    'jimi.menu': menu, 'jimi.ask': () => ask(), 'jimi.pickModel': () => chat.pickModel(), 'jimi.openOverview': overview
+    'jimi.menu': menu, 'jimi.wake': wake, 'jimi.pickModel': actions.pickModel,
+    'jimi.openOverview': overview, 'jimi.restoreWorkbench': restoreWorkbench
   })) {
-    context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
-      try { await run(); }
-      catch (error) {
-        vscode.window.showWarningMessage('基米：' + (error?.message || '操作未完成。'));
-      }
-    }));
+    context.subscriptions.push(vscode.commands.registerCommand(command, () => handle(run)));
   }
 }
 

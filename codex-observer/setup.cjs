@@ -98,6 +98,24 @@ function checkCache(dir) {
   if (changed) throw new Error('安装缓存缺失或与源码不一致：' + changed + '。请重新运行 node setup.cjs 更新。');
 }
 
+function stopCachedWidgets() {
+  if (!windows) return;
+  const cacheRoot = path.join(home, 'plugins', 'cache', market, plugin);
+  const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const cmd = [
+    "$prefix = $env:CODEX_PLUGIN_CACHE_ROOT",
+    "if ($prefix) {",
+    "  Get-CimInstance Win32_Process | Where-Object {",
+    "    ($_.Name -in 'powershell.exe','node.exe') -and $_.CommandLine -and ($_.CommandLine.IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)",
+    "  } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "  Start-Sleep -Milliseconds 150",
+    "}"
+  ].join('\n');
+  spawnSync(ps, ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+    windowsHide: true, timeout: 8000, env: { ...process.env, CODEX_PLUGIN_CACHE_ROOT: cacheRoot }
+  });
+}
+
 function install() {
   const existing = findMarket();
   // Verify the registered source before writing any managed installation files.
@@ -116,6 +134,7 @@ function install() {
     const cached = path.join(home, 'plugins', 'cache', market, plugin, version);
     if (!differingRuntimeFile(cached)) return {message: 'Codex 观察台已是当前版本。', version, path: cached};
   }
+  stopCachedWidgets();
   if (legacy) cli('marketplace','remove',market);
   try {
     if (!existing || legacy) cli('marketplace', 'add', marketRoot);
@@ -143,7 +162,10 @@ function uninstall() {
   const existing = findMarket();
   const rows = plugins().installed;
   if (!existing && rows.length) throw new Error('同名插件仍有安装记录，但市场来源无法确认。');
-  if (rows.some(row => row.pluginId === selector)) cli('remove', selector);
+  if (rows.some(row => row.pluginId === selector)) {
+    stopCachedWidgets();
+    cli('remove', selector);
+  }
   if (existing && plugins().installed.length === 0) cli('marketplace', 'remove', market);
   if (mac) {
     nativeRuntime().removeRuntime('codex');

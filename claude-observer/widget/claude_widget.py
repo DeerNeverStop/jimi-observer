@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import math
 import os
@@ -26,6 +27,10 @@ from feedback import Feedback
 from speech_bubble import SpeechBubbleWindow
 from win32_tracker import (
     EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_REORDER,
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART,
     EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART,
     Win32ClaudeTracker,
@@ -357,6 +362,49 @@ class LocalServerBridge:
         self.token: str = ""
         self._proc: Optional[subprocess.Popen[Any]] = None
         self._owns_server: bool = False
+        self._tls = threading.local()
+
+    def _close_conn(self) -> None:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            self._tls.conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _request_json(
+        self, method: str, path: str, body: Optional[bytes] = None, timeout: float = 2.5
+    ) -> Optional[dict[str, Any]]:
+        if not self.port or not self.token:
+            return None
+        headers = {"X-Observer-Token": self.token, "Connection": "keep-alive"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+        for attempt in range(2):
+            conn: Optional[http.client.HTTPConnection] = getattr(self._tls, "conn", None)
+            if conn is None or getattr(self._tls, "port", 0) != self.port:
+                self._close_conn()
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+                self._tls.conn = conn
+                self._tls.port = self.port
+            else:
+                conn.timeout = timeout
+            try:
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if 200 <= resp.status < 300:
+                    return json.loads(raw.decode("utf-8"))
+                return None
+            except Exception:
+                self._close_conn()
+                if attempt == 1:
+                    return None
+        return None
 
     def _read_server_info(self) -> Optional[dict[str, Any]]:
         try:
@@ -412,38 +460,28 @@ class LocalServerBridge:
         return False
 
     def get_json(self, path: str, timeout: float = 2.5) -> Optional[dict[str, Any]]:
-        if not self.port or not self.token:
-            return None
-        try:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}{path}",
-                headers={"X-Observer-Token": self.token},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            return None
+        return self._request_json("GET", path, None, timeout=timeout)
 
     def post_json(self, path: str, payload: dict[str, Any], timeout: float = 2.5) -> Optional[dict[str, Any]]:
-        if not self.port or not self.token:
-            return None
         try:
             raw = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}{path}",
-                data=raw,
-                headers={"X-Observer-Token": self.token, "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
         except Exception:
             return None
+        return self._request_json("POST", path, raw, timeout=timeout)
 
     def dashboard_url(self, fragment: str = "") -> str:
         frag = f"#{fragment}" if fragment else ""
         return f"http://127.0.0.1:{self.port}/ui.html{frag}"
+
+    @staticmethod
+    def _try_send_panel_pipe(pipe_name: str) -> bool:
+        try:
+            with open(pipe_name, "r+b", buffering=0) as pipe:
+                pipe.write(b'{"op":"open","host":"claude","thread":null}\n')
+                reply = pipe.read(512)
+                return b'"ok":true' in reply
+        except OSError:
+            return False
 
     def open_shared_overview(self) -> Optional[bool]:
         """True if launched, False for standalone installs, None for an incomplete shared install."""
@@ -464,6 +502,35 @@ class LocalServerBridge:
                 return None
         if not isinstance(node, str) or not Path(node).is_absolute() or not Path(node).is_file():
             return None
+
+        if os.name == "nt":
+            try:
+                key_file = root / "instance.key"
+                if key_file.is_file():
+                    key = key_file.read_text(encoding="utf-8").strip()
+                    if len(key) == 48 and all(c in "0123456789abcdef" for c in key):
+                        pipe_name = f"\\\\.\\pipe\\jimi-panel-{key}"
+                        if ctypes.windll.kernel32.WaitNamedPipeW(ctypes.c_wchar_p(pipe_name), 40):
+                            def _fast_open() -> None:
+                                if self._try_send_panel_pipe(pipe_name):
+                                    return
+                                try:
+                                    p = subprocess.Popen(
+                                        [node, str(launcher), "--open", "claude"],
+                                        cwd=str(root),
+                                        creationflags=subprocess.CREATE_NO_WINDOW,
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                    )
+                                    p.wait()
+                                except OSError:
+                                    pass
+                            threading.Thread(target=_fast_open, daemon=True).start()
+                            return True
+            except OSError:
+                pass
+
         try:
             process = subprocess.Popen([node, str(launcher), "--open", "claude"], cwd=str(root),
                                        creationflags=subprocess.CREATE_NO_WINDOW,
@@ -1298,15 +1365,20 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._override_until: float = 0.0
         self._last_claude_hwnd: int = 0
         self._last_claude_pid: int = 0
+        self._host_is_foreground: bool = True
         self._collapsed: bool = False
         self._hovered: bool = False
         self._active_settings_dlg: Optional[SettingsDialog] = None
         self._diag_enabled: bool = True
         self._last_diag_ts: float = 0.0
         self._last_diag_key: tuple[Any, ...] = ()
+        self._last_paint_state: tuple[Any, ...] = ()
         self._follow_coalesce_pending: bool = False
         self._in_follow: bool = False
         self._drag_boost_until: float = 0.0
+        self._poll_stop: bool = False
+        self._poll_wake = threading.Event()
+        self._poll_thread: Optional[threading.Thread] = None
 
         # Headroom ONLY on top & left so right=0px and bottom=0px clip cleanly into Claude's corner!
         self._pad_left = 24
@@ -1350,6 +1422,8 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.bubble = SpeechBubbleWindow()
         self.bubble.configure(self.feedback.gemini().get("bubbleScale",1), self._motion)
         self.bubble.clicked.connect(self._advance_poke_bubble)
+        if QtGui.QGuiApplication.platformName() == "windows":
+            apply_no_activate_style(int(self.bubble.winId()))
         self.detail_card = DetailCardPopup(self._dark, self.dialogue)
         self.detail_card.open_dashboard.connect(self.open_dashboard)
         self.detail_card.copy_handoff.connect(self.copy_smart_handoff)
@@ -1375,15 +1449,66 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
 
         self._track_timer = QtCore.QTimer(self)
         self._track_timer.timeout.connect(self._tick_window_follow)
-        self._track_timer.start(80)
+        self._track_timer.start(600)
 
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.timeout.connect(self._trigger_async_poll)
-        self._poll_timer.start(1500)
+        self._poll_timer.start(3500)
 
         self.tracker.install_event_hooks(self._on_raw_win_event)
         self._trigger_async_poll()
         self._tick_window_follow()
+
+    def _has_active_kinetic(self) -> bool:
+        return bool(
+            self._poke_motion.phase
+            or self._particles
+            or abs(1.0 - self._scale_x) > 0.002
+            or abs(1.0 - self._scale_y) > 0.002
+            or abs(self._vel_x) > 0.001
+            or abs(self._vel_y) > 0.001
+        )
+
+    def _wake_animation(self) -> None:
+        self._last_paint_state = ()
+        if not self.isVisible() or self._collapsed:
+            return
+        self._last_anim_tick = time.monotonic()
+        target = 16 if (self._motion and self._has_active_kinetic()) else (
+            50 if (self._motion and (self._host_is_foreground or self._hovered)
+                   and self.tracker.last_layer_mode != "sandwiched-covered") else 1000
+        )
+        if not self._anim_timer.isActive() or self._anim_timer.interval() != target:
+            self._anim_timer.start(target)
+        self.update()
+
+    def _on_timed_state_edge(self) -> None:
+        if not self.isVisible():
+            return
+        self._present_ambient()
+        self._last_paint_state = ()
+        self.update()
+
+    def _sync_poll_interval(self) -> None:
+        if not self._poll_timer.isActive():
+            return
+        busy = bool(
+            self._was_thinking
+            or (self.status or {}).get("isThinking")
+            or (self.status or {}).get("waitingAlerts")
+            or self.detail_card.isVisible()
+            or (self.dashboard and self.dashboard.isVisible())
+        )
+        if not self.isVisible():
+            target = 12000
+        elif busy:
+            target = 1500
+        elif self._host_is_foreground and self.tracker.last_layer_mode != "sandwiched-covered":
+            target = 3500
+        else:
+            target = 8000
+        if self._poll_timer.interval() != target:
+            self._poll_timer.setInterval(target)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
@@ -1393,6 +1518,8 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._hovered = True
         if self._collapsed:
             self.update()
+        else:
+            self._wake_animation()
         super().enterEvent(event)
 
     def leaveEvent(self, event: QtCore.QEvent) -> None:
@@ -1401,6 +1528,8 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._cancel_poke()
         if self._collapsed:
             self.update()
+        else:
+            self._wake_animation()
         super().leaveEvent(event)
 
     def _load_pixmap_safe(self, fp: Path) -> QtGui.QPixmap:
@@ -1447,12 +1576,15 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         for i in range(count):
             self._particles.append(Particle(cx + random.uniform(-22,22), cy + random.uniform(-10,10),
                                             now, glyphs[i % len(glyphs)], QtGui.QColor(colors[i % 4])))
+        self._wake_animation()
 
     def _set_temp_expr(self, expr: str, duration_sec: float) -> None:
         if quota_band(self.status) in QUOTA_FRAMES or self._revival.active(self.status):
             return
         self._override_expr = expr
         self._override_until = time.time() + duration_sec
+        QtCore.QTimer.singleShot(max(20, int(duration_sec * 1000) + 30), self._on_timed_state_edge)
+        self._wake_animation()
 
     def _is_overworked(self) -> bool:
         hour = time.localtime().tm_hour
@@ -1557,8 +1689,15 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.tracker.sync_bonded_layer(
             int(self.winId()), hwnd, self._last_claude_pid, phys_x, phys_y, phys_w, phys_h, self._own_hwnds()
         )
+        concealed = getattr(self.tracker, "fully_covered", False) is True
+        desired_opacity = 0.0 if concealed else (1.0 if self._collapsed else float(self.prefs.get("opacity", 1.0)))
+        if abs(self.windowOpacity() - desired_opacity) > 0.005:
+            self.setWindowOpacity(desired_opacity)
         if self.bubble.isVisible():
-            self._position_bubble()
+            if concealed:
+                self.bubble.hide()
+            else:
+                self._position_bubble()
 
     def _tick_drag_boost(self) -> None:
         if time.monotonic() > self._drag_boost_until or not self._last_claude_hwnd:
@@ -1576,10 +1715,13 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._tick_window_follow()
             return
         if event == EVENT_SYSTEM_MOVESIZEEND:
-            self._drag_boost_until = time.monotonic() + 0.35
-            if not self._drag_boost_timer.isActive():
-                self._drag_boost_timer.start(6)
-            self._tick_window_follow()
+            if hwnd == self._last_claude_hwnd:
+                self._drag_boost_until = time.monotonic() + 0.35
+                if not self._drag_boost_timer.isActive():
+                    self._drag_boost_timer.start(6)
+                self._tick_window_follow()
+            else:
+                self._on_win_event_ping()
             return
         if event == EVENT_OBJECT_LOCATIONCHANGE:
             if self._last_claude_hwnd and hwnd == self._last_claude_hwnd and self.isVisible():
@@ -1590,7 +1732,14 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             else:
                 self._on_win_event_ping()
             return
-        self._tick_window_follow()
+        if (
+            event in (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, EVENT_OBJECT_REORDER)
+            or not self._last_claude_hwnd
+            or hwnd == self._last_claude_hwnd
+        ):
+            self._tick_window_follow()
+        else:
+            self._on_win_event_ping()
 
     def _hide_all_bound_ui(self) -> None:
         """Hide the bound windows and stop animation when the Claude host is unavailable."""
@@ -1631,7 +1780,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self.tracker.last_layer_mode,
             self.tracker.last_insert_after,
         )
-        if key == self._last_diag_key and (now - self._last_diag_ts) < 5.0:
+        if key == self._last_diag_key:
             return
         if (now - self._last_diag_ts) < 0.8:
             return
@@ -1679,13 +1828,20 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             if not win:
                 self._last_claude_hwnd = 0
                 self._last_claude_pid = 0
+                self._host_is_foreground = False
+                self.tracker.sync_target_hooks(0)
                 self.tracker.last_layer_mode = "hidden"
                 self._hide_all_bound_ui()
+                if self._track_timer.isActive() and self._track_timer.interval() != 2000:
+                    self._track_timer.setInterval(2000)
+                self._sync_poll_interval()
                 self._write_diag(None, 1.0)
                 return
 
             self._last_claude_hwnd = win.hwnd
             self._last_claude_pid = win.pid
+            self._host_is_foreground = bool(getattr(win, "is_foreground", True))
+            self.tracker.sync_target_hooks(win.pid)
             target_dpr = get_window_dpr(win.hwnd)
             wid = int(self.winId())
             phys_x, phys_y, phys_w, phys_h = self._compute_target_phys_pos(win.right, win.bottom, target_dpr)
@@ -1698,12 +1854,23 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 # Recompute with post-show DPI rect in case Claude is on a secondary monitor
                 phys_x, phys_y, phys_w, phys_h = self._compute_target_phys_pos(win.right, win.bottom, target_dpr)
 
-            if not self._collapsed and not self._anim_timer.isActive():
-                self._anim_timer.start(16 if self._motion else 400)
-            elif self._collapsed and self._anim_timer.isActive():
-                self._anim_timer.stop()
-
             self.tracker.sync_bonded_layer(wid, win.hwnd, win.pid, phys_x, phys_y, phys_w, phys_h, own_hwnds)
+            concealed = getattr(self.tracker, "fully_covered", False) is True
+            desired_opacity = 0.0 if concealed else (1.0 if self._collapsed else float(self.prefs.get("opacity", 1.0)))
+            if abs(self.windowOpacity() - desired_opacity) > 0.005:
+                self.setWindowOpacity(desired_opacity)
+            if concealed and self.bubble.isVisible():
+                self.bubble.hide()
+            if self._collapsed:
+                if self._anim_timer.isActive():
+                    self._anim_timer.stop()
+            elif not self._anim_timer.isActive():
+                self._wake_animation()
+
+            track_ms = 500 if (self._host_is_foreground and self.tracker.last_layer_mode != "sandwiched-covered") else 1000
+            if self._track_timer.isActive() and self._track_timer.interval() != track_ms:
+                self._track_timer.setInterval(track_ms)
+            self._sync_poll_interval()
             self._present_ambient()
             self._position_bubble()
             self._write_diag(win, target_dpr)
@@ -1723,38 +1890,81 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._particles.clear()
                 self._scale_x = self._scale_y = 1.
                 self._vel_x = self._vel_y = 0.
-            self._anim_timer.setInterval(16 if self._motion else 400)
-            self.bubble.configure(settings.get("bubbleScale",1), self._motion)
-            self._check_prefs_at = now + .4
+                self._phase = 0.
+            self.bubble.configure(settings.get("bubbleScale", 1), self._motion)
+            self._check_prefs_at = now + 1.0
         dt = now - self._last_anim_tick
         self._last_anim_tick = now
         if self._motion:
-            self._phase += min(dt, .1) * (2*math.pi/4.4)
-            self._vel_x = (self._vel_x + (1. - self._scale_x)*.22)*.72
-            self._vel_y = (self._vel_y + (1. - self._scale_y)*.22)*.72
-            self._scale_x += self._vel_x
-            self._scale_y += self._vel_y
-            self._particles = [pt for pt in self._particles if now-pt.started < .920]
-        self.update()
+            self._particles = [pt for pt in self._particles if now - pt.started < .920]
+            if self._poke_motion.phase:
+                self._poke_motion.sample(now)
+            kinetic = self._has_active_kinetic()
+            idle_bob = (
+                not self._collapsed
+                and (self._host_is_foreground or self._hovered)
+                and self.tracker.last_layer_mode != "sandwiched-covered"
+            )
+            if kinetic:
+                self._vel_x = (self._vel_x + (1. - self._scale_x) * .22) * .72
+                self._vel_y = (self._vel_y + (1. - self._scale_y) * .22) * .72
+                self._scale_x += self._vel_x
+                self._scale_y += self._vel_y
+                if abs(1. - self._scale_x) <= 0.002 and abs(self._vel_x) <= 0.001:
+                    self._scale_x, self._vel_x = 1., 0.
+                if abs(1. - self._scale_y) <= 0.002 and abs(self._vel_y) <= 0.001:
+                    self._scale_y, self._vel_y = 1., 0.
+            else:
+                self._scale_x = self._scale_y = 1.
+                self._vel_x = self._vel_y = 0.
+            if idle_bob:
+                self._phase = (self._phase + min(dt, .1) * (2 * math.pi / 4.4)) % (2 * math.pi)
+            else:
+                self._phase = 0.
+        else:
+            kinetic = False
+            idle_bob = False
+        target_ms = 16 if kinetic else (50 if idle_bob else 1000)
+        if self._anim_timer.interval() != target_ms:
+            self._anim_timer.setInterval(target_ms)
+        paint_key = (
+            self._collapsed,
+            self._hovered,
+            self._effective_expr(),
+            kinetic,
+            round(math.cos(self._phase) * 16) if idle_bob else 16,
+        )
+        if kinetic or paint_key != self._last_paint_state:
+            self._last_paint_state = paint_key
+            self.update()
+
+    def _poll_worker_loop(self) -> None:
+        while not self._poll_stop:
+            self._poll_wake.wait()
+            self._poll_wake.clear()
+            if self._poll_stop:
+                break
+            since_version = 0 if self._was_thinking or (self.status or {}).get("waitingAlerts") else self._last_version
+            data = self.bridge.get_json(f"/api/status?sinceVersion={since_version}", timeout=2.5)
+            if not self._poll_stop:
+                self.status_fetched.emit(data)
 
     def _trigger_async_poll(self) -> None:
-        if self._polling:
+        if self._polling or self._poll_stop:
             return
         self._polling = True
-        # A wait or a turn can end by timing out, without another log write.
-        since_version = 0 if self._was_thinking or (self.status or {}).get("waitingAlerts") else self._last_version
-
-        def _worker() -> None:
-            data = self.bridge.get_json(f"/api/status?sinceVersion={since_version}", timeout=2.5)
-            self.status_fetched.emit(data)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        if self._poll_thread is None or not self._poll_thread.is_alive():
+            self._poll_thread = threading.Thread(target=self._poll_worker_loop, daemon=True)
+            self._poll_thread.start()
+        self._poll_wake.set()
 
     def _on_status_received(self, data: Any) -> None:
         self._polling = False
         if not isinstance(data, dict) or not data.get("ok"):
+            self._sync_poll_interval()
             return
         if data.get("unchanged"):
+            self._sync_poll_interval()
             return
 
         self._last_version = int(data.get("version") or 0)
@@ -1810,6 +2020,10 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._thinking_stop_ts = 0.0
                 if not alerts and self.prefs.get("turnEndBubbleEnabled", True):
                     self._on_turn_completed(active_conv)
+        self._sync_poll_interval()
+        self._last_paint_state = ()
+        if self.isVisible():
+            self.update()
 
     def _present_ambient(self) -> None:
         if self._collapsed or not self.isVisible() or self.tracker.last_layer_mode == "sandwiched-covered":
@@ -1827,6 +2041,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self.feedback.event("review_alert")
                 if self._motion:
                     self._scale_x, self._scale_y = 1.10, 0.90
+                    self._wake_animation()
                 self.bubble.show_bubble(
                     self.dialogue.first("reviewTitle", project=top.get("projectName") or "Claude"),
                     f"{top.get('label', '有待处理的确认请求')}"
@@ -1849,9 +2064,11 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         if self._opening_pending:
             self._opening_pending = False
             self._opening_until = time.monotonic() + 2.5
+            QtCore.QTimer.singleShot(2525, self._on_timed_state_edge)
             self._show_ambient("opening")
         elif time.monotonic() >= self._opening_until and self._revival.start():
             self._override_expr = ""
+            QtCore.QTimer.singleShot(5025, self._on_timed_state_edge)
             self._show_ambient("quotaRevived")
         elif self._revival.active(self.status) or reading_revival:
             return
@@ -1922,6 +2139,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._show_dialogue("playful")
             if self._motion:
                 self._poke_motion.start("combo")
+                self._wake_animation()
             return
 
         self._set_temp_expr("shy", 1.15)
@@ -1931,6 +2149,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         # release clock once Qt can paint it, keeping the full rebound visible.
         if self._motion:
             self._poke_motion.start("poke")
+            self._wake_animation()
 
     def _show_dialogue(self, event: str, **options) -> None:
         self._ambient_scene = ""
@@ -2022,6 +2241,8 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._active_settings_dlg = None
 
     def quit_gracefully(self) -> None:
+        self._poll_stop = True
+        self._poll_wake.set()
         self.feedback.suspend()
         self.tracker.uninstall_event_hooks()
         self._drag_boost_timer.stop()
@@ -2034,6 +2255,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._active_settings_dlg.close()
         if self.dashboard:
             self.dashboard.close()
+        self.bridge._close_conn()
         self.bridge.shutdown_if_owned()
         QtWidgets.QApplication.quit()
 
@@ -2050,7 +2272,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._press_combo = self.dialogue.register_tap()
                 if self._motion:
                     self._poke_motion.start("press")
-                self.update()
+                self._wake_animation()
             event.accept()
         elif event.button() == QtCore.Qt.MouseButton.MiddleButton:
             self.collapse_to_corner_tab()

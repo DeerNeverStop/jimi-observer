@@ -114,6 +114,17 @@ function removeCore() {
     removeEmpty(base);
   }
   for (const f of [marker,key,launcher]) fs.rmSync(f,{force:true});
+  if (!mac) {
+    const nativeCache = path.join(home,'native-cache');
+    if (fs.existsSync(nativeCache)) {
+      for (const entry of fs.readdirSync(nativeCache)) {
+        if (/^(?:PanelHost|WidgetCore|VSCodeWindow)-\d+-[0-9a-f]{16}\.dll(?:\..*\.tmp\.dll)?$/.test(entry)) {
+          fs.rmSync(path.join(nativeCache,entry),{force:true});
+        }
+      }
+      removeEmpty(nativeCache);
+    }
+  }
   removeEmpty(releases);
   if (mac) require('./macos/runtime.cjs').removeRuntime('panel');
   console.log('共享程序已卸载，个人数据保留。');

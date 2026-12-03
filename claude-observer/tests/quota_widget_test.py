@@ -702,6 +702,84 @@ bubble.close()
         self.assertEqual(self.calls.call_count, 3)
         self.assertEqual(self.w._poke_motion.sample(time.monotonic()), (1,1,1,1,0,0))
 
+    def test_never_topmost_and_yields_to_topmost_and_covering_windows(self):
+        import subprocess
+        program = r"""
+from ctypes import wintypes as wt
+from PySide6 import QtCore, QtWidgets
+import win32_tracker as win
+
+app = QtWidgets.QApplication([])
+def make_win(topmost=False):
+    flags = QtCore.Qt.WindowType.FramelessWindowHint
+    if topmost:
+        flags |= QtCore.Qt.WindowType.WindowStaysOnTopHint
+    w = QtWidgets.QWidget(None, flags)
+    w.setGeometry(-3200, -3200, 640, 480)
+    w.show()
+    return w
+
+host = make_win(False)
+cover_norm = make_win(False)
+cover_top = make_win(True)
+widget = QtWidgets.QWidget(None, QtCore.Qt.WindowType.FramelessWindowHint | QtCore.Qt.WindowType.Tool)
+widget.setGeometry(-2700, -2870, 140, 150)
+widget.show()
+app.processEvents()
+
+h_host = int(host.winId())
+h_norm = int(cover_norm.winId())
+h_top = int(cover_top.winId())
+h_wid = int(widget.winId())
+
+tracker = win.Win32ClaudeTracker()
+tracker._own_pid = -1  # Allow same-process test windows to act as distinct desktop apps
+tracker._is_cloaked = lambda *_: False
+own = {h_wid}
+flags = win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOACTIVATE | win.SWP_NOOWNERZORDER
+hl, ht, hr, hb = win.get_window_phys_rect(h_host)
+wx, wy, ww, wh = hr - 140, hb - 150, 140, 150
+
+try:
+    # 1. Uncovered (move covers away): widget bonds right above host, NEVER WS_EX_TOPMOST, strictly below topmost window.
+    cover_norm.setGeometry(-9000, -9000, 300, 300)
+    cover_top.setGeometry(-9000, -9000, 300, 300)
+    win.user32.SetWindowPos(wt.HWND(h_wid), win.HWND_TOPMOST, 0, 0, 0, 0, flags)  # Simulate stale topmost state
+    app.processEvents()
+    tracker.sync_bonded_layer(h_wid, h_host, -2, wx, wy, ww, wh, own)
+    ex = int(win.user32.GetWindowLongW(wt.HWND(h_wid), win.GWL_EXSTYLE))
+    assert (ex & win.WS_EX_TOPMOST) == 0, "widget must never retain WS_EX_TOPMOST"
+    assert tracker.last_layer_mode == "topmost-uncovered"
+    assert tracker.fully_covered is False
+    assert tracker._is_below_window(h_wid, h_top), "widget must stay below WS_EX_TOPMOST windows"
+    assert tracker._is_below_window(h_host, h_wid), "widget must stay above uncovered Claude host"
+
+    # 2. Covered by a normal window above host: detected as covered and kept strictly below the covering window.
+    cover_norm.setGeometry(-3200, -3200, 640, 480)
+    win.user32.SetWindowPos(wt.HWND(h_norm), win.HWND_TOP, 0, 0, 0, 0, flags)
+    win.user32.SetWindowPos(wt.HWND(h_host), wt.HWND(h_norm), 0, 0, 0, 0, flags)
+    app.processEvents()
+    tracker.sync_bonded_layer(h_wid, h_host, -2, wx, wy, ww, wh, own)
+    assert tracker.last_layer_mode == "sandwiched-covered"
+    assert tracker.fully_covered is True
+    assert tracker._is_below_window(h_wid, h_norm), "widget must stay below normal foreground window"
+
+    # 3. Covered ONLY by a WS_EX_TOPMOST window (e.g. fullscreen/borderless game): STILL detected as covered!
+    cover_norm.setGeometry(-9000, -9000, 300, 300)
+    cover_top.setGeometry(-3200, -3200, 640, 480)
+    app.processEvents()
+    tracker.sync_bonded_layer(h_wid, h_host, -2, wx, wy, ww, wh, own)
+    assert tracker.last_layer_mode == "sandwiched-covered"
+    assert tracker.fully_covered is True
+    assert tracker._is_below_window(h_wid, h_top), "widget must stay below topmost fullscreen game"
+finally:
+    for w in (widget, cover_top, cover_norm, host):
+        w.close()
+"""
+        env = {**os.environ, "QT_QPA_PLATFORM": "windows", "PYTHONIOENCODING": "utf-8"}
+        subprocess.run([sys.executable, "-c", program], env=env, check=True,
+                       cwd=Path(__file__).resolve().parents[1] / "widget", timeout=15)
+
 
 if __name__ == "__main__":
     unittest.main()

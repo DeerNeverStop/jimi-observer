@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-__NONCE__'; script-src 'nonce-__NONCE__'; form-action 'none'; base-uri 'none'">
+<title>帮我看看</title>
+<style nonce="__NONCE__">
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 0; height: 100vh; display: flex; flex-direction: column; color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); font-family: var(--vscode-font-family); }
+  main { min-height: 0; flex: 1; overflow: auto; }
+  #messages, footer { width: min(100%, 760px); margin-inline: auto; padding: 16px clamp(12px, 3vw, 32px); }
+  article { padding: 11px 0; line-height: 1.55; overflow-wrap: anywhere; }
+  .author, #model, #status { color: var(--vscode-descriptionForeground); font-size: .93em; }
+  .author { margin-bottom: 5px; font-weight: 600; }
+  .prose { white-space: pre-wrap; }
+  pre, code { font-family: var(--vscode-editor-font-family, monospace); background: var(--vscode-textCodeBlock-background); }
+  pre { padding: 12px; border-radius: 4px; overflow-x: auto; white-space: pre; margin: 7px 0; }
+  code { padding-inline: 2px; }
+  summary { cursor: pointer; }
+  #error { color: var(--vscode-errorForeground); margin: 0 0 7px; white-space: pre-wrap; }
+  form { border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, var(--vscode-descriptionForeground))); border-radius: 5px; padding: 8px; background: var(--vscode-input-background); }
+  form:focus-within { border-color: var(--vscode-focusBorder); }
+  textarea { display: block; width: 100%; resize: vertical; min-height: 44px; max-height: 30vh; border: 0; outline: 0; color: var(--vscode-input-foreground); background: transparent; font: inherit; }
+  .actions { margin-top: 5px; display: flex; align-items: center; gap: 8px; }
+  #model { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button { flex-shrink: 0; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid var(--vscode-button-border, transparent); border-radius: 3px; padding: 4px 13px; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  button:enabled:hover { background: var(--vscode-button-hoverBackground); }
+  :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main><div id="messages" role="log" aria-label="对话"></div></main>
+<footer>
+  <p id="error" role="alert" hidden></p>
+  <form id="composer">
+    <textarea id="prompt" rows="2" aria-label="继续提问" placeholder="继续提问…" title="Enter 发送，Shift+Enter 换行"></textarea>
+    <div class="actions"><span id="model"></span><span id="status" role="status"></span><button id="stop" type="button" hidden>停止</button><button id="send" type="submit" disabled>发送</button></div>
+  </form>
+</footer>
+<script nonce="__NONCE__">
+  const host = acquireVsCodeApi();
+  const byId = id => document.getElementById(id);
+  const log = byId('messages');
+  const scrollArea = document.querySelector('main');
+  const prompt = byId('prompt');
+  prompt.value = host.getState()?.draft || '';
+  let busy = false;
+  const rendered = [];
+  function element(tag, value, className) {
+    const node = document.createElement(tag);
+    if (value !== undefined) node.textContent = value;
+    if (className) node.className = className;
+    return node;
+  }
+  function renderAnswer(body, text) {
+    const fragment = document.createDocumentFragment();
+    // Build text nodes so code and model output are never interpreted as HTML.
+    const lines = text.split('\n');
+    let fence = '', buffer = [];
+    function flush() {
+      if (buffer.length) fragment.append(element(fence ? 'pre' : 'div', buffer.join('\n'), fence ? '' : 'prose'));
+      buffer = [];
+    }
+    for (const line of lines) {
+      const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      if (marker && (!fence || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()))) {
+        flush();
+        fence = fence ? '' : marker[1];
+      } else buffer.push(line);
+    }
+    flush();
+    body.replaceChildren(fragment);
+  }
+  function show(messages) {
+    const atEnd = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 40;
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index];
+      let item = rendered[index];
+      if (!item) {
+        const article = element('article');
+        const selected = index === 0 && message.role === 'user';
+        const body = element(selected ? 'pre' : 'div');
+        const label = element(selected ? 'summary' : 'div', '', selected ? '' : 'author');
+        if (selected) {
+          const details = element('details');
+          details.append(label, body);
+          article.append(details);
+        } else {
+          article.append(label, body);
+        }
+        log.append(article);
+        item = {article, label, body, selected, text: null};
+        rendered.push(item);
+      }
+      const author = item.selected ? '查看本次提问与选区' : message.role === 'assistant' ? '基米' : '你';
+      const labelText = message.notSent ? author + ' · 未发送' : author;
+      if (item.label.textContent !== labelText) item.label.textContent = labelText;
+      if (item.text !== message.text) {
+        item.text = message.text;
+        if (message.role === 'assistant') renderAnswer(item.body, message.text);
+        else { item.body.className = 'prose'; item.body.textContent = message.text; }
+      }
+    }
+    while (rendered.length > messages.length) rendered.pop().article.remove();
+    if (atEnd) scrollArea.scrollTop = scrollArea.scrollHeight;
+  }
+  function updateButtons() {
+    byId('stop').hidden = !busy;
+    byId('send').hidden = busy;
+    byId('send').disabled = busy || !prompt.value.trim();
+  }
+  byId('composer').addEventListener('submit', event => {
+    event.preventDefault();
+    if (busy || !prompt.value.trim()) return;
+    const text = prompt.value;
+    busy = true;
+    prompt.value = '';
+    host.setState({draft: ''});
+    updateButtons();
+    host.postMessage({type: 'send', text});
+  });
+  byId('stop').addEventListener('click', () => host.postMessage({type: 'stop'}));
+  prompt.addEventListener('input', () => {
+    host.setState({draft: prompt.value});
+    updateButtons();
+  });
+  prompt.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      if (!busy) byId('composer').requestSubmit();
+    }
+  });
+  window.addEventListener('message', event => {
+    const state = event.data;
+    if (state?.type !== 'state' || !Array.isArray(state.messages)) return;
+    busy = state.busy;
+    show(state.messages);
+    byId('model').textContent = state.model || '';
+    byId('status').textContent = busy ? '正在回答…' : '';
+    byId('error').textContent = state.error || '';
+    byId('error').hidden = !state.error;
+    updateButtons();
+  });
+  host.postMessage({type: 'ready'});
+</script>
+</body>
+</html>

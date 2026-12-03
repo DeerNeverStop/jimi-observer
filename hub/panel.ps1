@@ -3,7 +3,20 @@ $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-Add-Type -Path (Join-Path $PSScriptRoot 'PanelHost.cs')
+$csPath = Join-Path $PSScriptRoot 'PanelHost.cs'
+$cacheBase = if ($env:JIMI_OBSERVER_HOME) { $env:JIMI_OBSERVER_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'JimiObserver' } else { [IO.Path]::GetTempPath() }
+$cacheDir = Join-Path $cacheBase 'native-cache'
+$csHash = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($csPath)))).Replace('-','').Substring(0,16).ToLowerInvariant()
+$dllPath = Join-Path $cacheDir ("PanelHost-$($PSVersionTable.CLRVersion.Major)-$csHash.dll")
+if (![IO.File]::Exists($dllPath)) {
+    try {
+        [void][IO.Directory]::CreateDirectory($cacheDir)
+        $tmpDll = "$dllPath.$PID.$([Guid]::NewGuid().ToString('N')).tmp.dll"
+        Add-Type -Path $csPath -OutputAssembly $tmpDll
+        try { [IO.File]::Move($tmpDll, $dllPath) } catch { [IO.File]::Delete($tmpDll) }
+    } catch {}
+}
+if ([IO.File]::Exists($dllPath)) { Add-Type -Path $dllPath } else { Add-Type -Path $csPath }
 [JimiPanel.Native]::EnableDpi()
 $window = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'panel.xaml')))
 $model = $window.FindName('Model')
@@ -103,8 +116,14 @@ function Set-PanelRole([string]$role) {
     $window.Title = $roleTitle.Text
     Paint-Snapshot $null '读取中…'
 }
+$timer = [Windows.Threading.DispatcherTimer]::new()
 function Hide-Panel {
-    if ($window.IsVisible) { $window.Hide(); $state.Hidden = [datetime]::UtcNow }
+    if ($window.IsVisible) {
+        $window.Hide()
+        $state.Hidden = [datetime]::UtcNow
+        $timer.Interval = [timespan]::FromMilliseconds(1000)
+        [JimiPanel.Native]::TrimMemory()
+    }
 }
 $window.FindName('Refresh').Add_Click({Read-Role})
 $window.FindName('Dismiss').Add_Click({Hide-Panel})
@@ -129,10 +148,8 @@ function Place-Panel {
     if ($window.ActualHeight -gt 0) { [JimiPanel.Native]::Place($handle,$window.ActualWidth,$window.ActualHeight) }
 }
 $inputPipe = [JimiPanel.Input]::new()
-$inputPipe.Start()
-$timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [timespan]::FromMilliseconds(55)
-$timer.Add_Tick({
+function Process-PanelTick {
     try {
         while ($null -ne ($line=$inputPipe.Next())) {
             $msg = ConvertFrom-Json -InputObject $line
@@ -141,6 +158,7 @@ $timer.Add_Tick({
                 $state.Id = $msg.id
                 $state.Shown = [datetime]::UtcNow
                 $state.Hidden = [datetime]::MinValue
+                if ($timer.Interval.TotalMilliseconds -ne 55) { $timer.Interval = [timespan]::FromMilliseconds(55) }
                 [JimiPanel.Native]::Anchor()
                 Set-PanelRole $msg.host
                 Read-Role
@@ -154,7 +172,7 @@ $timer.Add_Tick({
                 Place-Panel
             }
         }
-        if ($inputPipe.Closed -or (!$window.IsVisible -and $state.Hidden -gt [datetime]::MinValue -and ([datetime]::UtcNow-$state.Hidden).TotalSeconds -gt 2)) {
+        if ($inputPipe.Closed -or (!$window.IsVisible -and $state.Hidden -gt [datetime]::MinValue -and ([datetime]::UtcNow-$state.Hidden).TotalSeconds -gt 300)) {
             $timer.Stop(); $window.Close(); return
         }
         if ($window.IsVisible) {
@@ -165,7 +183,20 @@ $timer.Add_Tick({
         [Console]::Error.WriteLine($_.Exception.Message)
         $timer.Stop(); $window.Close()
     }
-})
+}
+$wakeQueued = @{ Pending = $false }
+$inputPipe.Wake = [Action]{
+    if (-not $wakeQueued.Pending) {
+        $wakeQueued.Pending = $true
+        [void]$window.Dispatcher.BeginInvoke([Action]{
+            $wakeQueued.Pending = $false
+            Process-PanelTick
+        })
+    }
+}
+$inputPipe.Start()
+$timer.Add_Tick({ Process-PanelTick })
 $window.Add_Closed({[Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvokeShutdown('Normal')})
+[JimiPanel.Native]::TrimMemory()
 $timer.Start()
 [Windows.Threading.Dispatcher]::Run()

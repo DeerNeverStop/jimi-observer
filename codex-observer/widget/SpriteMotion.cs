@@ -103,12 +103,24 @@ namespace CodexObserver
         public void Hover(bool active, bool full)
         {
             var color=active ? Color.FromRgb(109,40,217) : Color.FromRgb(15,13,38);
-            int ms=full ? 200 : 0;
-            var tint=new ColorAnimation(shadow.Color,color,TimeSpan.FromMilliseconds(ms));
+            if (!full)
+            {
+                shadow.BeginAnimation(DropShadowEffect.ColorProperty, null);
+                shadow.BeginAnimation(DropShadowEffect.ShadowDepthProperty, null);
+                shadow.BeginAnimation(DropShadowEffect.BlurRadiusProperty, null);
+                shadow.BeginAnimation(DropShadowEffect.OpacityProperty, null);
+                shadow.Color = color;
+                shadow.ShadowDepth = active ? 6 : 4;
+                shadow.BlurRadius = active ? 16 : 12;
+                shadow.Opacity = active ? .34 : .28;
+                return;
+            }
+            var tint=new ColorAnimation(shadow.Color,color,TimeSpan.FromMilliseconds(200)) { FillBehavior = active ? FillBehavior.HoldEnd : FillBehavior.Stop };
+            if (!active) shadow.Color = color;
             shadow.BeginAnimation(DropShadowEffect.ColorProperty,tint);
-            To(shadow,DropShadowEffect.ShadowDepthProperty,active ? 6 : 4,ms,easeOut,true);
-            To(shadow,DropShadowEffect.BlurRadiusProperty,active ? 16 : 12,ms,easeOut,true);
-            To(shadow,DropShadowEffect.OpacityProperty,active ? .34 : .28,ms,easeOut,true);
+            To(shadow,DropShadowEffect.ShadowDepthProperty,active ? 6 : 4,200,easeOut,active);
+            To(shadow,DropShadowEffect.BlurRadiusProperty,active ? 16 : 12,200,easeOut,active);
+            To(shadow,DropShadowEffect.OpacityProperty,active ? .34 : .28,200,easeOut,active);
         }
 
         private static void To(Animatable target, DependencyProperty property, double value, int ms, CssCurve curve, bool hold)
@@ -184,10 +196,11 @@ namespace CodexObserver
                 animation.KeyFrames.Add(new EasingDoubleKeyFrame(values[i], KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(times[i])), curve));
             return animation;
         }
-        private static void Loop(Animatable target, DependencyProperty prop, double[] values, int[] times)
+        private static void Loop(Animatable target, DependencyProperty prop, double[] values, int[] times, int fps)
         {
             var animation = Frames(values, times, easeInOut);
             animation.RepeatBehavior = RepeatBehavior.Forever;
+            Timeline.SetDesiredFrameRate(animation, fps);
             target.BeginAnimation(prop, animation);
         }
         public void Ambient(string mode)
@@ -197,11 +210,11 @@ namespace CodexObserver
             ambientScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
             ambientScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
             if (mode == "idle")
-                Loop(ambientScale, ScaleTransform.ScaleYProperty, new double[]{1,1 + 2.5 / ambientScale.CenterY,1}, new int[]{0,2200,4400});
+                Loop(ambientScale, ScaleTransform.ScaleYProperty, new double[]{1,1 + 2.5 / ambientScale.CenterY,1}, new int[]{0,2200,4400}, 12);
             if (mode == "working") {
                 int[] times = {0,238,476,680};
-                Loop(ambientScale, ScaleTransform.ScaleXProperty, new double[]{1,1.02,.99,1}, times);
-                Loop(ambientScale, ScaleTransform.ScaleYProperty, new double[]{1,.98 - 1 / ambientScale.CenterY,1.02 + 2 / ambientScale.CenterY,1}, times);
+                Loop(ambientScale, ScaleTransform.ScaleXProperty, new double[]{1,1.02,.99,1}, times, 20);
+                Loop(ambientScale, ScaleTransform.ScaleYProperty, new double[]{1,.98 - 1 / ambientScale.CenterY,1.02 + 2 / ambientScale.CenterY,1}, times, 20);
             }
         }
         public static void Burst(Canvas canvas, Point at, bool combo)

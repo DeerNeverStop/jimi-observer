@@ -77,7 +77,7 @@ function startWidget(telemetry) {
         '-File', script, '-NodePath', process.execPath];
       const overview = overviewScript();
       if (overview) args.push('-OverviewScript', overview);
-      const proc = spawn(executable, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+      const proc = spawn(executable, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
       child = proc;
       let visible = false;
       let reading = false;

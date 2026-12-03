@@ -256,7 +256,11 @@ class ClaudeTelemetryEngine {
 
     this.stateVersion = 1;
     this.lastScanAt = 0;
+    this.lastFullFileScanAt = 0;
+    this.lastCatalogCheckAt = 0;
     this.lastDesktopScanAt = 0;
+    this.projectDirCache = new Map();
+    this.hotFiles = new Set();
     this.dailyCache = { key: '', data: null };
     this.dirtyCache = false;
     this.saveTimer = null;
@@ -274,6 +278,22 @@ class ClaudeTelemetryEngine {
         this.fileCache.set(fp, entry);
       }
     }
+    this._rebuildHotFiles();
+  }
+
+  _rebuildHotFiles() {
+    this.hotFiles.clear();
+    const cutoff = Date.now() - 30 * 60 * 1000;
+    const recent = [];
+    for (const [fp, entry] of this.fileCache.entries()) {
+      const ts = Number(entry.mtimeMs || entry.lastTimestampMs || 0);
+      if (ts >= cutoff) this.hotFiles.add(fp);
+      recent.push([fp, ts]);
+    }
+    recent.sort((a, b) => b[1] - a[1]);
+    for (let i = 0; i < Math.min(8, recent.length); i++) {
+      this.hotFiles.add(recent[i][0]);
+    }
   }
 
   _scheduleSaveIndexCache() {
@@ -283,7 +303,7 @@ class ClaudeTelemetryEngine {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       this.saveIndexCacheSync();
-    }, 3500);
+    }, 18000);
     if (typeof this.saveTimer.unref === 'function') this.saveTimer.unref();
   }
 
@@ -323,6 +343,11 @@ class ClaudeTelemetryEngine {
   }
 
   refreshModelCatalog() {
+    const now = Date.now();
+    if (this.modelCatalogCache.path && now - this.lastCatalogCheckAt < 15000) {
+      return this.modelCatalogCache;
+    }
+    this.lastCatalogCheckAt = now;
     const dir = path.join(this.claudeCodeDir, 'cache', 'model-catalog');
     if (!fs.existsSync(dir)) return this.modelCatalogCache;
     let newest = null;
@@ -452,7 +477,7 @@ class ClaudeTelemetryEngine {
 
   refreshDesktopSessions(force = false) {
     const now = Date.now();
-    if (!force && now - this.lastDesktopScanAt < 2000) return this.desktopByCliId;
+    if (!force && now - this.lastDesktopScanAt < 4500) return this.desktopByCliId;
     this.lastDesktopScanAt = now;
 
     const seen = new Set();
@@ -704,7 +729,6 @@ class ClaudeTelemetryEngine {
       }
       if (typeof msg.stop_reason === 'string') {
         entry.lastStopReason = msg.stop_reason;
-        if (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence') entry.turnEndedAt = validTs;
       }
 
       const content = Array.isArray(msg.content) ? msg.content : [];
@@ -907,7 +931,7 @@ class ClaudeTelemetryEngine {
 
   refreshIndex(force = false, options = {}) {
     const now = Date.now();
-    if (!force && now - this.lastScanAt < 900) return false;
+    if (!force && now - this.lastScanAt < 1200) return false;
     this.lastScanAt = now;
 
     this.refreshModelCatalog();
@@ -916,8 +940,12 @@ class ClaudeTelemetryEngine {
     const projectsRoot = path.join(this.claudeCodeDir, 'projects');
     if (!fs.existsSync(projectsRoot)) return false;
 
+    const fullFileScan = force || now - this.lastFullFileScanAt >= 20000 || this.projectDirCache.size === 0;
+    if (fullFileScan) this.lastFullFileScanAt = now;
+
     const candidates = [];
-    const seen = new Set();
+    const seen = fullFileScan ? new Set() : null;
+    const seenProjectDirs = new Set();
 
     let projectDirs;
     try {
@@ -930,25 +958,45 @@ class ClaudeTelemetryEngine {
     for (const pEnt of projectDirs) {
       if (!pEnt.isDirectory()) continue;
       const pDir = path.join(projectsRoot, pEnt.name);
-      let items;
-      try {
-        items = fs.readdirSync(pDir, { withFileTypes: true });
-      } catch {
-        continue;
+      seenProjectDirs.add(pDir);
+      const dirStat = safeStat(pDir);
+      const cachedDir = this.projectDirCache.get(pDir);
+      let fileNames;
+      let dirChanged = false;
+      if (!force && cachedDir && dirStat && cachedDir.mtimeMs === dirStat.mtimeMs) {
+        fileNames = cachedDir.files;
+      } else {
+        dirChanged = true;
+        let items;
+        try {
+          items = fs.readdirSync(pDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        fileNames = [];
+        for (const it of items) {
+          if (it.isFile() && it.name.endsWith('.jsonl')) fileNames.push(it.name);
+        }
+        this.projectDirCache.set(pDir, { mtimeMs: dirStat ? dirStat.mtimeMs : 0, files: fileNames });
       }
-      for (const it of items) {
-        if (!it.isFile() || !it.name.endsWith('.jsonl')) continue;
-        const fp = path.join(pDir, it.name);
-        seen.add(fp);
+      for (const name of fileNames) {
+        const fp = path.join(pDir, name);
+        if (seen) seen.add(fp);
+        const cached = this.fileCache.get(fp);
+        if (!fullFileScan && !dirChanged && cached && !this.hotFiles.has(fp)) continue;
         const st = safeStat(fp);
         if (!st || st.size === 0) continue;
-        const cached = this.fileCache.get(fp);
         const needsRead = !cached || cached.size !== st.size || cached.mtimeMs !== st.mtimeMs;
         if (needsRead) {
+          this.hotFiles.add(fp);
           const deltaBytes = cached && st.size >= cached.offset ? st.size - cached.offset : st.size;
           candidates.push({ fp, projectDirName: pEnt.name, st, deltaBytes });
         }
       }
+    }
+
+    for (const pDir of this.projectDirCache.keys()) {
+      if (!seenProjectDirs.has(pDir)) this.projectDirCache.delete(pDir);
     }
 
     // Prioritize most recently modified conversations first
@@ -976,11 +1024,15 @@ class ClaudeTelemetryEngine {
       this._scheduleBackfill();
     }
 
-    for (const fp of this.fileCache.keys()) {
-      if (!seen.has(fp)) {
-        this.fileCache.delete(fp);
-        changed = true;
+    if (seen) {
+      for (const fp of this.fileCache.keys()) {
+        if (!seen.has(fp)) {
+          this.fileCache.delete(fp);
+          this.hotFiles.delete(fp);
+          changed = true;
+        }
       }
+      this._rebuildHotFiles();
     }
 
     if (changed) {
@@ -1097,7 +1149,6 @@ class ClaudeTelemetryEngine {
       isArchived: Boolean(desktopMeta?.isArchived),
       lastFocusedAt: desktopMeta?.lastFocusedAt || 0,
       lastActivityAt,
-      turnEndedAt: entry.turnEndedAt || null,
       createdAtMs: entry.createdAtMs || lastActivityAt
     };
   }

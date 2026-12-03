@@ -42,5 +42,61 @@
                 ToolTip="展开 Codex 挂件">
             <TextBlock Text="&gt;_" FontFamily="Consolas" FontSize="14" FontWeight="Bold" Foreground="#FFA8EACE"/>
         </Border>
+        <Canvas>
+            <Border x:Name="EditorMenu" Visibility="Collapsed" Width="244" Height="166"
+                    Background="{DynamicResource {x:Static SystemColors.MenuBrushKey}}"
+                    BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}"
+                    BorderThickness="1" CornerRadius="5" Padding="3">
+                <StackPanel>
+                    <StackPanel.Resources>
+                        <Style TargetType="Button">
+                            <Setter Property="Focusable" Value="False"/>
+                            <Setter Property="IsTabStop" Value="False"/>
+                            <Setter Property="Background" Value="Transparent"/>
+                            <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.MenuTextBrushKey}}"/>
+                            <Setter Property="Height" Value="31"/>
+                            <Setter Property="Padding" Value="11,0"/>
+                            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border Background="{TemplateBinding Background}" CornerRadius="3" Padding="{TemplateBinding Padding}">
+                                            <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.HighlightTextBrushKey}}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </StackPanel.Resources>
+                    <Border BorderThickness="0,0,0,1" BorderBrush="{DynamicResource {x:Static SystemColors.ActiveBorderBrushKey}}"
+                            Padding="8,3,8,4" Margin="0,0,0,4">
+                        <Grid TextElement.Foreground="{DynamicResource {x:Static SystemColors.MenuTextBrushKey}}">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="35"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions><RowDefinition Height="18"/><RowDefinition Height="32"/></Grid.RowDefinitions>
+                            <TextBlock Text="模型"/>
+                            <TextBlock x:Name="MenuModel" Grid.Column="1" TextTrimming="CharacterEllipsis" AutomationProperties.AutomationId="jimi.menuModel"/>
+                            <TextBlock x:Name="MenuQuotaCaption" Grid.Row="1" Text="额度"/>
+                            <TextBlock x:Name="MenuQuota" Grid.Row="1" Grid.Column="1" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                       LineHeight="16" LineStackingStrategy="BlockLineHeight" AutomationProperties.AutomationId="jimi.menuQuota"/>
+                            <TextBlock x:Name="MenuQuotaPrompt" Grid.Row="1" Grid.Column="1" Visibility="Collapsed" Cursor="Hand"
+                                       TextWrapping="Wrap" TextTrimming="CharacterEllipsis" LineHeight="16" LineStackingStrategy="BlockLineHeight">
+                                <Hyperlink x:Name="QuotaDetails" Focusable="False" Cursor="Hand" TextDecorations="Underline"
+                                           Foreground="{DynamicResource {x:Static SystemColors.HotTrackBrushKey}}"
+                                           AutomationProperties.AutomationId="jimi.quotaDetails"><Run x:Name="QuotaActionText"/></Hyperlink>
+                            </TextBlock>
+                        </Grid>
+                    </Border>
+                    <Button x:Name="AskSelection" Content="帮我看看" AutomationProperties.AutomationId="jimi.askSelection"/>
+                    <Button x:Name="PickModel" Content="切换模型" AutomationProperties.AutomationId="jimi.pickModel"/>
+                    <Button x:Name="HideCompanion" Content="隐藏" AutomationProperties.AutomationId="jimi.hide"/>
+                </StackPanel>
+            </Border>
+        </Canvas>
     </Grid>
 </Window>

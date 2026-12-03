@@ -28,7 +28,7 @@
 
 - **Claude、Codex**　单击听首句，8 秒内再点听接话。1.5 秒内三连戳有专属反应；中键可收起，右键查看当前宿主的用量。各自的有效额度降到 20% 以下时头晕，归零时倒下，见过同一额度窗口恢复后复活。
 - **Gemini**　在 Antigravity 的侧栏选择「＋ → 插件 → 基米小屋」，也可以让助手「打开基米小屋」。公开版通过官方 MCP Apps 面板加载。模型余额请到 Antigravity 的 **Settings → Models** 查看。侧栏没有实时账户余额，额度差分可供预览。[Gemini 使用说明](./gemini-observer/README.md)
-- **VS Code**　单击状态栏头像选择模型，或右键编辑器中的选区，让基米准备一个提问草稿，确认后由你发送。[VS Code 使用说明](./vscode-observer/README.md)
+- **VS Code**　窗口右下角常驻角色挂件（支持 0 延迟窗内原生 DOM 模式与独立浮层回退）：左键听对白与三连戳，右键查看当前模型与额度，或选中代码点「帮我看看」在编辑器旁打开专用对话页。[VS Code 使用说明](./vscode-observer/README.md)
 
 [听点击和三连音效](./docs/Gemini点击与三连试听.wav) · [Claude 使用说明](./claude-observer/README.md) · [Codex 使用说明](./codex-observer/README.md)
 

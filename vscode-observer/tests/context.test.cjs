@@ -2,106 +2,52 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { activeAction, captureContext } = require('../src/context.cjs');
+const {captureSelection} = require('../src/context.cjs');
 
-class Range {
-  constructor(a, b, c, d) {
-    this.start = { line: a, character: b };
-    this.end = { line: c, character: d };
-    this.active = this.end;
-    this.isEmpty = a === c && b === d;
-  }
-  contains(item) {
-    if (item.start) return this.contains(item.start) && this.contains(item.end);
-    return item.line >= this.start.line && item.line <= this.end.line;
-  }
+function range(a, b) {
+  const pos = offset => ({offset, compareTo: other => offset - other.offset, isAfter: other => offset > other.offset});
+  return {start: pos(a), end: pos(b), isEmpty: a === b, union: other => range(Math.min(a, other.start.offset), Math.max(b, other.end.offset))};
 }
 
-function fixture(lines = ['function add(a) {', '  return a + 1;', '}']) {
-  const uri = { toString: () => 'untitled:sample' };
-  const doc = { uri, version: 1, lineCount: lines.length, isDirty: true,
-    lineAt: n => ({ range: new Range(n, 0, n, lines[n].length) }),
-    getText: range => lines[range.start.line].slice(range.start.character, range.end.character) };
-  const editor = { document: doc, selection: new Range(1, 2, 1, 2) };
-  let listener;
-  const api = {
-    Range, SymbolKind: { Function: 11, Method: 5, Constructor: 8 },
-    window: { activeTextEditor: editor }, workspace: { asRelativePath: () => 'sample', textDocuments: [doc] },
-    commands: { executeCommand: async () => [] },
-    debug: { onDidChangeActiveStackItem: fn => { listener = fn; return { dispose() { listener = null; } }; } },
-  };
-  const selectFrame = frame => { api.debug.activeStackItem = frame; listener?.(frame); };
-  return { api, editor, doc, selectFrame };
-}
-
-test('selection wins over a paused debugger and reads exact unsaved columns without requesting DAP', async () => {
-  const { api, editor, selectFrame } = fixture(['a', 'prefix SELECTED suffix']);
-  editor.selection = new Range(1, 7, 1, 15);
-  selectFrame({ frameId: 1, threadId: 2, session: { id: 'debug-session' } });
-  assert.equal(activeAction(api).kind, 'selection');
-  const result = await captureContext(api);
-  assert.match(result.query, /2 \| SELECTED/);
-  assert.match(result.query, /未保存/);
-  assert.doesNotMatch(result.query, /prefix|suffix/);
-  assert.equal(result.range, editor.selection);
-});
-
-test('nested symbol, missing provider, no open file, and large buffers', async () => {
-  const { api, editor } = fixture();
-  api.commands.executeCommand = async () => [{
-    kind: 11, name: 'Outer', range: new Range(0, 0, 2, 1),
-    children: [{ kind: 5, name: 'Inner', range: new Range(1, 0, 1, 15) }],
-  }];
-  assert.match((await captureContext(api)).query, /函数 Inner/);
-  api.commands.executeCommand = async () => { throw new Error('No provider'); };
-  assert.equal((await captureContext(api)).label, '解释光标附近代码');
-  api.window.activeTextEditor = undefined;
-  assert.equal(activeAction(api).kind, 'none');
-  await assert.rejects(captureContext(api), /打开代码/);
-  api.window.activeTextEditor = editor;
-  await assert.rejects(captureContext(api, 'selection'), /重新选中/);
-  const big = fixture(Array(300).fill('x'.repeat(10000)));
-  big.editor.selection = new Range(0, 0, 299, 10000);
-  const answer = await captureContext(big.api);
-  assert.ok(answer.query.length < 8100);
-  assert.match(answer.query, /有省略/);
-});
-
-test('only the selected paused frame and local scalars are read', async () => {
-  const { api, selectFrame } = fixture();
-  const commands = [];
-  const session = { id: 'test', async customRequest(command, args) {
-    commands.push(command);
-    if (command === 'stackTrace') return { stackFrames: [{ id: 1, name: 'callee' }, { id: 8, name: 'caller' }] };
-    if (command === 'scopes') {
-      assert.equal(args.frameId, 8);
-      return { scopes: [{ name: 'Global', variablesReference: 7 }, { name: 'Local', variablesReference: 3 }] };
+function fixture(text, selections) {
+  const reads = [];
+  const document = {
+    offsetAt: position => position.offset,
+    getText(selected) {
+      assert.ok(selected);
+      reads.push([selected.start.offset, selected.end.offset]);
+      return text.slice(selected.start.offset, selected.end.offset);
     }
-    assert.equal(args.variablesReference, 3);
-    return { variables: [{ name: 'count', value: '17', variablesReference: 0 },
-      { name: 'container', value: 'complex-value', variablesReference: 19 },
-      { name: 'password', value: 'sensitive-value', variablesReference: 0 },
-      { name: 'computed', value: 'deferred-value', variablesReference: 0, presentationHint: { lazy: true } }] };
-  } };
-  selectFrame({ session, threadId: 4, frameId: 8 });
-  assert.equal(activeAction(api).kind, 'debug');
-  assert.deepEqual(commands, []);
-  const result = await captureContext(api);
-  assert.match(result.query, /→ caller/);
-  assert.match(result.query, /count = 17/);
-  assert.doesNotMatch(result.query, /complex-value|sensitive-value|deferred-value/);
-  assert.deepEqual(commands, ['stackTrace', 'scopes', 'variables']);
+  };
+  return {api: {window: {activeTextEditor: {document, selections}}}, reads};
+}
+
+test('empty editors and multiple cursors never read text', () => {
+  assert.equal(captureSelection({window: {}}), null);
+  const f = fixture('source', [range(2, 2), range(0, 0)]);
+  assert.equal(captureSelection(f.api), null);
+  assert.deepEqual(f.reads, []);
 });
 
-test('discard collected data when execution resumes or switches threads during a request', async () => {
-  for (const replacement of [undefined, { threadId: 2, frameId: 3 }]) {
-    const { api, selectFrame } = fixture();
-    const session = { id: 'test', async customRequest(command) {
-      if (command === 'stackTrace') return { stackFrames: [{ id: 3, name: 'oldFrame' }] };
-      selectFrame(replacement && { ...replacement, session });
-      return { scopes: [] };
-    } };
-    selectFrame({ session, threadId: 1, frameId: 3 });
-    await assert.rejects(captureContext(api), /现场已变化/);
-  }
+test('captures full unsaved strings in document order, including exact CRLF, whitespace and emoji', () => {
+  const source = 'not-sent|  👋\r\n\t |gap|𐐀\n  |not-sent';
+  const a = range(source.indexOf('|') + 1, source.indexOf('|gap'));
+  const b = range(source.indexOf('|gap|') + 5, source.lastIndexOf('|'));
+  const f = fixture(source, [b, range(0, 0), a]);
+  assert.deepEqual(captureSelection(f.api), {selections: ['  👋\r\n\t ', '𐐀\n  ']});
+  assert.deepEqual(f.reads, [[a.start.offset, a.end.offset], [b.start.offset, b.end.offset]]);
+});
+
+test('overlapping ranges include each selected character once and separate touching selections remain distinct', () => {
+  const f = fixture('abcdefghij', [range(1, 4), range(2, 5), range(5, 8)]);
+  assert.deepEqual(captureSelection(f.api), {selections: ['bcde', 'fgh']});
+});
+
+test('enforces the total limit before allocating selection text and never truncates accepted code', () => {
+  const text = ' '.repeat(65536);
+  const f = fixture(text, [range(0, 16000), range(30000, 46768)]);
+  assert.deepEqual(captureSelection(f.api).selections.map(s => s.length), [16000, 16768]);
+  const large = fixture(text, [range(0, 16001), range(30000, 46768)]);
+  assert.throws(() => captureSelection(large.api), /32,768.*缩小选区/);
+  assert.deepEqual(large.reads, []);
 });

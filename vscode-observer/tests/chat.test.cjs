@@ -1,135 +1,221 @@
 'use strict';
 
-const test = require('node:test');
+const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const { createChat, personaForModel } = require('../src/chat.cjs');
+const {createChat, personaForModel} = require('../src/chat.cjs');
 
-const claude = { id: 'claude-4', name: 'Claude', family: 'claude', version: '4', vendor: 'copilot' };
-const gemini = { id: 'gemini-3', name: 'Gemini', family: 'gemini', version: '3', vendor: 'copilot' };
-const gpt = { id: 'gpt-5', name: 'GPT', family: 'gpt5', version: '5', vendor: 'copilot' };
+const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(models = []) {
-  const groups = { tabs: [{ draft: '已有草稿' }] };
-  groups.activeTab = groups.tabs[0];
-  const state = { models, groups, calls: [], messages: [], updates: [], choose: () => undefined };
-  let changed;
-  const vscode = {
-    lm: {
-      selectChatModels: async (selector = {}) => state.models.filter(model =>
-        Object.entries(selector).every(([k,v]) => model[k] === v)),
-      onDidChangeChatModels(fn) {
-        changed = fn;
-        return { dispose() { changed = undefined; } };
-      },
-    },
-    commands: {
-      async executeCommand(id, arg) {
-        state.calls.push({ id, arg });
-        if (['workbench.action.openChatToSide', 'workbench.action.openChat'].includes(id) && !state.blockNewTab) {
-          const blank = {};
-          groups.tabs.push(blank);
-          groups.activeTab = blank;
-        }
-        if (arg?.query) {
-          assert.equal(arg.isPartialQuery, true);
-          groups.activeTab.draft = arg.query;
-        }
-      },
-    },
-    window: {
-      tabGroups: { all: [groups], activeTabGroup: groups },
-      showQuickPick: async items => state.choose(items),
-      showInformationMessage: async (message, action) => {
-        state.messages.push(message);
-        return state.openNative ? action : undefined;
-      },
-    },
+function model(id, vendor = 'local') {
+  const calls = [], counted = [];
+  return {
+    id, name: id + ' fixture', family: id, vendor, version: '1', maxInputTokens: 10000,
+    calls, counted,
+    async countTokens(message) { counted.push(message); return message.text.length; },
+    async sendRequest(messages, options, token) {
+      calls.push({messages, options, token});
+      return {text: (async function* () { yield '离线'; yield '回答'; })()};
+    }
   };
-  const chat = createChat(vscode, { onModel: value => state.updates.push(value) });
-  return Object.assign(state, { chat, catalogChanged: () => changed?.() });
 }
 
-test('explicit selection maps actual models, preserves cancellation, and leaves Chat closed', async () => {
-  const unknown = { ...gpt, id: 'test', name: 'Local', family: 'llama' };
-  const auto = { ...gpt, id: 'auto', name: 'Auto', family: 'auto' };
-  const f = fixture([claude, gemini, gpt, unknown, auto]);
-  assert.equal(f.chat.getModel(), null);
-  for (const [index, persona] of ['claude', 'gemini', 'codex', null, null].entries()) {
-    f.choose = items => items[index];
-    assert.equal((await f.chat.pickModel()).persona, persona);
-  }
-  f.choose = () => undefined;
-  assert.equal((await f.chat.pickModel()).id, 'auto');
-  assert.equal(f.updates.length, 5);
-  assert.deepEqual(f.calls, []);
-  assert.equal(personaForModel({ id: 'openrouter/openai/chatgpt-4o-latest' }), 'codex');
-  assert.equal(personaForModel({ id: 'auto', family: 'gpt' }), null);
+function fixture(models = [], remembered = null) {
+  const state = {models, panels: [], notices: [], picks: [], updates: [], choice: () => undefined, remembered};
+  let changed;
+  const vscode = {
+    ViewColumn: {Beside: -2},
+    LanguageModelChatMessage: {
+      User: text => ({role: 'user', text}), Assistant: text => ({role: 'assistant', text})
+    },
+    CancellationTokenSource: class {
+      token = {isCancellationRequested: false};
+      cancel() { this.token.isCancellationRequested = true; }
+      dispose() {}
+    },
+    lm: {
+      async selectChatModels() { return state.models; },
+      onDidChangeChatModels(fn) { changed = fn; return {dispose() { changed = undefined; }}; }
+    },
+    window: {
+      async showQuickPick(items) { state.picks.push(items); return state.choice(items); },
+      async showInformationMessage(message) { state.notices.push(message); },
+      createWebviewPanel(id, title, column, options) {
+        assert.equal(id, 'jimi.selectionChat');
+        assert.equal(column, -2);
+        assert.deepEqual(options, {enableScripts: true, localResourceRoots: []});
+        let receive, closed;
+        const panel = {
+          states: [], send(message) { receive?.(message); }, onDidDispose(fn) { closed = fn; },
+          dispose() { closed?.(); this.disposed = true; },
+          webview: {
+            postMessage(value) { panel.states.push(value); return Promise.resolve(true); },
+            onDidReceiveMessage(fn) { receive = fn; return {dispose() { receive = undefined; }}; }
+          }
+        };
+        state.panels.push(panel);
+        return panel;
+      }
+    }
+  };
+  const chat = createChat(vscode, {onModel: value => state.updates.push(value), getRememberedModelId: () => state.remembered});
+  return Object.assign(state, {chat, catalogChanged: () => changed?.()});
+}
+
+test('model picker changes only an explicit window choice; cancellation and follow are reversible', async () => {
+  const m = model('claude'), f = fixture([m]);
+  f.choice = items => items[0];
+  assert.equal((await f.chat.pickModel()).persona, 'claude');
+  f.choice = () => undefined;
+  assert.equal((await f.chat.pickModel()).id, 'claude');
+  assert.deepEqual(f.panels, []);
+  f.choice = items => items.at(-1);
+  assert.equal(await f.chat.pickModel(), null);
+  assert.equal(personaForModel({id: 'openrouter/openai/chatgpt-4o-latest'}), 'codex');
+  assert.equal(personaForModel({id: 'auto', family: 'gpt'}), null);
 });
 
-test('new, separate drafts carry exact model, file/selection, and tool references without submission', async () => {
-  const f = fixture([claude]);
-  f.choose = items => items[0];
-  await f.chat.pickModel();
-  const uri = { path: 'src/main.js' };
-  const range = { start: { line: 1, character: 2 }, end: { line: 5, character: 0 } };
-  await Promise.all([
-    f.chat.ask({ query: '第一条', uri, range, toolIds: ['fixture_tool'] }),
-    f.chat.ask({ query: '第二条', uri }),
-  ]);
-  assert.deepEqual(f.groups.tabs.map(t => t.draft), ['已有草稿', '第一条', '第二条']);
-  assert.deepEqual(f.calls[1].arg, {
-    query: '第一条', isPartialQuery: true, attachFiles: [{ uri, range: {
-      startLineNumber: 2, startColumn: 3, endLineNumber: 6, endColumn: 1,
-    } }], toolIds: ['fixture_tool'],
-    modelSelector: { id: claude.id, vendor: claude.vendor, family: claude.family, version: claude.version },
-  });
-  assert.equal(f.calls[2].id, 'workbench.action.openChat');
-  assert.equal(f.calls[3].arg.attachFiles, undefined);
-  f.blockNewTab = true;
-  await assert.rejects(f.chat.ask({ query: '不应覆盖' }), /原有草稿/);
-  assert.equal(f.groups.activeTab.draft, '第二条');
+test('initial selection and follow-up reach only the pinned model, with this panel’s own text history', async () => {
+  const a = model('gemini'), b = model('claude'), f = fixture([a, b], 'local/gemini');
+  const snapshot = {selections: ['  SELECTED_A\r\n', 'SELECTED_B\t'], uri: 'DO_NOT_SEND', toolIds: ['DO_NOT_CALL']};
+  await f.chat.ask(snapshot);
+  const first = f.panels[0], initial = '帮我看看\n\n选区 1\n  SELECTED_A\r\n\n\n选区 2\nSELECTED_B\t';
+  assert.deepEqual(a.calls[0].messages, [{role:'user', text:initial}]);
+  assert.deepEqual(a.calls[0].options, {});
+  assert.equal(first.states.at(-1).messages[1].text, '离线回答');
+  assert.equal(first.states.at(-1).model, 'gemini fixture · local');
+  f.remembered = 'local/claude';
+  await f.chat.ask({selections:['OTHER']});
+  first.send({type:'send', text:'追问'});
+  await tick();
+  assert.deepEqual(a.calls[1].messages, [{role:'user',text:initial}, {role:'assistant', text:'离线回答'}, {role:'user', text:'追问'}]);
+  assert.deepEqual(b.calls[0].messages, [{role:'user', text:'帮我看看\n\nOTHER'}]);
+  assert.deepEqual(a.counted.map(m => m.role), ['user','assistant','user']);
+  assert.equal(first.states.at(-1).busy, false);
+  first.send({type:'ready'});
+  assert.equal(first.states.at(-1).messages.length, 4);
+  f.chat.dispose();
+  assert.ok(f.panels.every(p => p.disposed));
 });
 
-test('invalid ranges, unsaved buffers and truncated text use the excerpt alone', async () => {
-  const f = fixture();
-  const a = { line: 0, character: 1 }, b = { line: 1, character: 0 };
-  for (const context of [
-    {}, { range: { start: a } }, { range: { start: b, end: a } }, { range: { start: a, end: a } },
-    { range: { start: a, end: b }, truncated: true }, { range: { start: a, end: b }, dirty: true },
-    { uri: { scheme: 'untitled' }, range: { start: a, end: b } },
-  ]) {
-    await f.chat.ask({ query: '带行号的节选', uri: { path: 'file.js' }, ...context });
-    assert.equal(f.calls.at(-1).arg.attachFiles, undefined);
-  }
-});
-
-test('changes to model availability never substitute another endpoint for the requested model', async () => {
-  const f = fixture([gpt]);
-  f.choose = items => items[0];
-  await f.chat.pickModel();
+test('a missing, grouped or ambiguous remembered ID requires a choice; cancellation and empty catalogs never send', async () => {
+  const a = model('gemini','A'), b = model('gemini','B'), f = fixture([a,b], 'gemini');
+  await f.chat.ask({selections:['x']});
+  assert.equal(f.picks.length, 1);
+  assert.deepEqual(f.panels, []);
+  f.remembered = 'A/group/gemini';
+  f.choice = items => items[1];
+  await f.chat.ask({selections:['x']});
+  assert.equal(f.chat.getModel().vendor, 'B');
+  assert.equal(b.calls.length, 1);
   f.models = [];
-  await assert.rejects(f.chat.ask({ query: '请解释' }), /重新选择/);
-  assert.equal(f.chat.getModel(), null);
-  assert.deepEqual(f.calls, []);
-  f.models = [claude];
-  await f.chat.pickModel();
-  f.models = [gemini];
   await f.catalogChanged();
   assert.equal(f.chat.getModel(), null);
-  f.chat.dispose();
-  await f.chat.ask({ query: '关闭后' });
-  assert.deepEqual(f.calls, []);
+  await f.chat.ask({selections:['x']});
+  assert.match(f.notices[0], /没有可用/);
+  assert.equal(a.calls.length, 0);
 });
 
-test('empty or ambiguous directories keep drafts available and open native picker only on request', async () => {
-  const f = fixture([gpt, { ...gpt, name: '另一端点' }]);
+test('the model tokenizer rejects oversized input without a partial send and exposes provider errors', async () => {
+  const m = model('gpt'), f = fixture([m], 'local/gpt');
+  m.maxInputTokens = 8;
+  await f.chat.ask({selections:['long selection']});
+  assert.equal(m.calls.length, 0);
+  assert.match(f.panels[0].states.at(-1).error, /上限（8 tokens）/);
+  m.maxInputTokens = 100;
+  m.sendRequest = async () => { throw new Error('fixture offline'); };
+  await f.chat.ask({selections:['x']});
+  assert.equal(f.panels[1].states.at(-1).error, 'fixture offline');
+});
+
+test('a corrected follow-up can continue after an oversized question, without losing the selection', async () => {
+  const m = model('gpt'), f = fixture([m], 'local/gpt');
+  m.maxInputTokens = 25;
+  await f.chat.ask({selections:['AB']});
+  const panel = f.panels[0];
+  panel.send({type:'send', text:'x'.repeat(100)});
+  await tick();
+  assert.equal(panel.states.at(-1).messages.at(-1).notSent, true);
+  assert.equal(m.calls.length, 1);
+  panel.send({type:'send', text:'OK?'});
+  await tick();
+  assert.deepEqual(m.calls[1].messages.map(x => x.text), ['帮我看看\n\nAB', '离线回答', 'OK?']);
+});
+
+test('a foreign qualified ID never matches, and numbered duplicates pin the exact chosen API instance', async () => {
+  const hijack = model('copilot/gpt', 'other'), f = fixture([hijack], 'copilot/gpt');
+  await f.chat.ask({selections:['one']});
+  assert.equal(f.picks.length, 1);
+  assert.equal(hijack.calls.length, 0);
+  const copy = model('copilot/gpt','other');
+  f.models.push(copy);
+  f.choice = items => items[1];
+  await f.chat.ask({selections:['two']});
+  assert.equal(f.picks.length, 2);
+  assert.deepEqual(f.picks[1].map(item => item.detail.match(/同名项 [12]\/2/)[0]), ['同名项 1/2', '同名项 2/2']);
+  assert.equal(hijack.calls.length, 0);
+  assert.equal(copy.calls.length, 1);
+  f.models = [model('copilot/gpt','other'), model('copilot/gpt','other')];
+  await f.chat.ask({selections:['three']});
+  assert.equal(f.picks.length, 2);
+  assert.equal(copy.calls.length, 2);
+  await f.catalogChanged();
+  f.choice = () => undefined;
+  await f.chat.ask({selections:['four']});
+  assert.equal(f.picks.length, 3);
+  assert.equal(f.panels.length, 2);
+});
+
+test('losing a chosen endpoint never silently substitutes a different remembered vendor', async () => {
+  const a = model('gemini', 'A'), b = model('gemini', 'B'), f = fixture([a,b], 'B/gemini');
+  f.choice = items => items[0];
   await f.chat.pickModel();
-  assert.equal(f.messages.length, 1);
-  assert.deepEqual(f.calls, []);
-  await f.chat.ask({ query: '按 Chat 设置' });
-  assert.equal(f.calls[1].arg.modelSelector, undefined);
-  f.models = [];
-  f.openNative = true;
-  await f.chat.pickModel();
-  assert.deepEqual(f.calls.slice(2).map(c => c.id), ['workbench.action.chat.open', 'workbench.action.chat.openModelPicker']);
+  f.models = [b];
+  await f.catalogChanged();
+  f.choice = () => undefined;
+  await f.chat.ask({selections:['x']});
+  assert.equal(f.picks.length, 2);
+  assert.equal(b.calls.length, 0);
+});
+
+test('rapid clicks deduplicate only the pending launch and keep different selections in order', async () => {
+  const m = model('gemini'), f = fixture([m]);
+  let resume;
+  f.choice = items => new Promise(resolve => { resume = () => resolve(items[0]); });
+  const a = f.chat.ask({selections:['A']}), duplicate = f.chat.ask({selections:['A']});
+  const b = f.chat.ask({selections:['B']});
+  await tick();
+  assert.equal(f.picks.length, 1);
+  resume();
+  await Promise.all([a, duplicate, b]);
+  assert.deepEqual(m.calls.map(call => call.messages[0].text), ['帮我看看\n\nA', '帮我看看\n\nB']);
+  await f.chat.ask({selections:['A']});
+  assert.equal(f.panels.length, 3);
+});
+
+test('stop and tab close cancel only their own request and stale chunks cannot enter the transcript', async () => {
+  const m = model('claude'), f = fixture([m], 'local/claude'), runs = [];
+  m.sendRequest = async (messages, options, token) => {
+    let finish;
+    const gate = new Promise(resolve => {finish = resolve;});
+    runs.push({token,finish,messages});
+    return {text: (async function* () { yield '开头'; await gate; yield '迟到'; })()};
+  };
+  const first = f.chat.ask({selections:['ONE']});
+  await tick();
+  const panel = f.panels[0];
+  panel.send({type:'send', text:'ignore while busy'});
+  assert.equal(runs.length, 1);
+  panel.send({type:'stop'});
+  assert.equal(runs[0].token.isCancellationRequested, true);
+  assert.equal(panel.states.at(-1).busy, false);
+  panel.send({type:'send', text:'again'});
+  await tick();
+  assert.deepEqual(runs[1].messages.map(m => m.text), ['帮我看看\n\nONE','开头','again']);
+  runs[0].finish();
+  await first;
+  panel.dispose();
+  assert.ok(runs[1].token.isCancellationRequested);
+  runs[1].finish();
+  await tick();
+  assert.ok(!JSON.stringify(panel.states).includes('迟到'));
 });

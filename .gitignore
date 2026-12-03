@@ -15,3 +15,4 @@ diagnostics_cache.json
 undefined/
 ~$*
 /macos/bin/
+/vscode-observer/native/

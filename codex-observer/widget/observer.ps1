@@ -1,51 +1,47 @@
 ﻿#requires -Version 5.1
 param([switch]$Check,
-      [string]$NodePath = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source,
-      [string]$OverviewScript)
+      [string]$NodePath = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source,
+      [string]$OverviewScript,
+      [switch]$VSCode,
+      [string]$ExtensionRoot,
+      [string]$EditorPath,
+      [string]$CheckCaptureDirectory)
 
 $ErrorActionPreference = 'Stop'
 # Exit 23 tells the MCP parent to retry after the other owner's pipe closes.
 $mutex = $null
-$dialogueWorker = @{ Process = $null; Directory = $PSScriptRoot }
+$dialogueWorker = @{ Process = $null; Engine = $null; Directory = $PSScriptRoot }
 function Stop-DialogueWorker {
-    $child = $dialogueWorker.Process
-    if ($null -eq $child) { return }
+    $dialogueWorker.Engine = $null
     $dialogueWorker.Process = $null
-    try {
-        $child.StandardInput.Close()
-        if (-not $child.WaitForExit(750)) { $child.Kill() }
-    } finally { $child.Dispose() }
+}
+
+function Start-DialogueWorker {
+    if ($null -eq $dialogueWorker.Engine) {
+        $scriptFile = Join-Path $dialogueWorker.Directory 'dialogue.js'
+        $dialogueWorker.Engine = [CodexObserver.DialogueEngine]::FromFile($scriptFile)
+        $dialogueWorker.Process = $dialogueWorker.Engine
+    }
 }
 
 function Invoke-Dialogue([string]$op, [string]$topic) {
-    if ($null -eq $dialogueWorker.Process) {
-        $info = New-Object Diagnostics.ProcessStartInfo
-        $info.FileName = $NodePath
-        $info.Arguments = 'dialogue.js --stdio'
-        $info.WorkingDirectory = $dialogueWorker.Directory
-        $info.UseShellExecute = $false
-        $info.CreateNoWindow = $true
-        $info.RedirectStandardInput = $true
-        $info.RedirectStandardOutput = $true
-        $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
-        $dialogueWorker.Process = [Diagnostics.Process]::Start($info)
+    Start-DialogueWorker
+    $eng = $dialogueWorker.Engine
+    $res = $null
+    switch ($op) {
+        'registerTap' { $res = $eng.RegisterTap() }
+        'resetTaps'   { $res = $eng.ResetTaps() }
+        'clearReply'  { $res = $eng.ClearReply() }
+        'replyState'  { $res = $eng.ReplyState() }
+        'takeReply'   { $res = $eng.TakeReply() }
+        'first'       { $res = $eng.First($topic) }
+        'next'        { $res = $eng.Next($topic) }
+        'pool'        { $res = $eng.Pool($topic) }
+        default       { throw ("Unknown operation: " + $op) }
     }
-    $child = $dialogueWorker.Process
-    try {
-        $request = @{op=$op}
-        if ($topic) { $request.event = $topic }
-        $child.StandardInput.WriteLine(($request | ConvertTo-Json -Compress))
-        $line = $child.StandardOutput.ReadLineAsync()
-        if (-not $line.Wait(3000) -or $null -eq $line.Result) { throw 'Dialogue worker did not answer' }
-        $reply = $line.Result | ConvertFrom-Json
-        if (-not $reply.ok) { throw $reply.error }
-        return ,$reply.result
-    } catch {
-        Stop-DialogueWorker
-        throw
-    }
+    return ,$res
 }
-if (-not $Check) {
+if (-not $Check -and -not $VSCode) {
     $created = $false
     $mutex = New-Object Threading.Mutex($false, 'Local\CodexObserverCompanion.v1', [ref]$created)
     if (-not $created) {
@@ -55,10 +51,46 @@ if (-not $Check) {
 }
 
 try {
+    function Import-CachedCSharp([string]$prefix, [string[]]$sources, [string[]]$refs) {
+        $cacheBase = if ($env:JIMI_OBSERVER_HOME) { $env:JIMI_OBSERVER_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'JimiObserver' } else { [IO.Path]::GetTempPath() }
+        $cacheDir = Join-Path $cacheBase 'native-cache'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $buf = New-Object System.Collections.Generic.List[byte]
+            foreach ($s in $sources) {
+                $buf.AddRange([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFileName($s) + "`0"))
+                $buf.AddRange([IO.File]::ReadAllBytes($s))
+            }
+            $hash = [BitConverter]::ToString($sha.ComputeHash($buf.ToArray())).Replace('-','').Substring(0,16).ToLowerInvariant()
+        } finally { $sha.Dispose() }
+        $dll = Join-Path $cacheDir ("$prefix-$($PSVersionTable.CLRVersion.Major)-$hash.dll")
+        if (![IO.File]::Exists($dll)) {
+            try {
+                [void][IO.Directory]::CreateDirectory($cacheDir)
+                $tmp = "$dll.$PID.$([Guid]::NewGuid().ToString('N')).tmp.dll"
+                Add-Type -Path $sources -ReferencedAssemblies $refs -OutputAssembly $tmp
+                try { [IO.File]::Move($tmp, $dll) } catch { [IO.File]::Delete($tmp) }
+            } catch {}
+        }
+        if ([IO.File]::Exists($dll)) { Add-Type -Path $dll } else { Add-Type -Path $sources -ReferencedAssemblies $refs }
+    }
+
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
-    Add-Type -Path (Join-Path $PSScriptRoot 'DesktopWindow.cs')
-    Add-Type -Path (Join-Path $PSScriptRoot 'SpriteMotion.cs') -ReferencedAssemblies 'WindowsBase','PresentationCore','PresentationFramework','System.Xaml'
-    Add-Type -Path (Join-Path $PSScriptRoot 'FeedbackAudio.cs') -ReferencedAssemblies 'WindowsBase','PresentationCore','PresentationFramework','System.Xaml','System.Core'
+    if (-not ('CodexObserver.DesktopWindow' -as [type])) {
+        Import-CachedCSharp 'WidgetCore' @(
+            (Join-Path $PSScriptRoot 'DesktopWindow.cs'),
+            (Join-Path $PSScriptRoot 'SpriteMotion.cs'),
+            (Join-Path $PSScriptRoot 'FeedbackAudio.cs')
+        ) @('System','System.Core','System.Windows.Forms','WindowsBase','PresentationCore','PresentationFramework','System.Xaml')
+    }
+    if ($VSCode) {
+        if (!$ExtensionRoot -or (!$Check -and !$EditorPath)) { throw 'Missing VS Code extension or executable path' }
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        if (-not ('CodexObserver.VSCodeWindow' -as [type])) {
+            Import-CachedCSharp 'VSCodeWindow' @((Join-Path $PSScriptRoot 'VSCodeWindow.cs')) @('UIAutomationClient','UIAutomationTypes','WindowsBase','System')
+        }
+        . (Join-Path $PSScriptRoot 'VSCodeHost.ps1')
+    }
     . (Join-Path $PSScriptRoot 'feedback.ps1')
     Read-FeedbackPreferences
     [CodexObserver.DesktopWindow]::EnablePerMonitorDpi()
@@ -80,8 +112,7 @@ try {
     $modelText = $view.FindName('ModelText')
     $contextText = $view.FindName('ContextText')
     $frames = @{}
-    foreach ($pose in 'idle','think','proud','shy','focus','playful','dizzy','dead','revived') {
-        $imagePath = Join-Path $PSScriptRoot "../assets/frames/$pose.png"
+    function Read-PortraitImage([string]$imagePath) {
         $stream = [IO.File]::OpenRead($imagePath)
         try {
             $image = New-Object Windows.Media.Imaging.BitmapImage
@@ -90,9 +121,14 @@ try {
             $image.StreamSource = $stream
             $image.EndInit()
             $image.Freeze()
-            $frames[$pose] = $image
+            return $image
         } finally {
             $stream.Dispose()
+        }
+    }
+    if (!$VSCode) {
+        foreach ($pose in 'idle','think','proud','shy','focus','playful','dizzy','dead','revived') {
+            $frames[$pose] = Read-PortraitImage (Join-Path $PSScriptRoot "../assets/frames/$pose.png")
         }
     }
 
@@ -103,7 +139,7 @@ try {
         Topic = ''; BubbleReply = ''; HoverBubble = $false; MotionUntil=[datetime]::MinValue
         PrefsNext=[datetime]::MinValue; DisplayScale=0.0; FullMotion=$null
         Opened = $false; Quota = ''; AnnouncedQuota = ''; QuotaFresh = $false
-        ExhaustedSession = ''; PendingRevivalUntil = [datetime]::MinValue
+        ExhaustedSession = ''; PendingRevivalUntil = [datetime]::MinValue; FastTrackUntil = [datetime]::MinValue
         X = $null; Y = $null; Scale = $null; LastVisible = $null
     }
     $styles = @{
@@ -209,9 +245,7 @@ try {
         Clear-Speech
     }
 
-    function Update-AutomaticSpeech {
-        if ($ui.LastVisible -ne $true -or $portrait.Visibility -ne 'Visible') { return }
-        $now = [datetime]::UtcNow
+    function Update-DisplayPreferences([datetime]$now) {
         if ($now -ge $ui.PrefsNext) {
             Read-FeedbackPreferences
             $ui.PrefsNext = $now.AddMilliseconds(500)
@@ -229,9 +263,16 @@ try {
             }
             $ui.FullMotion=$full
         }
+    }
+
+    function Update-AutomaticSpeech {
+        if ($ui.LastVisible -ne $true -or $portrait.Visibility -ne 'Visible') { return }
+        $now = [datetime]::UtcNow
+        if (!$VSCode) { Update-DisplayPreferences $now }
         if ($now -ge $ui.BubbleUntil -and !$ui.HoverBubble) { $bubble.Visibility = 'Collapsed' }
         if ($now -ge $ui.FaceUntil) { $sprite.Source = $frames[$ui.Pose] }
-        $ambient = if ($view.IsVisible -and $ui.FullMotion -and !$ui.Quota -and !$ui.Pressed -and
+        $hostActive = $Check -or $(if ($VSCode) { $anchor.IsForeground } else { [CodexObserver.DesktopWindow]::IsHostForeground })
+        $ambient = if ($view.IsVisible -and $hostActive -and $ui.FullMotion -and !$ui.Quota -and !$ui.Pressed -and
                 $now -ge $ui.MotionUntil -and $now -ge $ui.FaceUntil -and $ui.State -in 'idle','working') { $ui.State } else { '' }
         $motion.Ambient($ambient)
         if (-not $ui.Opened) {
@@ -335,29 +376,35 @@ try {
         }
     }
 
+    $uiDispatcher = [Windows.Threading.Dispatcher]::CurrentDispatcher
     function Open-Dashboard {
         if ($OverviewScript) {
             if (-not [IO.File]::Exists($OverviewScript)) { Show-Speech '暂时无法打开本机面板。' ''; return }
-            $launch = New-Object Diagnostics.ProcessStartInfo
-            $launch.FileName = $NodePath
-            $launch.WorkingDirectory = [IO.Path]::GetDirectoryName($OverviewScript)
-            $launch.Arguments = 'overview.cjs --open codex'
-            $launch.UseShellExecute = $false
-            $launch.CreateNoWindow = $true
-            try { [Diagnostics.Process]::Start($launch).Dispose() } catch {
-                Show-Speech '暂时无法打开本机面板。' ''
-            }
+            $nodeExe = if ($NodePath) { $NodePath } else { (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+            $onFail = [Action]{ [void]$uiDispatcher.BeginInvoke([Action]{ Show-Speech '暂时无法打开本机面板。' '' }) }
+            [CodexObserver.DesktopWindow]::OpenPanelAsync($OverviewScript, $nodeExe, 'codex', $ui.SessionId, $onFail)
             return
         }
         Show-Speech ('当前状态 · ' + $stateText.Text) ''
         $modelText.Visibility = $contextText.Visibility = 'Visible'
     }
 
-    Set-ObservedStatus @{}
-    $sprite.Source = $frames.idle
-    $portrait.ToolTip = '单击听白龙娘说话，8 秒内再点可接话。三连戳听她回嘴，右键看用量，中键收起。'
+    if ($VSCode) {
+        $view.Title = '基米 · VS Code 角色'
+        $yieldTip = '鼠标放在这里按 Shift 可临时让开，松开 4 秒后回来。'
+        $portrait.ToolTip = "单击听对白，三连戳看反应。右键查看模型和额度，也可提问、切换模型或隐藏。中键收起。`n$yieldTip"
+        $bubbleHit.ToolTip = $yieldTip
+        $tab.ToolTip = "展开基米角色。`n$yieldTip"
+        $stateText.Parent.Parent.Visibility = 'Collapsed'
+        Initialize-EditorHost
+    } else {
+        Set-ObservedStatus @{}
+        $sprite.Source = $frames.idle
+        $portrait.ToolTip = '单击听白龙娘说话，8 秒内再点可接话。三连戳听她回嘴，右键看用量，中键收起。'
+    }
     $portrait.add_MouseDown({
         param($sender, $event)
+        if ($VSCode -and !$Check -and (!$anchor.IsForeground -or !$editor.Focused)) { return }
         switch ($event.ChangedButton.ToString()) {
             'Left' {
                 if (-not $ui.Pressed) {
@@ -372,7 +419,7 @@ try {
             }
             'Right' {
                 Reset-Interaction
-                Open-Dashboard
+                if ($VSCode) { Open-EditorMenu ($event.GetPosition($view.Content)) } else { Open-Dashboard }
             }
             'Middle' {
                 Reset-Interaction
@@ -434,7 +481,7 @@ try {
             [void](Invoke-Dialogue takeReply)
             $pose=switch ($ui.Topic) { 'poke' {'shy'}; 'playful' {'playful'}; default {''} }
             Show-Speech $reply $pose
-        } elseif ($OverviewScript -and $ui.Topic) { Start-Topic $(if ($ui.Quota) {$ui.Quota} else {'poke'}) }
+        } elseif (($VSCode -or $OverviewScript) -and $ui.Topic) { Start-Topic $(if ($ui.Quota) {$ui.Quota} else {'poke'}) }
         else { Clear-Speech }
         $event.Handled=$true
     })
@@ -444,6 +491,7 @@ try {
     })
 
     if ($Check) {
+        if ($VSCode) { Test-EditorHost; return }
         # Exercise telemetry binding without opening any windows.
         if ($stateText.Text -ne '待采样') { throw 'Widget missing-sample label failed' }
         Set-ObservedStatus @{state='working'; model='test'; contextPercent=0}
@@ -581,53 +629,129 @@ try {
         return
     }
 
-    $bridge = New-Object CodexObserver.ParentStream
-    $bridge.Start()
+    $bridge = [CodexObserver.ParentStream]::new([bool]$VSCode)
     $dispatcher = [Windows.Threading.Dispatcher]::CurrentDispatcher
     $hwnd = (New-Object Windows.Interop.WindowInteropHelper($view)).EnsureHandle()
     [CodexObserver.DesktopWindow]::PreventActivation($hwnd)
+    try { [Environment]::CurrentDirectory = [IO.Path]::GetTempPath() } catch {}
+    if ($VSCode) { Send-EditorEvent @{type='ready'} }
     $timer = New-Object Windows.Threading.DispatcherTimer
-    $timer.Interval = [timespan]::FromMilliseconds(150)
-    $timer.add_Tick({
+    $timer.Interval = [timespan]::FromMilliseconds($(if ($VSCode) {75} else {150}))
+    $hooksActive = $false
+
+    function Sync-CompanionTick {
         if ($bridge.Closed) {
             $timer.Stop()
+            [CodexObserver.DesktopWindow]::StopWinEventHooks()
             $view.Close()
             $dispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Normal)
             return
         }
-        $line = $bridge.TakeLatest()
-        if ($line) {
-            try { Set-ObservedStatus (ConvertFrom-Json -InputObject $line) } catch { }
+        if ($VSCode) {
+            while ($null -ne ($line = $bridge.TakeNext())) {
+                try { Receive-EditorMessage (ConvertFrom-Json -InputObject $line) } catch { [Console]::Error.WriteLine($_.Exception.Message) }
+            }
+        } else {
+            $line = $bridge.TakeLatest()
+            if ($line) {
+                try { Set-ObservedStatus (ConvertFrom-Json -InputObject $line) } catch { }
+            }
         }
         $corner = New-Object CodexObserver.DesktopWindow+Point
         $dpiScale = 1.0
-        $show = [CodexObserver.DesktopWindow]::TryGetCorner($hwnd, [ref]$corner, [ref]$dpiScale)
+        if ($VSCode) {
+            Update-EditorBinding
+            $show = $editor.Focused -and $editor.Role -and [CodexObserver.DesktopWindow]::TryGetBoundCorner($anchor.Bound, [ref]$corner, [ref]$dpiScale)
+            if ($show) {
+                Update-DisplayPreferences ([datetime]::UtcNow)
+                $corner.Y-=[int][math]::Ceiling($anchor.StatusInsetDip*$dpiScale)
+                $corner.X-=[int][math]::Ceiling(14*$dpiScale)
+                $layout=[CodexObserver.DesktopWindow]::Locate($corner,$dpiScale,$view.Width,$view.Height)
+                $notification=$anchor.ShouldYieldToNotification($layout.X,$layout.Y,$layout.Width,$layout.Height)
+                $now=[datetime]::UtcNow
+                $manual=if ($editor.YieldHeld) {
+                    Update-EditorShiftYield ([CodexObserver.DesktopWindow]::IsShiftDown) $false $now
+                } else { $now -lt $editor.YieldUntil }
+                $show=!($notification -or $manual)
+            } else {
+                $anchor.PauseNotificationObservation()
+                $editor.YieldHeld=$false
+                $editor.YieldUntil=[datetime]::MinValue
+            }
+        } else {
+            $show = [CodexObserver.DesktopWindow]::TryGetCorner($hwnd, [ref]$corner, [ref]$dpiScale)
+        }
         if ($show -ne $ui.LastVisible) {
-            [Console]::Out.WriteLine($(if ($show) { 'visible' } else { 'hidden' }))
-            [Console]::Out.Flush()
+            if (!$VSCode) {
+                [Console]::Out.WriteLine($(if ($show) { 'visible' } else { 'hidden' }))
+                [Console]::Out.Flush()
+            }
             $ui.LastVisible = $show
         }
         if (-not $show) {
             $ui.QuotaFresh = $false
+            $motion.Ambient('')
+            if ($VSCode) { Close-EditorMenu }
             if ($view.IsVisible) {
                 $view.Hide()
                 Reset-Interaction
+                [CodexObserver.DesktopWindow]::TrimMemory()
             }
+            if ($VSCode) { Send-EditorVisibility $false }
+            $idleMs = if ($VSCode -and $editor.Focused -and $editor.Marker) { 90 } elseif ($hooksActive) { 1500 } else { 420 }
+            if ($timer.Interval.TotalMilliseconds -ne $idleMs) { $timer.Interval = [timespan]::FromMilliseconds($idleMs) }
             return
         }
         Update-AutomaticSpeech
-        $layout=[CodexObserver.DesktopWindow]::Locate($corner,$dpiScale,$view.Width,$view.Height)
+        if (!$VSCode) { $layout=[CodexObserver.DesktopWindow]::Locate($corner,$dpiScale,$view.Width,$view.Height) }
         Set-BubbleDirection $layout.FlipX $layout.FlipY
         $moved = -not $view.IsVisible -or $layout.X -ne $ui.X -or $layout.Y -ne $ui.Y -or $ui.Scale -ne $dpiScale
-        if (-not $view.IsVisible) { $view.Show() }
+        if (-not $view.IsVisible) {
+            if ($VSCode) { $view.Opacity=0 }
+            $view.Show()
+        }
         [CodexObserver.DesktopWindow]::Place($hwnd,$layout,$moved)
+        if ($VSCode -and $view.Opacity -eq 0) { $view.Opacity=1 }
+        if ($VSCode) { Send-EditorVisibility $view.IsVisible }
         $ui.X = $layout.X
         $ui.Y = $layout.Y
         $ui.Scale = $dpiScale
-    })
+        $nowTick = [datetime]::UtcNow
+        if ($moved -and -not $hooksActive) { $ui.FastTrackUntil = $nowTick.AddMilliseconds(900) }
+        $hasSpeechTimer = ($nowTick -lt $ui.BubbleUntil -and $ui.BubbleUntil -lt [datetime]::MaxValue) -or
+                          ($nowTick -lt $ui.FaceUntil) -or ($nowTick -lt $ui.PendingRevivalUntil)
+        $activeMs = if ($nowTick -lt $ui.FastTrackUntil) { 45 }
+            elseif ($VSCode) { 140 }
+            elseif ($hooksActive) { $(if ($hasSpeechTimer) { 240 } else { 1200 }) }
+            elseif ([CodexObserver.DesktopWindow]::IsHostForeground) { 220 }
+            else { 480 }
+        if ($timer.Interval.TotalMilliseconds -ne $activeMs) { $timer.Interval = [timespan]::FromMilliseconds($activeMs) }
+    }
+
+    $wakeState = @{ Queued = $false }
+    $bridge.WakeCallback = [Action]{
+        if (-not $wakeState.Queued) {
+            $wakeState.Queued = $true
+            [void]$dispatcher.BeginInvoke([Action]{
+                $wakeState.Queued = $false
+                Sync-CompanionTick
+            })
+        }
+    }
+    $bridge.Start()
+    if (-not $VSCode) {
+        $hooksActive = [CodexObserver.DesktopWindow]::StartWinEventHooks([Action]{ Sync-CompanionTick })
+    }
+    $timer.add_Tick({ Sync-CompanionTick })
+    Sync-CompanionTick
+    [CodexObserver.DesktopWindow]::TrimMemory()
     $timer.Start()
     [Windows.Threading.Dispatcher]::Run()
 } finally {
+    if ('CodexObserver.DesktopWindow' -as [type]) { [CodexObserver.DesktopWindow]::StopWinEventHooks() }
+    if ($VSCode -and $editor -and $editor.MenuTimer) { Close-EditorMenu }
+    if ($VSCode -and $editor -and $editor.HoverTimer) { $editor.HoverTimer.Stop() }
+    if ($VSCode -and $anchor) { $anchor.Dispose() }
     Stop-DialogueWorker
     if ($audio) { $audio.Dispose() }
     if ($mutex) { $mutex.Dispose() }

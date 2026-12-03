@@ -34,6 +34,8 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_CAPTURESTART = 0x0008
+EVENT_SYSTEM_CAPTUREEND = 0x0009
 EVENT_SYSTEM_MOVESIZESTART = 0x000A
 EVENT_SYSTEM_MOVESIZEEND = 0x000B
 EVENT_SYSTEM_MINIMIZESTART = 0x0016
@@ -42,6 +44,7 @@ EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_DESTROY = 0x8001
 EVENT_OBJECT_SHOW = 0x8002
 EVENT_OBJECT_HIDE = 0x8003
+EVENT_OBJECT_REORDER = 0x8004
 EVENT_OBJECT_LOCATIONCHANGE = 0x800B
 EVENT_OBJECT_CLOAKED = 0x8017
 EVENT_OBJECT_UNCLOAKED = 0x8018
@@ -211,12 +214,15 @@ class Win32ClaudeTracker:
         self._pid_name_cache: dict[int, str] = {}
         self._own_pid = os.getpid()
         self._hooks: list[int] = []
+        self._target_hooks: list[int] = []
+        self._hooked_pid: int = 0
         self._hook_cb_ref: Optional[WINEVENTPROC] = None
         self._tracked_hwnd: int = 0
         self._tracked_pid: int = 0
         self._last_enum_ts: float = 0.0
         self.last_insert_after: int = 0
         self.last_layer_mode: str = "hidden"
+        self.fully_covered: bool = False
 
     def install_event_hooks(self, on_event: Callable[[int, int], None]) -> None:
         """Install Win32 SetWinEventHook delivering synchronous 0ms callbacks on the GUI thread."""
@@ -228,13 +234,13 @@ class Win32ClaudeTracker:
             event: int,
             hwnd: int,
             id_obj: int,
-            _id_child: int,
+            id_child: int,
             _thread: int,
             _time: int,
         ) -> None:
             h_int = int(hwnd or 0)
             if event >= EVENT_OBJECT_CREATE:
-                if id_obj != OBJID_WINDOW:
+                if id_obj != OBJID_WINDOW or id_child != 0:
                     return
                 if event in (
                     EVENT_OBJECT_CREATE,
@@ -244,9 +250,14 @@ class Win32ClaudeTracker:
                     EVENT_OBJECT_CLOAKED,
                     EVENT_OBJECT_UNCLOAKED,
                 ):
+                    if not self._tracked_hwnd or h_int == self._tracked_hwnd:
+                        self._last_enum_ts = 0.0
+            elif event in (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND):
+                if not self._tracked_hwnd or h_int == self._tracked_hwnd:
                     self._last_enum_ts = 0.0
-            elif event in (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND):
-                self._last_enum_ts = 0.0
+            elif event == EVENT_SYSTEM_FOREGROUND:
+                if not self._tracked_hwnd or (h_int and h_int != self._tracked_hwnd and self._is_claude_hwnd(h_int)):
+                    self._last_enum_ts = 0.0
             try:
                 on_event(int(event), h_int)
             except Exception:
@@ -254,19 +265,45 @@ class Win32ClaudeTracker:
 
         self._hook_cb_ref = WINEVENTPROC(_cb)
         flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        # Keep global hooks strictly to low-frequency window lifecycle/focus/drag-end transitions.
+        # High-frequency LOCATIONCHANGE is scoped only to claude.exe's PID.
         for ev_min, ev_max in (
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ):
             h = user32.SetWinEventHook(ev_min, ev_max, None, self._hook_cb_ref, 0, 0, flags)
             if h:
                 self._hooks.append(int(h))
 
+    def sync_target_hooks(self, target_pid: int) -> None:
+        """Bind high-frequency move/location/click WinEvent hooks exclusively to the active Claude PID."""
+        pid = int(target_pid or 0)
+        if pid == self._hooked_pid:
+            return
+        for h in self._target_hooks:
+            try:
+                user32.UnhookWinEvent(wt.HANDLE(h))
+            except Exception:
+                pass
+        self._target_hooks.clear()
+        self._hooked_pid = pid
+        if pid <= 0 or self._hook_cb_ref is None:
+            return
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        for ev_min, ev_max in (
+            (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
+            (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ):
+            h = user32.SetWinEventHook(ev_min, ev_max, None, self._hook_cb_ref, wt.DWORD(pid), 0, flags)
+            if h:
+                self._target_hooks.append(int(h))
+
     def uninstall_event_hooks(self) -> None:
+        self.sync_target_hooks(0)
         for h in self._hooks:
             try:
                 user32.UnhookWinEvent(wt.HANDLE(h))
@@ -274,6 +311,15 @@ class Win32ClaudeTracker:
                 pass
         self._hooks.clear()
         self._hook_cb_ref = None
+
+    def _is_claude_hwnd(self, hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value or self._get_process_basename(int(pid.value)) != "claude.exe":
+            return False
+        return self._get_class_name(hwnd).startswith("Chrome_WidgetWin_")
 
     def _get_process_basename(self, pid: int) -> str:
         if pid in self._pid_name_cache:
@@ -332,8 +378,8 @@ class Win32ClaudeTracker:
         own_is_fg = (fg_pid.value == self._own_pid) or bool(own_hwnds and fg_hwnd in own_hwnds)
 
         now = time.monotonic()
-        # 144Hz fast-path during dragging/resizing: avoid 300-window EnumWindows when tracked HWND is still healthy
-        if not force_enum and self._tracked_hwnd and (now - self._last_enum_ts) < 1.2:
+        # Fast-path when tracked HWND is still healthy; window lifecycle hooks invalidate _last_enum_ts immediately.
+        if not force_enum and self._tracked_hwnd and (now - self._last_enum_ts) < 4.0:
             th = self._tracked_hwnd
             if (
                 user32.IsWindow(th)
@@ -414,6 +460,38 @@ class Win32ClaudeTracker:
         self._tracked_pid = best.pid
         return best
 
+    def _check_occluder(
+        self, hwnd: int, target_pid: int, region_rect: tuple[int, int, int, int], own_set: Set[int]
+    ) -> tuple[bool, bool]:
+        """Returns (overlaps_region, fully_contains_region)."""
+        if not hwnd or hwnd in own_set:
+            return False, False
+        if not user32.IsWindowVisible(wt.HWND(hwnd)) or user32.IsIconic(wt.HWND(hwnd)):
+            return False, False
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        p_val = int(pid.value)
+        if p_val == self._own_pid or (target_pid and p_val == target_pid):
+            return False, False
+        if self._is_cloaked(hwnd):
+            return False, False
+        ex = int(user32.GetWindowLongW(wt.HWND(hwnd), GWL_EXSTYLE))
+        # Click-through overlays (WS_EX_TRANSPARENT) do not occlude Claude; real windows
+        # INCLUDING WS_EX_TOPMOST fullscreen/borderless games and admin apps DO occlude Claude!
+        if ex & WS_EX_TRANSPARENT:
+            return False, False
+        r = self._get_visible_rect(hwnd)
+        if not r:
+            return False, False
+        min_w, min_h = (220, 160) if (ex & WS_EX_TOOLWINDOW) else (120, 90)
+        if (r[2] - r[0]) < min_w or (r[3] - r[1]) < min_h:
+            return False, False
+        rl, rt, rr, rb = region_rect
+        if not (r[0] < rr and r[2] > rl and r[1] < rb and r[3] > rt):
+            return False, False
+        full = r[0] <= rl and r[2] >= rr and r[1] <= rt and r[3] >= rb
+        return True, full
+
     def find_covering_window_above(
         self,
         target_hwnd: int,
@@ -422,59 +500,149 @@ class Win32ClaudeTracker:
         own_hwnds: Optional[Set[int]] = None,
     ) -> int:
         """
-        Walk up Z-order above target_hwnd to see if any real visible normal app window
-        overlaps region_rect. Returns the lowest such covering HWND (closest above target_hwnd),
-        or 0 if target_hwnd's corner is completely uncovered!
+        Walk up Z-order above target_hwnd to see if any real visible window (including
+        WS_EX_TOPMOST games / pinned windows and deep Z-stacks) overlaps region_rect.
+        Returns the lowest such covering HWND (closest above target_hwnd), or 0 if uncovered.
         """
+        self.fully_covered = False
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
         own_set = own_hwnds or set()
         if fg_hwnd == target_hwnd or (fg_hwnd and fg_hwnd in own_set):
-            # When Claude itself (or our own popup) is the active foreground window, nothing covers it!
-            return 0
+            # Even when Claude is foreground, a visible Always-On-Top window may cover its corner.
+            cur = int(user32.GetWindow(wt.HWND(target_hwnd), GW_HWNDPREV) or 0) if target_hwnd else 0
+            guard = 0
+            lowest = 0
+            while cur and guard < 2000:
+                guard += 1
+                ex = int(user32.GetWindowLongW(wt.HWND(cur), GWL_EXSTYLE))
+                if ex & WS_EX_TOPMOST:
+                    hit, full = self._check_occluder(cur, target_pid, region_rect, own_set)
+                    if hit:
+                        if not lowest:
+                            lowest = cur
+                        if full:
+                            self.fully_covered = True
+                            break
+                cur = int(user32.GetWindow(wt.HWND(cur), GW_HWNDPREV) or 0)
+            return lowest
 
-        rl, rt, rr, rb = region_rect
-        cur = int(user32.GetWindow(wt.HWND(target_hwnd), GW_HWNDPREV) or 0)
+        cur = int(user32.GetWindow(wt.HWND(target_hwnd), GW_HWNDPREV) or 0) if target_hwnd else 0
         guard = 0
-        while cur and guard < 200:
+        lowest = 0
+        while cur and guard < 5000:
             guard += 1
-            if cur not in own_set and user32.IsWindowVisible(wt.HWND(cur)) and not user32.IsIconic(wt.HWND(cur)):
-                pid = wt.DWORD(0)
-                user32.GetWindowThreadProcessId(wt.HWND(cur), ctypes.byref(pid))
-                p_val = int(pid.value)
-                if p_val != self._own_pid and p_val != target_pid and not self._is_cloaked(cur):
-                    ex = int(user32.GetWindowLongW(wt.HWND(cur), GWL_EXSTYLE))
-                    if not (ex & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)):
-                        r = self._get_visible_rect(cur)
-                        if r and (r[2] - r[0]) >= 120 and (r[3] - r[1]) >= 90:
-                            if r[0] < rr and r[2] > rl and r[1] < rb and r[3] > rt:
-                                return cur
+            hit, full = self._check_occluder(cur, target_pid, region_rect, own_set)
+            if hit:
+                if not lowest:
+                    lowest = cur
+                if full:
+                    self.fully_covered = True
+                    break
             cur = int(user32.GetWindow(wt.HWND(cur), GW_HWNDPREV) or 0)
-        return 0
 
-    def _is_sandwiched_between(
-        self, widget_hwnd: int, covering_hwnd: int, target_hwnd: int, own_hwnds: Optional[Set[int]] = None
-    ) -> bool:
-        """Verify covering_hwnd is ABOVE widget_hwnd AND widget_hwnd is ABOVE target_hwnd."""
-        own_set = own_hwnds or set()
-        cur = int(user32.GetWindow(wt.HWND(target_hwnd), GW_HWNDPREV) or 0)
-        seen_widget = False
+        if fg_hwnd and (not lowest or not self.fully_covered):
+            hit, full = self._check_occluder(fg_hwnd, target_pid, region_rect, own_set)
+            if hit:
+                if not lowest:
+                    lowest = fg_hwnd
+                if full:
+                    self.fully_covered = True
+        return lowest
+
+    def _is_below_window(self, widget_hwnd: int, upper_hwnd: int) -> bool:
+        """Verify upper_hwnd sits strictly above widget_hwnd in Z-order."""
+        cur = int(user32.GetWindow(wt.HWND(widget_hwnd), GW_HWNDPREV) or 0)
         guard = 0
-        while cur and guard < 200:
+        while cur and guard < 5000:
             guard += 1
-            if cur == widget_hwnd:
-                seen_widget = True
-            elif cur == covering_hwnd:
-                return seen_widget
-            elif not seen_widget and cur not in own_set:
-                # Something else sits between widget and target — check if it's a real window
-                if user32.IsWindowVisible(wt.HWND(cur)) and not self._is_cloaked(cur):
-                    ex = int(user32.GetWindowLongW(wt.HWND(cur), GWL_EXSTYLE))
-                    if not (ex & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)):
-                        r = self._get_visible_rect(cur)
-                        if r and (r[2] - r[0]) >= 120 and (r[3] - r[1]) >= 90:
-                            return False
+            if cur == upper_hwnd:
+                return True
             cur = int(user32.GetWindow(wt.HWND(cur), GW_HWNDPREV) or 0)
         return False
+
+    def _place_above_target_normal_band(
+        self,
+        hwnd_to_place: int,
+        target_hwnd: int,
+        covering_hwnd: int,
+        own_set: Set[int],
+        phys_x: int,
+        phys_y: int,
+        phys_w: int,
+        phys_h: int,
+        flags: int,
+    ) -> int:
+        """
+        Place hwnd_to_place in the Normal (non-topmost) Z-band immediately above target_hwnd:
+        - NEVER sets HWND_TOPMOST, so fullscreen/topmost games and system UI are ALWAYS above it.
+        - When another normal window (including High-IL Administrator apps/games) is in front of
+          Claude, keeps hwnd_to_place strictly below it; if UIPI blocks inserting directly below
+          an elevated neighbor while covered, tucks hwnd_to_place safely behind target_hwnd.
+        """
+        ex = int(user32.GetWindowLongW(wt.HWND(hwnd_to_place), GWL_EXSTYLE))
+        if ex & WS_EX_TOPMOST:
+            user32.SetWindowPos(
+                wt.HWND(hwnd_to_place),
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+
+        if not target_hwnd:
+            if (flags & SWP_NOMOVE) and (flags & SWP_NOSIZE) and not (ex & WS_EX_TOPMOST):
+                return 0
+            user32.SetWindowPos(wt.HWND(hwnd_to_place), HWND_TOP, phys_x, phys_y, phys_w, phys_h, flags)
+            return 0
+
+        if self.fully_covered and target_hwnd:
+            # 100% of the companion footprint is occluded by an upper window. Tuck directly
+            # behind Medium-IL target_hwnd (immune to UIPI) so zero pixels can ever leak forward.
+            user32.SetWindowPos(
+                wt.HWND(hwnd_to_place), wt.HWND(target_hwnd), phys_x, phys_y, phys_w, phys_h, flags
+            )
+            return target_hwnd
+
+        # Walk upward from target_hwnd to find the window directly above Claude (skipping our own companion HWNDs).
+        cur = int(user32.GetWindow(wt.HWND(target_hwnd), GW_HWNDPREV) or 0)
+        seen_self = False
+        prev_non_own = 0
+        guard = 0
+        while cur and guard < 500:
+            guard += 1
+            if cur == hwnd_to_place:
+                seen_self = True
+            elif cur not in own_set:
+                prev_non_own = cur
+                break
+            cur = int(user32.GetWindow(wt.HWND(cur), GW_HWNDPREV) or 0)
+
+        # If prev_non_own is in the Topmost band (or 0), Claude is at the very top of the Normal band.
+        prev_is_topmost = bool(
+            prev_non_own and (int(user32.GetWindowLongW(wt.HWND(prev_non_own), GWL_EXSTYLE)) & WS_EX_TOPMOST)
+        )
+        insert_after = HWND_TOP if (prev_non_own == 0 or prev_is_topmost) else wt.HWND(prev_non_own)
+        recorded_after = 0 if (prev_non_own == 0 or prev_is_topmost) else prev_non_own
+
+        if seen_self and not (ex & WS_EX_TOPMOST):
+            # Already sitting directly between prev_non_own and target_hwnd!
+            if not ((flags & SWP_NOMOVE) and (flags & SWP_NOSIZE)):
+                user32.SetWindowPos(
+                    wt.HWND(hwnd_to_place), HWND_TOP, phys_x, phys_y, phys_w, phys_h, flags | SWP_NOZORDER
+                )
+            return recorded_after
+
+        ok = bool(user32.SetWindowPos(wt.HWND(hwnd_to_place), insert_after, phys_x, phys_y, phys_w, phys_h, flags))
+        if covering_hwnd and (not ok or not self._is_below_window(hwnd_to_place, covering_hwnd)):
+            # UIPI blocked ordering directly below an Administrator (High-IL) window!
+            # Tuck behind Medium-IL target_hwnd (Claude) so it can NEVER appear over the foreground window.
+            user32.SetWindowPos(
+                wt.HWND(hwnd_to_place), wt.HWND(target_hwnd), phys_x, phys_y, phys_w, phys_h, flags
+            )
+            return target_hwnd
+        return recorded_after
 
     def sync_bonded_layer(
         self,
@@ -487,15 +655,9 @@ class Win32ClaudeTracker:
         phys_h: int,
         own_hwnds: Optional[Set[int]] = None,
     ) -> None:
-        """
-        Hybrid Dual-Mode Layer Engine:
-        - When Claude's bottom-right corner is UNCOVERED (including when Claude is active, clicked,
-          dragged, resized, or reopened): keeps widget HWND_TOPMOST so Claude can NEVER jump in front of it!
-        - When another real normal window overlaps Claude's bottom-right corner: drops TOPMOST and
-          sandwiches widget strictly BELOW that covering window and ABOVE Claude with zero flicker!
-        """
+        own_set = own_hwnds or {widget_hwnd}
         region = (int(phys_x), int(phys_y), int(phys_x + phys_w), int(phys_y + phys_h))
-        covering_hwnd = self.find_covering_window_above(target_hwnd, target_pid, region, own_hwnds)
+        covering_hwnd = self.find_covering_window_above(target_hwnd, target_pid, region, own_set)
         cur_rect = get_window_phys_rect(widget_hwnd)
         pos_match = bool(cur_rect and cur_rect[0] == int(phys_x) and cur_rect[1] == int(phys_y))
         size_match = bool(cur_rect and cur_rect[2] - cur_rect[0] == phys_w and cur_rect[3] - cur_rect[1] == phys_h)
@@ -504,29 +666,11 @@ class Win32ClaudeTracker:
             flags |= SWP_NOMOVE
         if size_match:
             flags |= SWP_NOSIZE
-        ex = int(user32.GetWindowLongW(wt.HWND(widget_hwnd), GWL_EXSTYLE))
-        is_top = bool(ex & WS_EX_TOPMOST)
 
-        if covering_hwnd == 0:
-            self.last_insert_after = -1
-            self.last_layer_mode = "topmost-uncovered"
-            if is_top and pos_match and size_match:
-                return
-            if is_top:
-                flags |= SWP_NOZORDER
-            insert_after = HWND_TOPMOST
-        else:
-            self.last_insert_after = covering_hwnd
-            self.last_layer_mode = "sandwiched-covered"
-            if is_top:
-                user32.SetWindowPos(
-                    wt.HWND(widget_hwnd), HWND_NOTOPMOST, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-            elif pos_match and size_match and self._is_sandwiched_between(widget_hwnd, covering_hwnd, target_hwnd, own_hwnds):
-                return
-            insert_after = wt.HWND(covering_hwnd)
-        user32.SetWindowPos(wt.HWND(widget_hwnd), insert_after, phys_x, phys_y, phys_w, phys_h, flags)
+        self.last_layer_mode = "topmost-uncovered" if covering_hwnd == 0 else "sandwiched-covered"
+        self.last_insert_after = self._place_above_target_normal_band(
+            widget_hwnd, target_hwnd, covering_hwnd, own_set, int(phys_x), int(phys_y), int(phys_w), int(phys_h), flags
+        )
 
     def sync_bubble_layer(
         self,
@@ -538,41 +682,10 @@ class Win32ClaudeTracker:
         b_rect = get_window_phys_rect(bubble_hwnd)
         if not b_rect:
             return
-        covering_hwnd = self.find_covering_window_above(target_hwnd, target_pid, b_rect, own_hwnds)
-        ex = int(user32.GetWindowLongW(wt.HWND(bubble_hwnd), GWL_EXSTYLE))
-        is_top = bool(ex & WS_EX_TOPMOST)
-        if covering_hwnd == 0:
-            if not is_top:
-                user32.SetWindowPos(
-                    wt.HWND(bubble_hwnd),
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-        else:
-            if is_top:
-                user32.SetWindowPos(
-                    wt.HWND(bubble_hwnd),
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
-            if is_top or not self._is_sandwiched_between(bubble_hwnd, covering_hwnd, target_hwnd, own_hwnds):
-                user32.SetWindowPos(
-                    wt.HWND(bubble_hwnd),
-                    wt.HWND(covering_hwnd),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                )
+        own_set = own_hwnds or {bubble_hwnd}
+        covering_hwnd = self.find_covering_window_above(target_hwnd, target_pid, b_rect, own_set)
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+        self._place_above_target_normal_band(bubble_hwnd, target_hwnd, covering_hwnd, own_set, 0, 0, 0, 0, flags)
 
     def fast_move_only(self, widget_hwnd: int, phys_x: int, phys_y: int) -> None:
         """0.03ms ultra-low-latency synchronous position update during active window drag/resize."""

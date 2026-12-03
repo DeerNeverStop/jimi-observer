@@ -1,6 +1,8 @@
 'use strict';
 
+const os = require('node:os');
 const { createInterface } = require('node:readline');
+try { process.chdir(os.tmpdir()); } catch {}
 const { createTelemetry } = require('./telemetry.cjs');
 const { openSharedOverview } = require('./overview.cjs');
 const { startWidget } = require('./widget.cjs');
