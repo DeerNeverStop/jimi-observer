@@ -1,10 +1,17 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const {randomBytes} = require('node:crypto');
-const {spawn} = require('node:child_process');
+const {createHash, randomBytes} = require('node:crypto');
+const {execFile, spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
+
+const MAC_ROLE_FRAMES = {
+  codex: {idle: 'idle.png', shy: 'shy.png', playful: 'playful.png'},
+  claude: {idle: 'idle.png', shy: 'shy.png', playful: 'tsundere.png'},
+  gemini: {idle: 'idle.png', shy: 'xd.png', playful: 'grin.png'}
+};
 
 function launchHost(context) {
   const script = path.join(context.extensionPath, 'native', 'widget', 'observer.ps1');
@@ -15,7 +22,7 @@ function launchHost(context) {
   return spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
     '-File', script, '-VSCode', '-NodePath', process.execPath, '-EditorPath', process.execPath,
     '-ExtensionRoot', context.extensionPath], {
-    windowsHide: true, cwd: require('node:os').tmpdir(), stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true, cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'ignore'],
     env: {...process.env, ELECTRON_RUN_AS_NODE: '1'}
   });
 }
@@ -33,6 +40,8 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
   const check = checkWorkbenchHud(appRoot);
   if (!check.supported) return null;
   if (!check.installed) {
+    // Never modify signed macOS .app bundles automatically (preserves Apple Silicon seal & Keychain).
+    if (process.platform !== 'win32' || check.signedMacBundle) return null;
     const res = installWorkbenchHud(appRoot);
     if (res.ok && res.changed) {
       vscode.window.showInformationMessage(
@@ -167,11 +176,322 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
   };
 }
 
+function resolveMacEditorBundleIds(vscode) {
+  const ids = new Set(['com.microsoft.vscode', 'com.microsoft.vscodeinsiders', 'com.vscodium']);
+  const appRoot = vscode.env?.appRoot;
+  if (appRoot) {
+    const plist = path.resolve(appRoot, '..', '..', 'Info.plist');
+    try {
+      const xml = fs.readFileSync(plist, 'utf8');
+      const m = /<key>CFBundleIdentifier<\/key>\s*<string>([^<\s]+)<\/string>/.exec(xml);
+      if (m && m[1]) ids.add(m[1].toLowerCase());
+    } catch {}
+  }
+  return [...ids];
+}
+
+function ensureMacWidgetBinary(extensionPath) {
+  const home = process.env.JIMI_OBSERVER_HOME || path.join(os.homedir(), 'Library', 'Application Support', 'JimiObserver');
+  for (const slot of ['panel', 'codex', 'claude']) {
+    const candidate = path.join(home, 'mac-runtime', slot, 'JimiWidget');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.readFileSync(candidate).includes('menuOpened')) return Promise.resolve(candidate);
+    } catch {}
+  }
+  let swiftSrc = path.join(extensionPath, 'native', 'macos', 'Companion.swift');
+  if (!fs.existsSync(swiftSrc)) {
+    swiftSrc = path.join(path.dirname(extensionPath), 'macos', 'Companion.swift');
+  }
+  if (!fs.existsSync(swiftSrc)) return Promise.resolve(null);
+  const hash = createHash('sha256').update(fs.readFileSync(swiftSrc)).digest('hex').slice(0, 16);
+  const cacheDir = path.join(os.homedir(), 'Library', 'Caches', 'jimi-companion');
+  const cachedBin = path.join(cacheDir, 'JimiWidget-' + hash);
+  try {
+    fs.accessSync(cachedBin, fs.constants.X_OK);
+    return Promise.resolve(cachedBin);
+  } catch {}
+  const arch = {arm64: 'arm64', x64: 'x86_64'}[process.arch];
+  if (!arch || !fs.existsSync('/usr/bin/xcrun')) return Promise.resolve(null);
+  return new Promise(resolve => {
+    try { fs.mkdirSync(cacheDir, {recursive: true, mode: 0o700}); } catch { resolve(null); return; }
+    const tmp = `${cachedBin}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    execFile('/usr/bin/xcrun', [
+      'swiftc', '-swift-version', '5', '-O', '-target', `${arch}-apple-macos14.0`, swiftSrc, '-o', tmp
+    ], {timeout: 90000}, err => {
+      if (err) {
+        fs.rmSync(tmp, {force: true});
+        resolve(null);
+        return;
+      }
+      try {
+        fs.chmodSync(tmp, 0o755);
+        fs.renameSync(tmp, cachedBin);
+        resolve(cachedBin);
+      } catch {
+        fs.rmSync(tmp, {force: true});
+        resolve(fs.existsSync(cachedBin) ? cachedBin : null);
+      }
+    });
+  });
+}
+
+function createMacAppKitFloating(vscode, context, options = {}) {
+  const {
+    onPresentation,
+    onAction,
+    resolveBinary = () => ensureMacWidgetBinary(context.extensionPath),
+    spawnWidget = bin => spawn(bin, ['--host', 'vscode'], {cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'ignore']})
+  } = options;
+  const {readSharedPrefs} = require('./workbench-hud.cjs');
+  const bundleIds = resolveMacEditorBundleIds(vscode);
+
+  let child = null, reader = null, compiling = false;
+  let visible = false, disposed = false, focused = vscode.window.state.focused;
+  let role = 'codex', model = '', quota = '选定模型后显示', quotaAction = false;
+  let widgetReady = false, widgetShown = false, lastFloating, configuredRole = '';
+  let dialogue = null;
+
+  function loadDialogue(targetRole) {
+    if (!targetRole) { dialogue = null; return; }
+    try {
+      const mod = require(path.join(context.extensionPath, 'characters', targetRole, 'dialogue.js'));
+      dialogue = mod.createDialogue();
+    } catch {
+      dialogue = null;
+    }
+  }
+
+  function soundFiles() {
+    let soundDir = path.join(context.extensionPath, 'native', 'assets', 'sounds');
+    if (!fs.existsSync(soundDir)) {
+      soundDir = path.join(path.dirname(context.extensionPath), 'gemini-observer', 'assets', 'sounds');
+    }
+    if (!fs.existsSync(soundDir)) return {};
+    return Object.fromEntries(
+      fs.readdirSync(soundDir)
+        .filter(n => n.endsWith('.wav'))
+        .map(n => [path.basename(n, '.wav'), path.join(soundDir, n)])
+    );
+  }
+
+  function frameFiles(targetRole) {
+    const map = MAC_ROLE_FRAMES[targetRole];
+    if (!map) return {};
+    const dir = path.join(context.extensionPath, 'characters', targetRole, 'frames');
+    const out = {};
+    for (const [slot, file] of Object.entries(map)) {
+      const full = path.join(dir, file);
+      if (fs.existsSync(full)) out[slot] = full;
+    }
+    return out;
+  }
+
+  function statusInset() {
+    const shown = vscode.workspace?.getConfiguration?.('workbench.statusBar')?.get?.('visible', true) !== false;
+    return shown ? 22 : 0;
+  }
+
+  function send(msg) {
+    if (child?.stdin?.writable && !child.stdin.destroyed && !child.stdin.writableEnded) {
+      child.stdin.write(JSON.stringify(msg) + '\n');
+    }
+  }
+
+  function present() {
+    const eligible = visible && focused && !!role && !disposed;
+    const floating = Boolean(eligible && widgetShown);
+    if (floating !== lastFloating) {
+      lastFloating = floating;
+      onPresentation({anchor: null, floating});
+    }
+  }
+
+  function syncWidget(forceConfig = false) {
+    if (!child || !widgetReady) return;
+    const eligible = visible && focused && !!role && !disposed;
+    if (role && (forceConfig || configuredRole !== role)) {
+      configuredRole = role;
+      const prefs = readSharedPrefs();
+      send({
+        type: 'configure',
+        bundleIds,
+        size: 116,
+        rightInset: 14,
+        bottomInset: statusInset(),
+        shiftYield: true,
+        soundEnabled: prefs.enabled,
+        volume: prefs.volume,
+        soundSet: prefs.set,
+        motionMode: prefs.motion,
+        bubbleScale: prefs.bubbleScale,
+        frames: frameFiles(role),
+        sounds: forceConfig ? soundFiles() : undefined,
+        menu: {model, quota, quotaAction}
+      });
+    } else if (forceConfig) {
+      send({type: 'configure', rightInset: 14, bottomInset: statusInset(), menu: {model, quota, quotaAction}});
+    }
+    send({type: 'state', enabled: eligible, pose: 'idle', menu: {model, quota, quotaAction}});
+  }
+
+  function handleTap(msg) {
+    if (!dialogue || !visible || !focused || !role) return;
+    const prefs = readSharedPrefs();
+    const durationMs = Math.max(1000, (prefs.bubbleSeconds || 8) * 1000);
+    if (msg.combo) {
+      const lines = dialogue.next('playful');
+      send({type: 'say', text: lines[0], pose: 'playful', poseMs: 2200, durationMs});
+      return;
+    }
+    const reply = dialogue.takeReply();
+    if (reply !== null) {
+      send({type: 'say', text: reply, pose: 'shy', poseMs: 1150, durationMs});
+      return;
+    }
+    if (msg.source === 'bubble') return;
+    const lines = dialogue.next('poke');
+    send({type: 'say', text: lines[0], pose: 'shy', poseMs: 1150, durationMs});
+  }
+
+  function stopChild() {
+    const proc = child;
+    child = null;
+    widgetReady = false;
+    widgetShown = false;
+    configuredRole = '';
+    reader?.close();
+    reader = null;
+    if (proc) {
+      send({type: 'quit'});
+      try { proc.stdin.end(); } catch {}
+      if (proc.exitCode == null && proc.signalCode == null) {
+        const t = setTimeout(() => { try { proc.kill(); } catch {} }, 1500);
+        t.unref?.();
+        proc.once('close', () => clearTimeout(t));
+      }
+    }
+    present();
+  }
+
+  function ensureStarted() {
+    if (child || compiling || disposed || !visible || !focused || !role) return;
+    compiling = true;
+    Promise.resolve(resolveBinary()).then(bin => {
+      compiling = false;
+      if (!bin || disposed || child || !visible || !focused || !role) return;
+      let proc;
+      try { proc = spawnWidget(bin); } catch { return; }
+      child = proc;
+      reader = createInterface({input: proc.stdout, terminal: false});
+      reader.on('line', line => {
+        if (child !== proc || line.length > 2048) return;
+        let ev;
+        try { ev = JSON.parse(line); } catch { return; }
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'ready') {
+          widgetReady = true;
+          syncWidget(true);
+        } else if (ev.type === 'visibility') {
+          widgetShown = Boolean(ev.visible);
+          if (!widgetShown) dialogue?.clearReply();
+          present();
+        } else if (ev.type === 'tap') {
+          handleTap(ev);
+        } else if (ev.type === 'menuOpened' && visible && focused && role) {
+          onAction('menuOpened');
+        } else if (ev.type === 'menuAction' && visible && focused && role) {
+          const act = ev.action;
+          if (['askSelection', 'pickModel', 'hide'].includes(act) || (act === 'quotaDetails' && quotaAction)) {
+            onAction(act);
+          }
+        }
+      });
+      const reset = () => {
+        if (child === proc) {
+          child = null;
+          widgetReady = false;
+          widgetShown = false;
+          configuredRole = '';
+          present();
+        }
+      };
+      proc.stdin.on('error', reset);
+      proc.once('error', reset);
+      proc.once('close', reset);
+    }).catch(() => { compiling = false; });
+  }
+
+  const focusEvents = vscode.window.onDidChangeWindowState(next => {
+    if (focused === next.focused) return;
+    focused = next.focused;
+    if (!focused) {
+      widgetShown = false;
+      dialogue?.clearReply();
+    } else {
+      ensureStarted();
+    }
+    syncWidget(false);
+    present();
+  });
+
+  loadDialogue(role);
+
+  return {
+    setVisible(next) {
+      if (disposed || visible === next) return;
+      visible = next;
+      if (!next) {
+        stopChild();
+        return;
+      }
+      ensureStarted();
+      syncWidget(false);
+      present();
+    },
+    setRole(nextRole, nextModel = '', nextQuota = '选定模型后显示') {
+      const next = ['codex', 'claude', 'gemini'].includes(nextRole) ? nextRole : null;
+      if (disposed || (role === next && nextModel === model && nextQuota === quota && !quotaAction)) return;
+      const roleChanged = role !== next;
+      role = next;
+      model = String(nextModel).slice(0, 300);
+      quota = String(nextQuota).slice(0, 300);
+      quotaAction = false;
+      if (roleChanged) loadDialogue(role);
+      if (role) ensureStarted();
+      syncWidget(roleChanged);
+      present();
+    },
+    setQuota(text, actionable = false) {
+      if (disposed || (quota === text && quotaAction === actionable)) return;
+      quota = String(text).slice(0, 300);
+      quotaAction = actionable;
+      if (child && widgetReady) {
+        send({type: 'menu', model, quota, quotaAction});
+      }
+    },
+    refreshAnchor() {
+      ensureStarted();
+      syncWidget(true);
+      present();
+      return Boolean(child && widgetShown);
+    },
+    dispose() {
+      disposed = true;
+      focusEvents.dispose();
+      stopChild();
+    }
+  };
+}
+
 function createFloating(vscode, context, options = {}) {
   const customLaunch = Object.hasOwn(options, 'launch');
   if (!customLaunch && vscode.env?.uiKind === vscode.UIKind?.Desktop && vscode.env?.appRoot) {
     const domFloating = createDomFloating(vscode, context, options);
     if (domFloating) return domFloating;
+  }
+  if (!customLaunch && process.platform === 'darwin' && vscode.env?.uiKind === vscode.UIKind?.Desktop) {
+    return createMacAppKitFloating(vscode, context, options);
   }
   const {onPresentation, onAction, launch = launchHost,
     supported = process.platform === 'win32' && vscode.env.uiKind === vscode.UIKind.Desktop} = options;
@@ -346,4 +666,4 @@ function createFloating(vscode, context, options = {}) {
   };
 }
 
-module.exports = {createFloating};
+module.exports = {createFloating, createMacAppKitFloating};

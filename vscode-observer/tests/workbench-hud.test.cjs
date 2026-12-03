@@ -16,7 +16,10 @@ const {
   uninstallWorkbenchHud,
   buildRoleAssetsPayload
 } = require('../src/workbench-hud.cjs');
-const { createFloating } = require('../src/floating.cjs');
+const { createFloating, createMacAppKitFloating } = require('../src/floating.cjs');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { createInterface } = require('node:readline');
 
 const EXTENSION_ROOT = path.resolve(__dirname, '..');
 
@@ -273,4 +276,146 @@ test('in-window DOM floating bridge handshakes via 16-hex statusbar anchor witho
   client.send({ type: 'quotaDetails', generation: msg2.generation });
   await new Promise(r => setTimeout(r, 25));
   assert.deepEqual(actions, ['menuOpened', 'askSelection', 'quotaDetails']);
+});
+
+test('signed macOS .app bundles are detected and protected from workbench.html modification', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-mac-signed-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const contents = path.join(root, 'Visual Studio Code.app', 'Contents');
+  const appRoot = path.join(contents, 'Resources', 'app');
+  const wbDir = path.join(appRoot, 'out', 'vs', 'code', 'electron-browser', 'workbench');
+  fs.mkdirSync(wbDir, { recursive: true });
+  fs.mkdirSync(path.join(contents, '_CodeSignature'), { recursive: true });
+  fs.writeFileSync(path.join(contents, '_CodeSignature', 'CodeResources'), '<plist/>', 'utf8');
+  const origHtml = '<!DOCTYPE html>\n<html>\n\t<body></body>\n</html>\n';
+  fs.writeFileSync(path.join(wbDir, 'workbench.html'), origHtml, 'utf8');
+  fs.writeFileSync(path.join(appRoot, 'product.json'), JSON.stringify({ nameShort: 'Code', checksums: {} }), 'utf8');
+
+  const status = checkWorkbenchHud(appRoot);
+  assert.equal(status.supported, true);
+  assert.equal(status.signedMacBundle, true);
+
+  const res = installWorkbenchHud(appRoot);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'signed-mac-bundle');
+  assert.equal(fs.readFileSync(path.join(wbDir, 'workbench.html'), 'utf8'), origHtml);
+});
+
+test('macOS AppKit floating companion drives JimiWidget with statusbar insets, dialogue replies, and live NSMenu updates', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-mac-vscode-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const contents = path.join(root, 'Cursor.app', 'Contents');
+  const appRoot = path.join(contents, 'Resources', 'app');
+  fs.mkdirSync(appRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(contents, 'Info.plist'),
+    '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.todesktop.custom.editor</string></dict></plist>',
+    'utf8'
+  );
+
+  const inbound = [];
+  const waiters = [];
+  const proc = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    exitCode: null,
+    signalCode: null,
+    kill() { this.exitCode = 0; this.emit('close', 0); }
+  });
+  createInterface({ input: proc.stdin }).on('line', line => {
+    const msg = JSON.parse(line);
+    if (waiters.length) waiters.shift()(msg);
+    else inbound.push(msg);
+  });
+  const nextInbound = (timeoutMs = 2000) => {
+    if (inbound.length) return Promise.resolve(inbound.shift());
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('Timed out waiting for widget stdin message')), timeoutMs);
+      waiters.push(m => { clearTimeout(timer); res(m); });
+    });
+  };
+  const emitWidget = obj => proc.stdout.write(JSON.stringify(obj) + '\n');
+
+  let focusListener = null;
+  const presentations = [];
+  const actions = [];
+  const vscode = {
+    UIKind: { Desktop: 1 },
+    env: { uiKind: 1, appRoot },
+    workspace: { getConfiguration: () => ({ get: (_k, fb) => fb }) },
+    window: {
+      state: { focused: true },
+      onDidChangeWindowState(fn) { focusListener = fn; return { dispose() {} }; }
+    }
+  };
+  const context = {
+    extensionPath: EXTENSION_ROOT,
+    extension: { id: 'jimi-observer.jimi-companion' }
+  };
+
+  const floating = createMacAppKitFloating(vscode, context, {
+    onPresentation: p => presentations.push(p),
+    onAction: a => actions.push(a),
+    resolveBinary: async () => '/mock/JimiWidget',
+    spawnWidget: bin => {
+      assert.equal(bin, '/mock/JimiWidget');
+      return proc;
+    }
+  });
+  t.after(() => floating.dispose());
+
+  floating.setRole('codex', 'GPT-5.4', '剩余 92%');
+  floating.setVisible(true);
+
+  await new Promise(r => setTimeout(r, 15));
+  emitWidget({ type: 'ready' });
+
+  const cfg = await nextInbound();
+  const st = await nextInbound();
+  assert.equal(cfg.type, 'configure');
+  assert.equal(cfg.rightInset, 14);
+  assert.equal(cfg.bottomInset, 22);
+  assert.equal(cfg.shiftYield, true);
+  assert.ok(cfg.bundleIds.includes('com.todesktop.custom.editor'));
+  assert.ok(cfg.frames.idle.endsWith('idle.png'));
+  assert.equal(st.type, 'state');
+  assert.equal(st.enabled, true);
+
+  emitWidget({ type: 'visibility', visible: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(presentations.at(-1), { anchor: null, floating: true });
+
+  // Single tap -> poke line 1; second tap -> reply or next poke; combo -> playful
+  emitWidget({ type: 'tap', combo: false, source: 'pet' });
+  const say1 = await nextInbound();
+  assert.equal(say1.type, 'say');
+  assert.equal(say1.pose, 'shy');
+  assert.ok(say1.text.length > 0);
+
+  emitWidget({ type: 'tap', combo: true, source: 'pet' });
+  const sayCombo = await nextInbound();
+  assert.equal(sayCombo.type, 'say');
+  assert.equal(sayCombo.pose, 'playful');
+
+  // Right-click native NSMenu lifecycle
+  emitWidget({ type: 'menuOpened' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(actions, ['menuOpened']);
+
+  floating.setQuota('点击授权查看额度', true);
+  const menuUpd = await nextInbound();
+  assert.equal(menuUpd.type, 'menu');
+  assert.equal(menuUpd.quotaAction, true);
+
+  emitWidget({ type: 'menuAction', action: 'quotaDetails' });
+  emitWidget({ type: 'menuAction', action: 'askSelection' });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(actions, ['menuOpened', 'quotaDetails', 'askSelection']);
+
+  // Focus loss disables overlay immediately
+  focusListener({ focused: false });
+  const blurState = await nextInbound();
+  assert.equal(blurState.type, 'state');
+  assert.equal(blurState.enabled, false);
+  assert.deepEqual(presentations.at(-1), { anchor: null, floating: false });
 });

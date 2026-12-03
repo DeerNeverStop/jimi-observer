@@ -19,6 +19,10 @@ const sounds = path.join(project, 'gemini-observer', 'assets', 'sounds');
 for (const name of fs.readdirSync(sounds).filter(name => name.endsWith('.wav'))) {
   copy(path.join(sounds, name), path.join(extension, 'native', 'assets', 'sounds', name));
 }
+const macSwift = path.join(project, 'macos', 'Companion.swift');
+if (fs.existsSync(macSwift)) {
+  copy(macSwift, path.join(extension, 'native', 'macos', 'Companion.swift'));
+}
 copy(path.join(project, 'gemini-observer', 'LICENSE'), path.join(extension, 'LICENSES', 'antigravity-observer-MIT.txt'));
 
 const poses = {codex: ['idle', 'shy', 'playful'], claude: ['idle', 'shy', 'tsundere'], gemini: ['idle', 'xd', 'grin']};

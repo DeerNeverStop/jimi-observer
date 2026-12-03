@@ -85,7 +85,7 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
   const foldFile=path.join(__dirname,'collapsed.json');
   let collapsed=false;
   try {collapsed=JSON.parse(fs.readFileSync(foldFile,'utf8'))===true;} catch {}
-  let panel, stopped=false, visible=false, seq=0, timer, prefs='', latest={};
+  let panel, panelVisible=false, lastSampleAt=0, stopped=false, visible=false, seq=0, timer, prefs='', latest={};
   function write(child, msg) {
     if (child?.stdin.writable && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(msg)+'\n');
   }
@@ -98,25 +98,45 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
     const config=full ? {frames:assets(root,'frames','.png'),sounds:assets(root,'sounds','.wav'),size:116,collapsed} : {};
     send({type:'configure',...config,...p});
   }
+  function closePanel() {
+    panelVisible=false;
+    if (!panel) return;
+    const child=panel; panel=null;
+    write(child,{type:'quit'});
+    child.stdin.end();
+    child.kill();
+  }
   function showQuota() {
     if (!panel) {
-      const child=spawn(executable,['--host',role,'--panel'],{stdio:['pipe','ignore','inherit']});
+      const child=spawn(executable,['--host',role,'--panel','--keep-warm'],{stdio:['pipe','pipe','inherit']});
       panel=child;
       child.stdin.on('error',()=>{});
-      const reset=()=>{if(panel===child)panel=null;};
+      readline.createInterface({input:child.stdout}).on('line',line=>{
+        let reply;
+        try {reply=JSON.parse(line);} catch {return;}
+        if (panel===child && reply.type==='panel-hidden') {
+          panelVisible=false;
+          if (!visible) clearTimeout(timer);
+        }
+      });
+      const reset=()=>{if(panel===child){panel=null;panelVisible=false;}};
       child.once('error',reset);child.once('exit',reset);
     }
+    panelVisible=true;
     write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本'});
+    if (Date.now()-lastSampleAt>1200) { ++seq; clearTimeout(timer); void sample(seq); }
   }
   async function sample(epoch) {
     let value;
     try {value=await getSnapshot();} catch {value={};}
-    if ((!visible && !panel) || epoch!==seq || stopped) return;
+    if ((!visible && !panelVisible) || epoch!==seq || stopped) return;
+    lastSampleAt=Date.now();
     latest=value || {};
     configure();
     if (visible) ui.update(latest);
-    if (panel) write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本'});
-    timer=setTimeout(()=>sample(epoch),4000);
+    if (panel && panelVisible) write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本'});
+    const nextMs=(latest.state==='working' || latest.review) ? 1500 : 4500;
+    timer=setTimeout(()=>sample(epoch),nextMs);
   }
   readline.createInterface({input:proc.stdout}).on('line', line=>{
     let msg;
@@ -126,7 +146,7 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
       visible=!!msg.visible; ++seq; clearTimeout(timer);
       onVisibility?.(visible);
       if (!visible) ui.hide();
-      if (visible || panel) void sample(seq);
+      if (visible || panelVisible) void sample(seq);
     }
     if (msg.type==='tap' && visible) ui.tap(msg);
     if (msg.type==='quota') showQuota();
@@ -138,9 +158,9 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
   proc.stdin.on('error',()=>{});
   function finish() {
     if (stopped) return;
-    stopped=true; clearTimeout(timer); panel?.kill(); onExit?.();
+    stopped=true; clearTimeout(timer); closePanel(); onExit?.();
   }
   proc.once('error',finish); proc.once('exit',finish);
-  return ()=>{if(stopped)return;stopped=true;clearTimeout(timer);panel?.kill();write(proc,{type:'quit'});proc.stdin.end();};
+  return ()=>{if(stopped)return;stopped=true;clearTimeout(timer);closePanel();write(proc,{type:'quit'});proc.stdin.end();};
 }
 module.exports={interact,startWidget};

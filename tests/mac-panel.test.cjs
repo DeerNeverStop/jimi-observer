@@ -26,8 +26,10 @@ function transport(t) {
     call({kind:'data',id:read.id,seq:read.seq,info:{host:'codex',limits:[]}});
   }
   function ack(proc,id){line(proc.stdout,{type:'panel-shown',requestId:id});}
+  function hide(proc){line(proc.stdout,{type:'panel-hidden'});}
   const replies=()=>output.filter(m=>m.op!=='read');
-  return {show,data,ack,replies,children};
+  const reads=()=>output.filter(m=>m.op==='read');
+  return {show,data,ack,hide,replies,reads,children};
 }
 
 test('open waits for AppKit to show the requested contents and coalesces requests for the same view',t=>{
@@ -52,4 +54,18 @@ test('superseded requests and native startup failures report failure, and stale 
   ack(children[0],3);
   children[1].emit('error',new Error('native panel could not launch'));
   assert.deepEqual(replies(),[1,2,3].map(id=>({op:'notShown',id})));
+});
+
+test('warm-standby panel pauses refresh polling on panel-hidden and reuses the same AppKit process on reopen',async t=>{
+  const {show,data,ack,hide,replies,reads,children}=transport(t);
+  show(1,'codex'); data(); ack(children[0],1);
+  assert.equal(children.length,1);
+  assert.deepEqual(replies(),[{op:'shown',id:1}]);
+  hide(children[0]);
+  await new Promise(r=>setTimeout(r,25));
+  const readsWhileHidden=reads().length;
+  show(2,'codex'); data(); ack(children[0],2);
+  assert.equal(children.length,1);
+  assert.equal(reads().length,readsWhileHidden+1);
+  assert.deepEqual(replies(),[{op:'shown',id:1},{op:'shown',id:2}]);
 });

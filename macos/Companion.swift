@@ -49,13 +49,17 @@ func visiblePart(_ host: CGRect, screens: [CGRect]) -> CGRect? {
         .max { $0.width * $0.height < $1.width * $1.height }
 }
 
-func avatarRect(host: CGRect, size: CGFloat, collapsed: Bool, fraction: CGPoint) -> CGRect {
+func avatarRect(host: CGRect, size: CGFloat, collapsed: Bool, fraction: CGPoint, rightInset: CGFloat = 0, bottomInset: CGFloat = 0) -> CGRect {
     let w = min(host.width, collapsed ? 48 : size)
     let h = min(host.height, collapsed ? 28 : size)
-    let x = host.minX + (host.width - w) * limit(fraction.x, 0, 1)
-    let y = host.minY + (host.height - h) * limit(fraction.y, 0, 1)
-    return CGRect(x: limit(x.rounded(), host.minX, host.maxX - w),
-                  y: limit(y.rounded(), host.minY, host.maxY - h), width: w, height: h)
+    let minX = host.minX
+    let maxX = max(minX, host.maxX - w - max(0, rightInset))
+    let maxY = max(host.minY, host.maxY - h)
+    let minY = min(max(host.minY, host.minY + max(0, bottomInset)), maxY)
+    let x = minX + (maxX - minX) * limit(fraction.x, 0, 1)
+    let y = minY + (maxY - minY) * limit(fraction.y, 0, 1)
+    return CGRect(x: limit(x.rounded(), minX, maxX),
+                  y: limit(y.rounded(), minY, maxY), width: w, height: h)
 }
 
 struct BubbleLayout {
@@ -128,6 +132,10 @@ class PetView: InteractionView {
     var lastTap: TimeInterval = -.infinity
     var lastCombo: TimeInterval = -.infinity
     var resting = true
+
+    func isKinetic(at t: TimeInterval) -> Bool {
+        pressed || (t - released) < 0.26 || (t - lastTap) < 0.40 || (t - lastCombo) < 2.25
+    }
 
     func transform(at t: TimeInterval) -> CGAffineTransform {
         guard motion else { return .identity }
@@ -301,7 +309,13 @@ struct Sprite {
     }
 }
 
-@MainActor final class Companion {
+struct EditorMenuModel {
+    var model = "由 VS Code 决定"
+    var quota = "选定模型后显示"
+    var quotaAction = false
+}
+
+@MainActor final class Companion: NSObject {
     let host: String
     let send: (Message) -> Void
     let pet = PetView(), bubble = BubbleView(), audio = AudioBank()
@@ -312,22 +326,40 @@ struct Sprite {
     var base = "idle", temporary = ""
     var poseUntil: TimeInterval = 0, talkUntil: TimeInterval = 0
     var size: CGFloat = 116, scale: CGFloat = 1
+    var rightInset: CGFloat = 0, bottomInset: CGFloat = 0
     var motionMode = "full"
-    var enabled = true, visible = false, sessionActive = true
+    var enabled = true, visible = false, sessionActive = true, started = false
     var hostBounds: CGRect?, windowID: UInt32 = 0
     var fraction = CGPoint(x: 1, y: 0)
     var startPoint: CGPoint?, origin = CGPoint.zero, dragged = false
     var taps = Taps()
     var subscriptions = [NSObjectProtocol]()
     var followTimer: Timer?, paintTimer: Timer?
+    var followInterval: TimeInterval = 0, paintInterval: TimeInterval = 0
+    var lastMoveAt: TimeInterval = -.infinity
+    var dragFastTick: UInt8 = 0
+    var lastMouse = CGPoint(x: -99999, y: -99999)
+    var hitDirty = true
+    var lastBreathStep = -1
+    var allowShiftYield = false, shiftYieldHeld = false, yieldUntil: TimeInterval = -.infinity
+    var editorMenu: EditorMenuModel?
+    weak var liveModelItem: NSMenuItem?
+    weak var liveQuotaItem: NSMenuItem?
     let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var testWindow: (() -> (CGRect, UInt32)?)?
 
     init(host: String, sender: @escaping (Message) -> Void = emit) {
         self.host = host
         send = sender
-        apps = host == "claude" ? ["com.anthropic.claudefordesktop"] : ["com.openai.codex"]
-        pet.label = host == "claude" ? "克劳德" : "白龙"
+        if host == "claude" {
+            apps = ["com.anthropic.claudefordesktop"]
+        } else if host == "vscode" {
+            apps = ["com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.vscodium"]
+        } else {
+            apps = ["com.openai.codex"]
+        }
+        super.init()
+        pet.label = host == "claude" ? "克劳德" : (host == "vscode" ? "基米" : "白龙")
         pet.onDown = { [weak self] p in self?.begin(p) }
         pet.onDrag = { [weak self] p in self?.drag(p) }
         pet.onUp = { [weak self] p in self?.end(p) }
@@ -347,7 +379,43 @@ struct Sprite {
         bubble.setAccessibilityRole(.button)
     }
 
+    func scheduleFollow(_ interval: TimeInterval) {
+        guard started else { return }
+        if interval <= 0 {
+            followTimer?.invalidate()
+            followTimer = nil
+            followInterval = 0
+            return
+        }
+        if followTimer != nil && abs(followInterval - interval) < 0.0005 { return }
+        followTimer?.invalidate()
+        followInterval = interval
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.follow() }
+        }
+        t.tolerance = interval <= 0.02 ? 0 : interval * 0.15
+        followTimer = t
+    }
+
+    func schedulePaint(_ interval: TimeInterval) {
+        if interval <= 0 {
+            paintTimer?.invalidate()
+            paintTimer = nil
+            paintInterval = 0
+            return
+        }
+        if paintTimer != nil && abs(paintInterval - interval) < 0.001 { return }
+        paintTimer?.invalidate()
+        paintInterval = interval
+        let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.animate() }
+        }
+        t.tolerance = interval <= 0.02 ? 0 : interval * 0.15
+        paintTimer = t
+    }
+
     func start() {
+        started = true
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didHideApplicationNotification,
@@ -367,20 +435,46 @@ struct Sprite {
                 }
             })
         }
-        followTimer = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.follow() }
-        }
-        followTimer?.tolerance = 0.04
         send(["type":"ready"])
         follow()
     }
 
+    func frontmostHostApp() -> NSRunningApplication? {
+        guard sessionActive, let app = NSWorkspace.shared.frontmostApplication,
+              !app.isHidden, let id = app.bundleIdentifier?.lowercased(), apps.contains(id) else { return nil }
+        return app
+    }
+
+    func singleWindowBounds(_ targetID: UInt32, pid: pid_t, primaryTop: CGFloat, screens: [CGRect]) -> CGRect? {
+        guard targetID != 0,
+              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(targetID)) as? [[String: Any]],
+              let row = list.first,
+              (row[kCGWindowIsOnscreen as String] as? Bool) == true,
+              (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
+              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+              let quartz = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              quartz.width >= 250, quartz.height >= 145,
+              let region = visiblePart(appKitBounds(quartz, primaryTop: primaryTop), screens: screens),
+              region.width >= 100, region.height >= 80 else { return nil }
+        return region
+    }
+
     func frontWindow() -> (CGRect, UInt32)? {
         if let test = testWindow { return test() }
-        guard sessionActive, let app = NSWorkspace.shared.frontmostApplication,
-              !app.isHidden, let id = app.bundleIdentifier?.lowercased(), apps.contains(id),
-              let primaryTop = NSScreen.screens.first?.frame.maxY,
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        guard let app = frontmostHostApp(),
+              let primaryTop = NSScreen.screens.first?.frame.maxY else { return nil }
+        let screens = NSScreen.screens.map { $0.frame }
+        // Fast single-window bounds query on 3 of 4 60FPS ticks during active mouse drag/resize.
+        if windowID != 0 && (NSEvent.pressedMouseButtons & 1) != 0 {
+            dragFastTick &+= 1
+            if (dragFastTick & 3) != 0,
+               let region = singleWindowBounds(windowID, pid: app.processIdentifier, primaryTop: primaryTop, screens: screens) {
+                return (region, windowID)
+            }
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
         // Use only bounds, PID, window number and layer. No titles, pixels, AX requests or global event taps.
         for row in list {
@@ -391,16 +485,43 @@ struct Sprite {
                   let quartz = CGRect(dictionaryRepresentation: bounds as CFDictionary),
                   quartz.width >= 250, quartz.height >= 145,
                   let winID = row[kCGWindowNumber as String] as? NSNumber,
-                  let region = visiblePart(appKitBounds(quartz, primaryTop: primaryTop),
-                                           screens: NSScreen.screens.map { $0.frame }),
+                  let region = visiblePart(appKitBounds(quartz, primaryTop: primaryTop), screens: screens),
                   region.width >= 100, region.height >= 80 else { continue }
             return (region, winID.uint32Value)
         }
         return nil
     }
 
+    func updateShiftYield(now: TimeInterval, mouse: CGPoint) -> Bool {
+        guard allowShiftYield else { return false }
+        let flags = NSEvent.modifierFlags.intersection([.shift, .command, .control, .option])
+        let pureShift = flags == [.shift] && NSEvent.pressedMouseButtons == 0 && startPoint == nil
+        if shiftYieldHeld && !flags.contains(.shift) {
+            shiftYieldHeld = false
+            yieldUntil = now + 4.0
+        } else if pureShift && !shiftYieldHeld {
+            let overPet = petPanel.frame.contains(mouse) && pet.accepts(petPanel.convertPoint(fromScreen: mouse))
+            let overBubble = bubblePanel.isVisible && bubblePanel.frame.contains(mouse) && bubble.accepts(bubblePanel.convertPoint(fromScreen: mouse))
+            if overPet || overBubble {
+                shiftYieldHeld = true
+            }
+        }
+        return shiftYieldHeld || now < yieldUntil
+    }
+
     func follow() {
-        guard enabled, sprites["idle"] != nil, let (bounds, id) = frontWindow() else { hide(); return }
+        let now = clock()
+        guard enabled, sprites["idle"] != nil, let (bounds, id) = frontWindow() else {
+            hide()
+            let hostFront = testWindow != nil || frontmostHostApp() != nil
+            scheduleFollow(enabled && hostFront ? 0.16 : 1.5)
+            return
+        }
+        if updateShiftYield(now: now, mouse: NSEvent.mouseLocation) {
+            hide()
+            scheduleFollow(0.10)
+            return
+        }
         let changed = windowID != id
         if changed && visible { hide() }
         let first = !visible
@@ -408,16 +529,18 @@ struct Sprite {
         visible = true
         hostBounds = bounds
         windowID = id
+        if moved && !first { lastMoveAt = now }
         if first || moved { layout() }
         if first {
+            hitDirty = true
             petPanel.orderFrontRegardless()
-            paintTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.animate() }
-            }
             send(["type":"visibility","visible":true,"windowId":id])
         }
+        let draggingHost = startPoint == nil && ((NSEvent.pressedMouseButtons & 1) != 0 || (now - lastMoveAt) < 0.40)
+        scheduleFollow(draggingHost ? (1.0 / 60.0) : 0.12)
         animate()
     }
+
     func hide() {
         guard visible else { return }
         visible = false
@@ -432,40 +555,77 @@ struct Sprite {
         poseUntil = 0
         temporary = ""
         talkUntil = 0
+        lastBreathStep = -1
+        hitDirty = true
         audio.stop()
         petPanel.orderOut(nil)
         bubblePanel.orderOut(nil)
-        paintTimer?.invalidate()
-        paintTimer = nil
+        schedulePaint(0)
         updateImage()
         send(["type":"visibility","visible":false])
     }
+
     func layout() {
         guard let host = hostBounds else { return }
-        let avatar = avatarRect(host: host, size: size, collapsed: pet.collapsed, fraction: fraction)
-        if petPanel.frame != avatar { petPanel.setFrame(avatar, display: true) }
+        let avatar = avatarRect(host: host, size: size, collapsed: pet.collapsed, fraction: fraction,
+                                rightInset: rightInset, bottomInset: bottomInset)
+        if petPanel.frame != avatar { petPanel.setFrame(avatar, display: true); hitDirty = true }
         let b = BubbleLayout(host: host, pet: avatar, scale: scale)
         bubble.above = b.above
         bubble.tailRight = b.tailRight
-        if bubblePanel.frame != b.frame { bubblePanel.setFrame(b.frame, display: true) }
+        if bubblePanel.frame != b.frame { bubblePanel.setFrame(b.frame, display: true); hitDirty = true }
         bubble.needsDisplay = true
     }
+
     func animate() {
         guard visible else { return }
         let current = clock()
+        let mouse = NSEvent.mouseLocation
+        if allowShiftYield && updateShiftYield(now: current, mouse: mouse) {
+            hide()
+            scheduleFollow(0.10)
+            return
+        }
         pet.motion = motionMode == "full" || !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !temporary.isEmpty && current >= poseUntil { temporary = ""; updateImage() }
-        if current >= talkUntil && bubblePanel.isVisible { bubblePanel.orderOut(nil) }
-        let mouse = NSEvent.mouseLocation
-        petPanel.ignoresMouseEvents = startPoint == nil && !pet.accepts(petPanel.convertPoint(fromScreen: mouse))
-        bubblePanel.ignoresMouseEvents = !bubble.accepts(bubblePanel.convertPoint(fromScreen: mouse))
-        if pet.motion && !pet.collapsed { pet.needsDisplay = true }
+        if current >= talkUntil && bubblePanel.isVisible { bubblePanel.orderOut(nil); hitDirty = true }
+
+        let kinetic = pet.isKinetic(at: current)
+        if mouse != lastMouse || hitDirty || kinetic {
+            lastMouse = mouse
+            hitDirty = false
+            petPanel.ignoresMouseEvents = startPoint == nil && !pet.accepts(petPanel.convertPoint(fromScreen: mouse))
+            bubblePanel.ignoresMouseEvents = !bubblePanel.isVisible || !bubble.accepts(bubblePanel.convertPoint(fromScreen: mouse))
+        }
+
+        if pet.motion && !pet.collapsed {
+            if kinetic {
+                lastBreathStep = -1
+                pet.needsDisplay = true
+                schedulePaint(1.0 / 60.0)
+            } else if pet.resting {
+                let step = Int(((1 - cos(current * 2 * .pi / 4.4)) * 24).rounded())
+                if step != lastBreathStep {
+                    lastBreathStep = step
+                    pet.needsDisplay = true
+                }
+                schedulePaint(1.0 / 15.0)
+            } else {
+                lastBreathStep = -1
+                schedulePaint(0.20)
+            }
+        } else {
+            lastBreathStep = -1
+            schedulePaint(0.20)
+        }
     }
+
     func updateImage() {
         let key = temporary.isEmpty ? base : temporary
         let sprite = sprites[key] ?? sprites["idle"]
         pet.image = sprite?.image
         pet.resting = !["dead","dizzy"].contains(key)
+        hitDirty = true
         pet.needsDisplay = true
     }
 
@@ -478,6 +638,7 @@ struct Sprite {
         pet.pressStarted = clock()
         if !pet.collapsed { audio.press() }
         pet.needsDisplay = true
+        animate()
     }
     func drag(_ point: CGPoint) {
         guard let start = startPoint, let host = hostBounds else { return }
@@ -486,8 +647,10 @@ struct Sprite {
         if !dragged { taps = Taps(); audio.stop() }
         dragged = true
         pet.pressed = false
-        let freeX = max(1, host.width - petPanel.frame.width), freeY = max(1, host.height - petPanel.frame.height)
-        let x = limit(origin.x + dx - host.minX, 0, freeX), y = limit(origin.y + dy - host.minY, 0, freeY)
+        let freeX = max(1, host.width - rightInset - petPanel.frame.width)
+        let freeY = max(1, host.height - bottomInset - petPanel.frame.height)
+        let x = limit(origin.x + dx - host.minX, 0, freeX)
+        let y = limit(origin.y + dy - (host.minY + bottomInset), 0, freeY)
         fraction = CGPoint(x: x <= 10 ? 0 : (freeX - x <= 10 ? 1 : x / freeX),
                            y: y <= 10 ? 0 : (freeY - y <= 10 ? 1 : y / freeY))
         layout()
@@ -497,25 +660,93 @@ struct Sprite {
         startPoint = nil
         pet.pressed = false
         pet.released = clock()
-        guard !dragged, visible, petPanel.frame.contains(point) else { return }
+        hitDirty = true
+        guard !dragged, visible, petPanel.frame.contains(point) else { animate(); return }
         if pet.collapsed { collapse(false, notify: true); return }
         let now = clock()
         let combo = taps.next(now)
         pet.lastTap = now
         if combo { pet.lastCombo = now }
         audio.release(combo: combo)
+        animate()
         send(["type":"tap","combo":combo,"source":"pet"])
     }
-    func quota() { if visible { send(["type":"quota"]) } }
+
+    func syncLiveMenuItems() {
+        guard let info = editorMenu else { return }
+        let modelStr = info.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotaStr = info.quota.trimmingCharacters(in: .whitespacesAndNewlines)
+        liveModelItem?.title = "模型 · " + (modelStr.isEmpty ? "由 VS Code 决定" : modelStr)
+        let qText = quotaStr.isEmpty ? (info.quotaAction ? "点击授权查看额度" : "暂无可用额度数据") : quotaStr
+        liveQuotaItem?.title = "额度 · " + qText.replacingOccurrences(of: "\n", with: " · ")
+        liveQuotaItem?.isEnabled = info.quotaAction
+        liveQuotaItem?.action = info.quotaAction ? #selector(onMenuChoice(_:)) : nil
+    }
+
+    @objc func onMenuChoice(_ sender: NSMenuItem) {
+        if let action = sender.representedObject as? String {
+            send(["type":"menuAction","action":action])
+        }
+    }
+
+    func openEditorContextMenu() {
+        guard visible, editorMenu != nil else { return }
+        talkUntil = 0
+        bubblePanel.orderOut(nil)
+        send(["type":"menuOpened"])
+        let menu = NSMenu(title: "基米")
+        menu.autoenablesItems = false
+        let mItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        mItem.isEnabled = false
+        let qItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        qItem.target = self
+        qItem.representedObject = "quotaDetails"
+        liveModelItem = mItem
+        liveQuotaItem = qItem
+        syncLiveMenuItems()
+        menu.addItem(mItem)
+        menu.addItem(qItem)
+        menu.addItem(.separator())
+        for (title, action) in [("帮我看看", "askSelection"), ("切换模型", "pickModel"), ("隐藏", "hide")] {
+            let item = NSMenuItem(title: title, action: #selector(onMenuChoice(_:)), keyEquivalent: "")
+            item.target = self
+            item.isEnabled = true
+            item.representedObject = action
+            menu.addItem(item)
+        }
+        let local = petPanel.convertPoint(fromScreen: NSEvent.mouseLocation)
+        menu.popUp(positioning: nil, at: local, in: pet)
+        liveModelItem = nil
+        liveQuotaItem = nil
+    }
+
+    func quota() {
+        guard visible else { return }
+        if editorMenu != nil {
+            openEditorContextMenu()
+            return
+        }
+        send(["type":"quota"])
+    }
     func collapse(_ value: Bool, notify: Bool) {
         guard value != pet.collapsed else { return }
         pet.collapsed = value
         talkUntil = 0
         bubblePanel.orderOut(nil)
         taps = Taps()
+        hitDirty = true
         layout()
         pet.needsDisplay = true
         if notify { send(["type":"collapse","collapsed":value]) }
+    }
+
+    func applyMenuUpdate(_ dict: Message) {
+        var next = editorMenu ?? EditorMenuModel()
+        if let m = dict["model"] as? String { next.model = String(m.prefix(300)) }
+        if let q = dict["quota"] as? String { next.quota = String(q.prefix(300)) }
+        if let act = dict["quotaAction"] as? Bool { next.quotaAction = act }
+        editorMenu = next
+        syncLiveMenuItems()
     }
 
     func receive(_ m: Message) {
@@ -523,6 +754,10 @@ struct Sprite {
         case "configure":
             size = number(m,"size",size,64,200)
             scale = number(m,"bubbleScale",scale,0.65,1.6)
+            rightInset = number(m,"rightInset",rightInset,0,80)
+            bottomInset = number(m,"bottomInset",bottomInset,0,80)
+            if let sy = m["shiftYield"] as? Bool { allowShiftYield = sy }
+            if let menuDict = m["menu"] as? Message { applyMenuUpdate(menuDict) }
             audio.volume = Float(number(m,"volume",CGFloat(audio.volume),0,1))
             if let setting = m["soundEnabled"] as? Bool {
                 audio.enabled = setting
@@ -538,6 +773,7 @@ struct Sprite {
             follow()
         case "state":
             if let active = m["enabled"] as? Bool { enabled = active }
+            if let menuDict = m["menu"] as? Message { applyMenuUpdate(menuDict) }
             if let pose = m["pose"] as? String {
                 // An actual exhausted state always takes priority over a temporary response.
                 if pose == "dead" && base != pose { temporary = "" }
@@ -545,6 +781,8 @@ struct Sprite {
                 updateImage()
             }
             follow()
+        case "menu":
+            applyMenuUpdate(m)
         case "say":
             guard visible, !pet.collapsed, let text = m["text"] as? String, !text.isEmpty else { return }
             let locked = ["dead", "dizzy"].contains(base)
@@ -560,6 +798,7 @@ struct Sprite {
             bubble.setAccessibilityLabel(bubble.text)
             talkUntil = clock() + TimeInterval(number(m,"durationMs",8000,100,120_000) / 1000)
             layout()
+            hitDirty = true
             bubble.needsDisplay = true
             bubblePanel.orderFrontRegardless()
         case "sound":
@@ -570,19 +809,27 @@ struct Sprite {
         }
     }
     func stop() {
+        started = false
         let center = NSWorkspace.shared.notificationCenter
         for observer in subscriptions { center.removeObserver(observer) }
         subscriptions.removeAll()
         followTimer?.invalidate(); paintTimer?.invalidate()
+        followTimer = nil; paintTimer = nil
         audio.stop()
         petPanel.orderOut(nil); bubblePanel.orderOut(nil)
     }
 }
 
 final class QuotaWindow: NSWindow {
-    override func cancelOperation(_ sender: Any?) { close() }
+    var onDismiss: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) {
+        if let onDismiss = onDismiss { onDismiss() } else { close() }
+    }
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown && event.keyCode == 53 { close(); return }
+        if event.type == .keyDown && event.keyCode == 53 {
+            if let onDismiss = onDismiss { onDismiss() } else { close() }
+            return
+        }
         super.sendEvent(event)
     }
 }
@@ -592,11 +839,15 @@ final class QuotaWindow: NSWindow {
     let body = NSTextView()
     let title: String
     let send: (Message) -> Void
+    let keepWarm: Bool
     var shown = false
+    var everCentered = false
+    var idleTimer: Timer?
     var finish: () -> Void = { NSApp.terminate(nil) }
 
-    init(host: String, sender: @escaping (Message) -> Void = emit) {
+    init(host: String, keepWarm: Bool = false, sender: @escaping (Message) -> Void = emit) {
         send = sender
+        self.keepWarm = keepWarm
         title = ["codex": "Codex 额度", "claude": "Claude 额度", "gemini": "Gemini 额度"][host] ?? "模型额度"
         window = QuotaWindow(contentRect: CGRect(x: 0, y: 0, width: 420, height: 255),
                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -605,6 +856,9 @@ final class QuotaWindow: NSWindow {
         window.isReleasedWhenClosed = false
         window.title = title
         window.delegate = self
+        if keepWarm {
+            window.onDismiss = { [weak self] in self?.suspend() }
+        }
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -627,16 +881,35 @@ final class QuotaWindow: NSWindow {
         window.contentView = scroll
         body.frame.size.width = scroll.contentSize.width
     }
+
+    func suspend() {
+        guard shown else { return }
+        shown = false
+        window.orderOut(nil)
+        send(["type":"panel-hidden"])
+        idleTimer?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finish() }
+        }
+        t.tolerance = 10
+        idleTimer = t
+    }
+
     func receive(_ m: Message) {
-        if m["type"] as? String == "quit" { finish(); return }
+        if m["type"] as? String == "quit" { idleTimer?.invalidate(); idleTimer = nil; finish(); return }
         guard m["type"] as? String == "panel", let text = m["text"] as? String else { return }
+        idleTimer?.invalidate()
+        idleTimer = nil
         let titleText = m["title"] as? String ?? title
         window.title = String(titleText.prefix(120))
         let display = String(text.prefix(100_000))
         if body.string != display { body.string = display }
         if !shown {
             shown = true
-            window.center()
+            if !everCentered {
+                everCentered = true
+                window.center()
+            }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
         }
@@ -645,8 +918,16 @@ final class QuotaWindow: NSWindow {
             send(["type":"panel-shown","requestId":id.int64Value])
         }
     }
-    func windowWillClose(_ notification: Notification) { finish() }
-    func windowDidResignKey(_ notification: Notification) { if shown { finish() } }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if keepWarm { suspend(); return false }
+        return true
+    }
+    func windowWillClose(_ notification: Notification) { if !keepWarm { finish() } }
+    func windowDidResignKey(_ notification: Notification) {
+        if shown {
+            if keepWarm { suspend() } else { finish() }
+        }
+    }
 }
 
 func require(_ condition: @autoclosure () -> Bool, _ label: String) {
@@ -668,6 +949,8 @@ func selfTest() {
     let host = appKitBounds(quartz, primaryTop: screen.maxY)
     require(host.minY == 200 && host.minX == -1500 && visiblePart(host, screens:[screen,left]) == host, "left screen mapping")
     require(visiblePart(CGRect(x: 3000,y: 100,width: 200,height: 200), screens:[screen,left]) == nil, "offscreen")
+    let insetRect = avatarRect(host: host, size: 116, collapsed: false, fraction: CGPoint(x: 1, y: 0), rightInset: 14, bottomInset: 22)
+    require(insetRect.maxX == host.maxX - 14 && insetRect.minY == host.minY + 22 && host.contains(insetRect), "editor statusbar inset")
     for s in [CGFloat(64),116,200] {
         for f in [CGPoint(x: 1,y: 0),CGPoint.zero,CGPoint(x: 0,y: 1),CGPoint(x: 1,y: 1)] {
             let rect = avatarRect(host: host, size: s, collapsed: false, fraction: f)
@@ -782,9 +1065,12 @@ func selfTest() {
     subject = nil
     widget.follow()
     require(!widget.petPanel.isVisible && !widget.visible && !widget.bubblePanel.isVisible, "no host")
+
+    // Verify warm-standby Readout hides in place and re-opens identically without recreating its window
     var acknowledgments = [Message]()
-    let readout = Readout(host:"gemini", sender:{ acknowledgments.append($0) })
-    readout.finish = {}
+    var finishedCount = 0
+    let readout = Readout(host:"gemini", keepWarm:true, sender:{ acknowledgments.append($0) })
+    readout.finish = { finishedCount += 1 }
     readout.receive(["type":"panel","text":"设置 → 模型","requestId":1])
     let window = readout.window.windowNumber
     readout.receive(["type":"panel","title":"Gemini 额度","text":"模型额度已更新","requestId":2])
@@ -793,6 +1079,11 @@ func selfTest() {
         readout.receive(["type":"panel","text":"设置 → 模型","requestId":invalid])
     }
     require(acknowledgments.compactMap { ($0["requestId"] as? NSNumber)?.intValue } == [1,2], "visible panel acknowledges exact request IDs")
+    readout.suspend()
+    require(!readout.shown && !readout.window.isVisible && finishedCount == 0 && acknowledgments.last?["type"] as? String == "panel-hidden", "warm readout suspends without terminating")
+    readout.receive(["type":"panel","text":"再次秒开","requestId":3])
+    require(readout.shown && readout.window.isVisible && readout.window.windowNumber == window && (acknowledgments.last?["requestId"] as? NSNumber)?.intValue == 3, "warm readout reopens same native window")
+    readout.idleTimer?.invalidate()
     readout.window.orderOut(nil)
 }
 
@@ -809,21 +1100,25 @@ func selfTest() {
         return 0
     }
     guard let i = args.firstIndex(of:"--host"), i + 1 < args.count else { return 2 }
-    let host = args[i + 1], panelMode = args.contains("--panel")
-    guard ["codex","claude"].contains(host) || (host == "gemini" && panelMode) else { return 2 }
+    let host = args[i + 1], panelMode = args.contains("--panel"), keepWarm = args.contains("--keep-warm")
+    guard ["codex","claude","vscode"].contains(host) || (host == "gemini" && panelMode) else { return 2 }
     let widget: Companion? = panelMode ? nil : Companion(host:host)
-    let panel: Readout? = panelMode ? Readout(host:host) : nil
+    let panel: Readout? = panelMode ? Readout(host:host, keepWarm:keepWarm) : nil
     app.finishLaunching()
     widget?.start()
     DispatchQueue.global(qos:.userInitiated).async {
         while let line = readLine() {
             guard let m = message(line) else { continue }
-            DispatchQueue.main.async {
-                if let widget = widget { widget.receive(m) } else { panel?.receive(m) }
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated {
+                    if let widget = widget { widget.receive(m) } else { panel?.receive(m) }
+                }
             }
         }
-        DispatchQueue.main.async {
-            if widget != nil || panel?.shown != true { app.terminate(nil) }
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                if widget != nil || keepWarm || panel?.shown != true { app.terminate(nil) }
+            }
         }
     }
     app.run()

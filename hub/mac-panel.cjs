@@ -26,7 +26,7 @@ function run({source=process.stdin, sink=process.stdout, spawnPanel=spawn}={}) {
     rendering=undefined;
   }
   function request() {if (selected) output({op:'read',id:selected.id,seq:++seq});}
-  function close() {clearInterval(timer);answer('notShown');selected=null;if (child) {const p=child;child=null;p.kill();}}
+  function close() {clearInterval(timer);timer=undefined;answer('notShown');selected=null;if (child) {const p=child;child=null;p.kill();}}
   const input=createInterface({input:source});
   input.on('line', line=>{
     let m;
@@ -38,18 +38,20 @@ function run({source=process.stdin, sink=process.stdout, spawnPanel=spawn}={}) {
       selected=m;
       waiting.add(m.id);
       if (!child) {
-        const proc=spawnPanel(path.join(home,'mac-runtime','panel','JimiWidget'),['--host',m.host,'--panel'],{stdio:['pipe','pipe','inherit']});
+        const proc=spawnPanel(path.join(home,'mac-runtime','panel','JimiWidget'),['--host',m.host,'--panel','--keep-warm'],{stdio:['pipe','pipe','inherit']});
         child=proc;
         proc.stdin.on('error',()=>{});
         createInterface({input:proc.stdout}).on('line',line=>{
           let reply;
           try { reply=JSON.parse(line); } catch { return; }
-          if (child===proc && reply.type==='panel-shown' && rendering===selected?.id && reply.requestId===rendering) answer('shown');
+          if (child!==proc) return;
+          if (reply.type==='panel-shown' && rendering===selected?.id && reply.requestId===rendering) answer('shown');
+          else if (reply.type==='panel-hidden') { clearInterval(timer); timer=undefined; }
         });
         const done=()=>{if(child===proc){close();input.close();source.destroy();}};
         proc.once('exit',done);proc.once('error',done);
-        timer=setInterval(request,5000);
       }
+      if (!timer) timer=setInterval(request,5000);
       request();return;
     }
     if (!child || !child.stdin.writable || m.id!==selected?.id || m.seq!==seq) return;

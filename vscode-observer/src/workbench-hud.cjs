@@ -758,6 +758,13 @@ function stripMarkup(html) {
   return html.replace(re, '');
 }
 
+function isSignedMacAppBundle(appRoot) {
+  if (!appRoot) return false;
+  // .../Visual Studio Code.app/Contents/Resources/app -> Contents/_CodeSignature/CodeResources
+  const sig = path.resolve(appRoot, '..', '..', '_CodeSignature', 'CodeResources');
+  return fs.existsSync(sig);
+}
+
 function checkWorkbenchHud(appRoot) {
   const target = findWorkbenchTargets(appRoot);
   if (!target) return { supported: false, installed: false };
@@ -770,6 +777,7 @@ function checkWorkbenchHud(appRoot) {
     const product = JSON.parse(fs.readFileSync(target.productPath, 'utf8'));
     const expectedSum = computeVscodeChecksum(htmlBytes);
     const checksumAligned = !product.checksums || product.checksums[target.checksumKey] === expectedSum;
+    const signedMacBundle = isSignedMacAppBundle(appRoot);
     let writable = false;
     try {
       fs.accessSync(target.htmlPath, fs.constants.W_OK);
@@ -779,6 +787,7 @@ function checkWorkbenchHud(appRoot) {
     return {
       supported: true,
       writable,
+      signedMacBundle,
       installed: hudCurrent && htmlPatched && checksumAligned,
       hudCurrent,
       htmlPatched,
@@ -790,10 +799,11 @@ function checkWorkbenchHud(appRoot) {
   }
 }
 
-function installWorkbenchHud(appRoot) {
+function installWorkbenchHud(appRoot, { allowSignedMacBundle = false } = {}) {
   const status = checkWorkbenchHud(appRoot);
   if (!status.supported) return { ok: false, reason: 'unsupported' };
   if (status.installed) return { ok: true, changed: false, target: status.target };
+  if (status.signedMacBundle && !allowSignedMacBundle) return { ok: false, reason: 'signed-mac-bundle' };
   if (!status.writable) return { ok: false, reason: 'readonly' };
 
   const { target } = status;
