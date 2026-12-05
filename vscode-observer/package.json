@@ -2,14 +2,14 @@
   "name": "jimi-companion",
   "displayName": "基米 · 编程搭档",
   "description": "右键窗口里的角色，和 AI 聊聊你选中的代码。",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "publisher": "jimi-observer",
   "private": true,
   "engines": { "vscode": "^1.135.0" },
   "categories": ["Other"],
   "extensionKind": ["ui"],
   "main": "./src/extension.cjs",
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": ["*"],
   "capabilities": { "untrustedWorkspaces": { "supported": true } },
   "icon": "widget/codex.png",
   "contributes": {
@@ -43,7 +43,7 @@
   "scripts": {
     "test": "node --test tests/*.test.cjs",
     "vscode:prepublish": "node scripts/prepare.cjs",
-    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out jimi-companion.vsix"
+    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-star-activation --out jimi-companion.vsix"
   },
   "files": ["src/*.cjs", "webview/*.html", "characters/*/dialogue.js", "characters/*/frames/*.png", "native/widget/*.cs", "native/widget/*.ps1", "native/widget/*.xaml", "native/macos/*.swift", "native/assets/sounds/*.wav", "widget/characters.woff", "widget/*.png", "README.md", "NOTICES.md", "LICENSE", "LICENSES/*.txt"],
   "repository": {

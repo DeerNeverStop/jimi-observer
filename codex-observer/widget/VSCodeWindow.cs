@@ -16,6 +16,10 @@ namespace CodexObserver
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder exeName, ref int size);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetProp(IntPtr hwnd, string name, IntPtr value);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr hwnd, string name);
@@ -31,6 +35,37 @@ namespace CodexObserver
         public double StatusInsetDip { get; private set; }
         public VSCodeWindow(string executablePath) { executable = executablePath; StatusInsetDip = 22; }
 
+        private static string TryGetProcessPath(uint pid)
+        {
+            var handle = OpenProcess(0x1000, false, pid);
+            if (handle != IntPtr.Zero) {
+                try {
+                    var buf = new StringBuilder(1024);
+                    int len = buf.Capacity;
+                    if (QueryFullProcessImageName(handle, 0, buf, ref len) && len > 0) return buf.ToString(0, len);
+                } finally { CloseHandle(handle); }
+            }
+            try {
+                using (var process = Process.GetProcessById((int)pid))
+                    return process.MainModule.FileName;
+            } catch { return null; }
+        }
+
+        private static bool SameEditorFamily(string candidate, string reference)
+        {
+            if (string.IsNullOrEmpty(candidate) || string.IsNullOrEmpty(reference)) return false;
+            if (string.Equals(candidate, reference, StringComparison.OrdinalIgnoreCase)) return true;
+            try {
+                var aName = System.IO.Path.GetFileName(candidate);
+                var bName = System.IO.Path.GetFileName(reference);
+                if (!string.Equals(aName, bName, StringComparison.OrdinalIgnoreCase)) return false;
+                var aDir = System.IO.Path.GetDirectoryName(candidate) ?? "";
+                var bDir = System.IO.Path.GetDirectoryName(reference) ?? "";
+                return aDir.StartsWith(bDir, StringComparison.OrdinalIgnoreCase) ||
+                       bDir.StartsWith(aDir, StringComparison.OrdinalIgnoreCase);
+            } catch { return false; }
+        }
+
         private bool IsEditor(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
@@ -39,12 +74,7 @@ namespace CodexObserver
             if (name.ToString() != "Chrome_WidgetWin_1") return false;
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            try {
-                using (var process = Process.GetProcessById((int)pid))
-                    return string.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase);
-            } catch (System.ComponentModel.Win32Exception) { return false; }
-              catch (InvalidOperationException) { return false; }
-              catch (ArgumentException) { return false; }
+            return SameEditorFamily(TryGetProcessPath(pid), executable);
         }
 
         public void Probe(string marker, long generation)

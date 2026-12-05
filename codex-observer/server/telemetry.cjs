@@ -8,7 +8,8 @@ const CHUNK = 64 * 1024;
 const MAX_RECORD = 1024 * 1024;
 const TAIL_BYTES = 4 * 1024 * 1024;
 const RECENT_COUNT = 30;
-const ROLLOUT = /^rollout-.*?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i;
+const UUID_PART = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const ROLLOUT = new RegExp('^rollout-.*?(' + UUID_PART + ')(?:_(' + UUID_PART + '))*\\.jsonl$', 'i');
 
 function number(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
@@ -89,12 +90,20 @@ function fileIndex(root) {
       if (!match) continue;
       try {
         const stat = fs.statSync(file);
-        list.push({ id: match[1].toLowerCase(), file, stat });
+        list.push({ id: match[1].toLowerCase(), segmentId: match[2]?.toLowerCase() || null, file, stat });
       } catch { /* The client may be moving this thread to archived_sessions. */ }
     }
   }
   visit(root);
-  return list.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || a.id.localeCompare(b.id));
+  list.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (b.segmentId ? 1 : 0) - (a.segmentId ? 1 : 0) || b.file.localeCompare(a.file));
+  const seen = new Set();
+  const deduped = [];
+  for (const item of list) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    deduped.push(item);
+  }
+  return deduped;
 }
 
 function emptyState() {
@@ -190,6 +199,9 @@ function acceptRecord(state, raw, entry) {
       break;
     case 'context_compacted':
       state.used = null;
+      break;
+    case 'thread_settings_applied':
+      if (typeof p.thread_settings?.model === 'string') state.model = p.thread_settings.model.slice(0, 128);
       break;
   }
 }

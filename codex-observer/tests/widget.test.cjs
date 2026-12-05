@@ -1,8 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const childProcess = require('node:child_process');
+const { once } = require('node:events');
 const test = require('node:test');
-const {createWidgetSampler} = require('../server/widget.cjs');
+const {createWidgetSampler, ensureWidgetDaemon, widgetPipeName} = require('../server/widget.cjs');
 const {createQuotaRevivalTracker} = require('../server/quota-revival.js');
 
 const start = Date.parse('2026-01-01T00:00:00Z');
@@ -96,4 +101,38 @@ test('resuming the same chat preserves an observed quota reset, while switching 
     sample(intervening, start + 900);
     assert.equal(sample(fresh, start + 1500).announceRevival, false);
   }
+});
+
+test('ensureWidgetDaemon skips spawning when pipe is active and spawns detached daemon when absent', {skip: process.platform !== 'win32'}, async t => {
+  const prevHome = process.env.CODEX_HOME;
+  const prevNoWidget = process.env.CODEX_OBSERVER_NO_WIDGET;
+  t.after(() => {
+    if (prevHome == null) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+    if (prevNoWidget == null) delete process.env.CODEX_OBSERVER_NO_WIDGET; else process.env.CODEX_OBSERVER_NO_WIDGET = prevNoWidget;
+  });
+  process.env.CODEX_HOME = path.join(os.tmpdir(), 'codex-daemon-probe-' + process.pid + '-' + Date.now());
+  process.env.CODEX_OBSERVER_NO_WIDGET = '0';
+
+  const spawns = [];
+  t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    spawns.push({ cmd, args, opts });
+    return { on() {}, unref() {} };
+  });
+
+  const server = net.createServer(s => s.end());
+  await new Promise(resolve => server.listen(widgetPipeName(), resolve));
+  try {
+    ensureWidgetDaemon();
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(spawns.length, 0, 'must not spawn a daemon when named pipe is already listening');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+
+  ensureWidgetDaemon();
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].cmd, process.execPath);
+  assert.deepEqual(spawns[0].args, [path.resolve(__dirname, '..', 'server', 'widget.cjs'), '--daemon']);
+  assert.equal(spawns[0].opts.detached, true);
 });

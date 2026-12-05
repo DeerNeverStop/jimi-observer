@@ -10,8 +10,8 @@ const {once} = require('node:events');
 const {execFileSync,spawn} = require('node:child_process');
 const {setTimeout:delay} = require('node:timers/promises');
 const {createMacMarket,macCli} = require('../mac-install.cjs');
-const {isDesktopHost,quotaText,startMacWidget} = require('../server/macos.cjs');
-const {createWidgetSampler} = require('../server/widget.cjs');
+const {isDesktopHost,hasDesktopAppRunning,quotaText,startMacWidget} = require('../server/macos.cjs');
+const {createWidgetSampler,ensureWidgetDaemon} = require('../server/widget.cjs');
 
 test('Desk app ancestors qualify; launching its bundled CLI in a terminal does not', () => {
   const rows = {45:'32 /Applications/Codex.app/Contents/Resources/codex',32:'12 /Applications/Codex.app/Contents/MacOS/Codex'};
@@ -117,4 +117,40 @@ test('Dock installation pins Node in the managed source, can switch runtime, and
   const bin = path.join(home,'Applications','Codex.app','Contents','Resources','codex');
   fs.mkdirSync(path.dirname(bin),{recursive:true}); fs.writeFileSync(bin,'test',{mode:0o755});
   assert.deepEqual(macCli({PATH:''},home,path.join(home,'node')),[bin]);
+});
+
+test('macOS daemon probe checks desktop ancestry, skips occupied loopback port, and detects running Codex bundle', async t => {
+  const bundles = {'/Applications/Codex.app': {CFBundleIdentifier:'com.openai.codex', CFBundleExecutable:'Codex'},
+    '/Applications/ChatGPT.app': {CFBundleIdentifier:'com.openai.chat', CFBundleExecutable:'ChatGPT'}};
+  assert.equal(hasDesktopAppRunning(() => '/Applications/Codex.app/Contents/MacOS/Codex\n/bin/zsh\n', p => bundles[p]), true);
+  assert.equal(hasDesktopAppRunning(() => '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT\n', p => bundles[p]), false);
+
+  const childProcess = require('node:child_process');
+  const prevNoWidget = process.env.CODEX_OBSERVER_NO_WIDGET;
+  t.after(() => { if (prevNoWidget == null) delete process.env.CODEX_OBSERVER_NO_WIDGET; else process.env.CODEX_OBSERVER_NO_WIDGET = prevNoWidget; });
+  process.env.CODEX_OBSERVER_NO_WIDGET = '0';
+
+  const spawns = [];
+  t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    spawns.push({cmd, args, opts});
+    return {on() {}, unref() {}};
+  });
+
+  const server = net.createServer(s => s.destroy());
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = {host: '127.0.0.1', port: server.address().port};
+  try {
+    ensureWidgetDaemon({platform: 'darwin', desktop: () => false, address});
+    ensureWidgetDaemon({platform: 'darwin', desktop: () => true, address});
+    await delay(50);
+    assert.equal(spawns.length, 0);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+
+  ensureWidgetDaemon({platform: 'darwin', desktop: () => true, address});
+  await delay(60);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].opts.detached, true);
 });

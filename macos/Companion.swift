@@ -309,10 +309,50 @@ struct Sprite {
     }
 }
 
+struct EditorModelOption: Equatable {
+    var key: String
+    var label: String
+    var detail: String
+    var active: Bool
+}
+
+struct EditorModelGroup: Equatable {
+    var id: String
+    var label: String
+    var active: Bool
+    var models: [EditorModelOption]
+}
+
 struct EditorMenuModel {
     var model = "由 VS Code 决定"
     var quota = "选定模型后显示"
     var quotaAction = false
+    var modelGroups = [EditorModelGroup]()
+}
+
+func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
+    guard let rows = raw as? [[String: Any]] else { return nil }
+    var groups = [EditorModelGroup]()
+    for g in rows.prefix(8) {
+        guard let label = (g["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !label.isEmpty,
+              let items = g["models"] as? [[String: Any]] else { continue }
+        let gid = String(((g["id"] as? String) ?? label).prefix(64))
+        var options = [EditorModelOption]()
+        for m in items.prefix(48) {
+            guard let key = m["key"] as? String, !key.isEmpty, key.count <= 512,
+                  let mLabel = (m["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !mLabel.isEmpty else { continue }
+            let detail = String(((m["detail"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            let mActive = (m["active"] as? Bool) ?? false
+            options.append(EditorModelOption(key: key, label: String(mLabel.prefix(120)), detail: detail, active: mActive))
+        }
+        if !options.isEmpty {
+            let gActive = ((g["active"] as? Bool) ?? false) || options.contains(where: { $0.active })
+            groups.append(EditorModelGroup(id: gid, label: String(label.prefix(64)), active: gActive, models: options))
+        }
+    }
+    return groups
 }
 
 @MainActor final class Companion: NSObject {
@@ -345,6 +385,7 @@ struct EditorMenuModel {
     var editorMenu: EditorMenuModel?
     weak var liveModelItem: NSMenuItem?
     weak var liveQuotaItem: NSMenuItem?
+    weak var liveSwitchItem: NSMenuItem?
     let clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var testWindow: (() -> (CGRect, UInt32)?)?
 
@@ -672,6 +713,38 @@ struct EditorMenuModel {
         send(["type":"tap","combo":combo,"source":"pet"])
     }
 
+    func buildModelGroupsSubmenu(_ groups: [EditorModelGroup]) -> NSMenu? {
+        guard !groups.isEmpty else { return nil }
+        let sub = NSMenu(title: "切换模型")
+        sub.autoenablesItems = false
+        for group in groups {
+            let pItem = NSMenuItem(title: group.label, action: nil, keyEquivalent: "")
+            pItem.isEnabled = true
+            pItem.state = group.active ? .on : .off
+            let mMenu = NSMenu(title: group.label)
+            mMenu.autoenablesItems = false
+            for entry in group.models {
+                let title = entry.detail.isEmpty || entry.detail.caseInsensitiveCompare(entry.label) == .orderedSame
+                    ? entry.label : "\(entry.label) (\(entry.detail))"
+                let mItem = NSMenuItem(title: title, action: #selector(onSelectModelChoice(_:)), keyEquivalent: "")
+                mItem.target = self
+                mItem.isEnabled = true
+                mItem.state = entry.active ? .on : .off
+                mItem.representedObject = entry.key
+                mMenu.addItem(mItem)
+            }
+            pItem.submenu = mMenu
+            sub.addItem(pItem)
+        }
+        sub.addItem(.separator())
+        let more = NSMenuItem(title: "打开完整选择器…", action: #selector(onMenuChoice(_:)), keyEquivalent: "")
+        more.target = self
+        more.isEnabled = true
+        more.representedObject = "pickModel"
+        sub.addItem(more)
+        return sub
+    }
+
     func syncLiveMenuItems() {
         guard let info = editorMenu else { return }
         let modelStr = info.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -681,11 +754,29 @@ struct EditorMenuModel {
         liveQuotaItem?.title = "额度 · " + qText.replacingOccurrences(of: "\n", with: " · ")
         liveQuotaItem?.isEnabled = info.quotaAction
         liveQuotaItem?.action = info.quotaAction ? #selector(onMenuChoice(_:)) : nil
+        if let switchItem = liveSwitchItem {
+            if let sub = buildModelGroupsSubmenu(info.modelGroups) {
+                switchItem.submenu = sub
+                switchItem.action = nil
+                switchItem.representedObject = nil
+            } else {
+                switchItem.submenu = nil
+                switchItem.target = self
+                switchItem.action = #selector(onMenuChoice(_:))
+                switchItem.representedObject = "pickModel"
+            }
+        }
     }
 
     @objc func onMenuChoice(_ sender: NSMenuItem) {
         if let action = sender.representedObject as? String {
             send(["type":"menuAction","action":action])
+        }
+    }
+
+    @objc func onSelectModelChoice(_ sender: NSMenuItem) {
+        if let key = sender.representedObject as? String, !key.isEmpty {
+            send(["type":"menuAction","action":"selectModel","key":key])
         }
     }
 
@@ -703,7 +794,6 @@ struct EditorMenuModel {
         qItem.representedObject = "quotaDetails"
         liveModelItem = mItem
         liveQuotaItem = qItem
-        syncLiveMenuItems()
         menu.addItem(mItem)
         menu.addItem(qItem)
         menu.addItem(.separator())
@@ -712,12 +802,15 @@ struct EditorMenuModel {
             item.target = self
             item.isEnabled = true
             item.representedObject = action
+            if action == "pickModel" { liveSwitchItem = item }
             menu.addItem(item)
         }
+        syncLiveMenuItems()
         let local = petPanel.convertPoint(fromScreen: NSEvent.mouseLocation)
         menu.popUp(positioning: nil, at: local, in: pet)
         liveModelItem = nil
         liveQuotaItem = nil
+        liveSwitchItem = nil
     }
 
     func quota() {
@@ -745,6 +838,9 @@ struct EditorMenuModel {
         if let m = dict["model"] as? String { next.model = String(m.prefix(300)) }
         if let q = dict["quota"] as? String { next.quota = String(q.prefix(300)) }
         if let act = dict["quotaAction"] as? Bool { next.quotaAction = act }
+        if let parsedGroups = parseEditorModelGroups(dict["modelGroups"]) {
+            next.modelGroups = parsedGroups
+        }
         editorMenu = next
         syncLiveMenuItems()
     }
@@ -1085,6 +1181,35 @@ func selfTest() {
     require(readout.shown && readout.window.isVisible && readout.window.windowNumber == window && (acknowledgments.last?["requestId"] as? NSNumber)?.intValue == 3, "warm readout reopens same native window")
     readout.idleTimer?.invalidate()
     readout.window.orderOut(nil)
+
+    // Verify VS Code two-level cascading modelGroups menu and selectModel action
+    var editorEvents = [Message]()
+    let editorCompanion = Companion(host: "vscode", sender: { editorEvents.append($0) })
+    defer { editorCompanion.stop() }
+    editorCompanion.receive([
+        "type": "menu",
+        "model": "GPT-6.2-Astra",
+        "quota": "每周剩余 70%",
+        "quotaAction": false,
+        "modelGroups": [[
+            "id": "chatgpt",
+            "label": "ChatGPT",
+            "active": true,
+            "models": [[
+                "key": "codex/gpt-6.2-astra",
+                "label": "GPT-6.2-Astra",
+                "detail": "gpt-6.2-astra",
+                "active": true
+            ]]
+        ]]
+    ])
+    editorCompanion.receive(["type": "menu", "quota": "每周剩余 69%"])
+    require(editorCompanion.editorMenu?.modelGroups.count == 1, "partial menu update preserves modelGroups")
+    let sub = editorCompanion.buildModelGroupsSubmenu(editorCompanion.editorMenu?.modelGroups ?? [])
+    let modelMenuItem = sub?.items.first?.submenu?.items.first
+    require(modelMenuItem != nil && sub?.items.first?.state == .on && modelMenuItem?.state == .on, "cascading NSMenu built with active state")
+    if let item = modelMenuItem { editorCompanion.onSelectModelChoice(item) }
+    require(editorEvents.last?["action"] as? String == "selectModel" && editorEvents.last?["key"] as? String == "codex/gpt-6.2-astra", "selectModel emitted")
 }
 
 @MainActor func main() -> Int32 {

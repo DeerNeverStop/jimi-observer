@@ -27,7 +27,7 @@ function launchHost(context) {
   });
 }
 
-function createDomFloating(vscode, context, {onPresentation, onAction}) {
+function createDomFloating(vscode, context, {onPresentation, onAction, onSelectModel}) {
   const {
     checkWorkbenchHud,
     installWorkbenchHud,
@@ -61,6 +61,7 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
   let bridge = null, port = 0, anchorId = null;
   let visible = false, disposed = false, generation = 0;
   let role = 'codex', model = '', quota = '选定模型后显示', quotaAction = false;
+  let modelGroups = [];
   let hudVisible = false, lastAnchor, lastFloating;
   const sentRoles = new Set();
 
@@ -96,6 +97,7 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
       model,
       quota,
       quotaAction,
+      modelGroups,
       prefs: readSharedPrefs()
     });
   }
@@ -118,7 +120,9 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
         hudVisible = event.visible;
         present();
       } else if (visible && role && event.generation === generation) {
-        if (['menuOpened', 'askSelection', 'pickModel', 'hide'].includes(event.type) ||
+        if (event.type === 'selectModel' && typeof event.key === 'string' && event.key.length <= 512) {
+          onSelectModel?.(event.key);
+        } else if (['menuOpened', 'askSelection', 'pickModel', 'hide'].includes(event.type) ||
             (event.type === 'quotaDetails' && quotaAction)) {
           onAction(event.type);
         }
@@ -162,6 +166,13 @@ function createDomFloating(vscode, context, {onPresentation, onAction}) {
       quota = String(text).slice(0, 300);
       quotaAction = actionable;
       pushState();
+    },
+    setModelGroups(groups) {
+      if (disposed || !Array.isArray(groups)) return;
+      modelGroups = groups;
+      if (bridge && bridge.isConnected()) {
+        bridge.send({ type: 'modelGroups', groups: modelGroups });
+      }
     },
     refreshAnchor() {
       pushState();
@@ -240,6 +251,7 @@ function createMacAppKitFloating(vscode, context, options = {}) {
   const {
     onPresentation,
     onAction,
+    onSelectModel,
     resolveBinary = () => ensureMacWidgetBinary(context.extensionPath),
     spawnWidget = bin => spawn(bin, ['--host', 'vscode'], {cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'ignore']})
   } = options;
@@ -249,6 +261,7 @@ function createMacAppKitFloating(vscode, context, options = {}) {
   let child = null, reader = null, compiling = false;
   let visible = false, disposed = false, focused = vscode.window.state.focused;
   let role = 'codex', model = '', quota = '选定模型后显示', quotaAction = false;
+  let modelGroups = [];
   let widgetReady = false, widgetShown = false, lastFloating, configuredRole = '';
   let dialogue = null;
 
@@ -327,10 +340,10 @@ function createMacAppKitFloating(vscode, context, options = {}) {
         bubbleScale: prefs.bubbleScale,
         frames: frameFiles(role),
         sounds: forceConfig ? soundFiles() : undefined,
-        menu: {model, quota, quotaAction}
+        menu: {model, quota, quotaAction, ...(modelGroups.length ? {modelGroups} : {})}
       });
     } else if (forceConfig) {
-      send({type: 'configure', rightInset: 14, bottomInset: statusInset(), menu: {model, quota, quotaAction}});
+      send({type: 'configure', rightInset: 14, bottomInset: statusInset(), menu: {model, quota, quotaAction, ...(modelGroups.length ? {modelGroups} : {})}});
     }
     send({type: 'state', enabled: eligible, pose: 'idle', menu: {model, quota, quotaAction}});
   }
@@ -402,7 +415,9 @@ function createMacAppKitFloating(vscode, context, options = {}) {
           onAction('menuOpened');
         } else if (ev.type === 'menuAction' && visible && focused && role) {
           const act = ev.action;
-          if (['askSelection', 'pickModel', 'hide'].includes(act) || (act === 'quotaDetails' && quotaAction)) {
+          if (act === 'selectModel' && typeof ev.key === 'string' && ev.key.length <= 512) {
+            onSelectModel?.(ev.key);
+          } else if (['askSelection', 'pickModel', 'hide'].includes(act) || (act === 'quotaDetails' && quotaAction)) {
             onAction(act);
           }
         }
@@ -468,6 +483,13 @@ function createMacAppKitFloating(vscode, context, options = {}) {
       quotaAction = actionable;
       if (child && widgetReady) {
         send({type: 'menu', model, quota, quotaAction});
+      }
+    },
+    setModelGroups(groups) {
+      if (disposed || !Array.isArray(groups)) return;
+      modelGroups = groups;
+      if (child && widgetReady) {
+        send({type: 'menu', model, quota, quotaAction, modelGroups});
       }
     },
     refreshAnchor() {
@@ -536,8 +558,8 @@ function createFloating(vscode, context, options = {}) {
   function failed(host) {
     if (session !== host) return;
     stop();
-    if (!disposed && visible && focused && role && attempts < 2) {
-      retry = setTimeout(start, 2500);
+    if (!disposed && visible && focused && role && attempts < 5) {
+      retry = setTimeout(start, 2000);
       retry.unref();
     }
   }
@@ -657,6 +679,7 @@ function createFloating(vscode, context, options = {}) {
       quotaAction = actionable;
       state();
     },
+    setModelGroups() {},
     refreshAnchor() {
       if (!session) { attempts = 0; start(); }
       else if (!session.bound) probe();

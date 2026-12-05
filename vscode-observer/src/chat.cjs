@@ -1,14 +1,18 @@
 'use strict';
 
 const {conversationHtml} = require('./conversation-view.cjs');
+const {PROVIDER_DEFS, providerForModel, discoverLocalCliModels} = require('./local-models.cjs');
 
 function personaForModel(model) {
+  if (model?.isLocalCli && ['codex', 'claude', 'gemini'].includes(model.persona)) {
+    return model.persona;
+  }
   const fields = [model?.family, model?.id, model?.name].filter(Boolean);
   if (fields.some(field => /(?:^|[^a-z0-9])(?:auto|router)(?:$|[^a-z0-9])/i.test(field))) return null;
   for (const field of fields) {
-    if (/(?:^|[^a-z0-9])claude(?=$|[^a-z])/i.test(field)) return 'claude';
+    if (/(?:^|[^a-z0-9])(?:claude|anthropic|opus|sonnet|haiku|fable)(?=$|[^a-z])/i.test(field)) return 'claude';
     if (/(?:^|[^a-z0-9])gemini(?=$|[^a-z])/i.test(field)) return 'gemini';
-    if (/(?:^|[^a-z0-9])(?:codex|(?:chat)?gpt|o[134])(?=$|[^a-z])/i.test(field)) return 'codex';
+    if (/(?:^|[^a-z0-9])(?:codex|(?:chat)?gpt|openai|o[134]|astra|sol)(?=$|[^a-z])/i.test(field)) return 'codex';
   }
   return null;
 }
@@ -20,24 +24,119 @@ function selectionQuestion(selections) {
 }
 
 function sameModel(model, saved) {
+  if (!model || !saved) return false;
   return model.id === saved.id && model.vendor === saved.vendor && model.family === saved.family &&
     model.version === saved.version && (model.name || model.id) === saved.name;
 }
 
-function openConversation(vscode, model, initialQuestion, panels) {
+function vendorDisplayLabel(model) {
+  if (!model) return '';
+  if (model.providerLabel) return model.providerLabel;
+  if (model.vendor === 'codex-cli') return 'ChatGPT';
+  if (model.vendor === 'claude-cli') return 'Claude';
+  if (model.vendor === 'gemini-cli') return 'Gemini';
+  if (model.vendor === 'copilot') return 'Copilot';
+  return model.vendor || '';
+}
+
+function buildCatalogEntries(models) {
+  const counts = new Map();
+  const indexes = new Map();
+  const raw = models.map(model => {
+    const baseKey = JSON.stringify([model.vendor, model.id, model.family, model.version, model.name || model.id]);
+    counts.set(baseKey, (counts.get(baseKey) || 0) + 1);
+    return {baseKey, model};
+  });
+  return raw.map(({baseKey, model}) => {
+    const peers = counts.get(baseKey);
+    const index = (indexes.get(baseKey) || 0) + 1;
+    indexes.set(baseKey, index);
+    const selectionKey = peers > 1 ? `${baseKey}#${index}` : baseKey;
+    const vendorTag = vendorDisplayLabel(model);
+    const detail = [
+      model.id !== (model.name || model.id) ? model.id : '',
+      model.family && model.family !== model.id ? model.family : '',
+      model.version && model.version !== model.id && model.version !== 'cli' ? model.version : '',
+      peers > 1 ? '同名项 ' + index + '/' + peers : ''
+    ].filter(Boolean).join(' · ');
+    return {
+      key: selectionKey,
+      baseKey,
+      index,
+      peers,
+      group: providerForModel(model),
+      label: model.name || model.id,
+      vendorTag,
+      description: model.isLocalCli ? `${vendorTag} · 本地直连` : model.vendor,
+      detail: detail || model.id,
+      model
+    };
+  });
+}
+
+function groupCatalogEntries(entries, activeModel) {
+  const buckets = new Map(PROVIDER_DEFS.map(def => [def.id, []]));
+  for (const entry of entries) {
+    const gid = buckets.has(entry.group) ? entry.group : 'other';
+    buckets.get(gid).push(entry);
+  }
+  const groups = [];
+  for (const def of PROVIDER_DEFS) {
+    const list = buckets.get(def.id) || [];
+    if (!list.length) continue;
+    const mapped = list.map(entry => ({
+      key: entry.key,
+      id: entry.model.id,
+      label: entry.label,
+      vendor: entry.vendorTag,
+      detail: entry.detail,
+      active: Boolean(activeModel && sameModel(entry.model, activeModel))
+    }));
+    groups.push({
+      id: def.id,
+      label: def.label,
+      badge: def.badge,
+      persona: def.persona,
+      active: mapped.some(m => m.active),
+      models: mapped
+    });
+  }
+  return groups;
+}
+
+function openConversation(vscode, initialModel, initialQuestion, panels, hooks = {}) {
   const panel = vscode.window.createWebviewPanel('jimi.selectionChat', '帮我看看 · 基米', vscode.ViewColumn.Beside,
     {enableScripts: true, localResourceRoots: []});
   panels.add(panel);
   const messages = [];
-  const providerLabel = [model.name || model.id, model.vendor].filter(Boolean).join(' · ');
+  let model = initialModel;
   let active, closed = false, error = '', refreshTimer;
+  let cachedGroups = [];
+
+  function providerLabel() {
+    return [model.name || model.id, vendorDisplayLabel(model)].filter(Boolean).join(' · ');
+  }
+
+  async function refreshGroups() {
+    if (!hooks.getGroupsForModel) return;
+    try {
+      cachedGroups = await hooks.getGroupsForModel(model);
+      publish();
+    } catch {}
+  }
 
   function publish() {
     clearTimeout(refreshTimer);
     refreshTimer = undefined;
     if (closed) return;
-    const state = {type: 'state', model: providerLabel, busy: !!active, error,
-      messages: messages.map(({role, text, notSent}) => notSent ? {role, text, notSent} : {role, text})};
+    const state = {
+      type: 'state',
+      model: providerLabel(),
+      groups: cachedGroups,
+      busy: !!active,
+      error,
+      messages: messages.map(({role, text, notSent}) => notSent ? {role, text, notSent} : {role, text})
+    };
     Promise.resolve(panel.webview.postMessage(state)).catch(() => {});
   }
 
@@ -51,8 +150,22 @@ function openConversation(vscode, model, initialQuestion, panels) {
     publish();
   }
 
+  async function switchPanelModel(selectionKey) {
+    if (closed || !hooks.resolveByKey) return;
+    const picked = await hooks.resolveByKey(selectionKey, true);
+    if (!picked || closed) return;
+    if (model !== picked) {
+      model = picked;
+      // Different models have distinct tokenizers and context limits; recompute on next turn.
+      for (const msg of messages) delete msg.tokens;
+    }
+    await refreshGroups();
+    publish();
+  }
+
   async function send(text) {
     if (closed || active || typeof text !== 'string' || !text.trim()) return;
+    const turnModel = model;
     const user = {role: 'user', text};
     const run = {cancel: new vscode.CancellationTokenSource()};
     active = run;
@@ -67,24 +180,27 @@ function openConversation(vscode, model, initialQuestion, panels) {
         // Keep the original selection as the anchor. A rejected later question
         // remains visible but cannot consume the budget of a corrected retry.
         if (message.notSent && message !== messages[0]) continue;
-        const piece = message.role === 'user' ? vscode.LanguageModelChatMessage.User(message.text) :
-          vscode.LanguageModelChatMessage.Assistant(message.text);
+        const piece = turnModel.isLocalCli
+          ? {role: message.role, text: message.text}
+          : (message.role === 'user'
+            ? vscode.LanguageModelChatMessage.User(message.text)
+            : vscode.LanguageModelChatMessage.Assistant(message.text));
         // The catalogue's limit and tokenizer belong to this exact model. Never
         // silently cut a selection or drop earlier successful conversation turns.
         if (message.tokens === undefined) {
-          const count = await model.countTokens(piece, token);
+          const count = await turnModel.countTokens(piece, token);
           if (active !== run) return;
           message.tokens = count;
         }
         total += message.tokens;
-        if (total > model.maxInputTokens) {
+        if (total > turnModel.maxInputTokens) {
           user.notSent = true;
-          throw new Error('本次提问和对话记录超过 ' + (model.name || model.id) + ' 的输入上限（' +
-            model.maxInputTokens + ' tokens）。请缩小选区，或新开一个较短的对话。');
+          throw new Error('本次提问和对话记录超过 ' + (turnModel.name || turnModel.id) + ' 的输入上限（' +
+            turnModel.maxInputTokens + ' tokens）。请缩小选区，或新开一个较短的对话。');
         }
         request.push(piece);
       }
-      const response = await model.sendRequest(request, {}, token);
+      const response = await turnModel.sendRequest(request, {}, token);
       if (active !== run) return;
       for await (const chunk of response.text) {
         if (active !== run) break;
@@ -106,10 +222,17 @@ function openConversation(vscode, model, initialQuestion, panels) {
     }
   }
 
+  panel.refreshModelGroups = refreshGroups;
   const listener = panel.webview.onDidReceiveMessage(message => {
-    if (message?.type === 'ready') publish();
+    if (message?.type === 'ready') {
+      publish();
+      void refreshGroups();
+    }
     if (message?.type === 'stop') stop();
     if (message?.type === 'send') void send(message.text);
+    if (message?.type === 'selectModel' && typeof message.key === 'string') {
+      void switchPanelModel(message.key);
+    }
   });
   panel.onDidDispose(() => {
     closed = true;
@@ -119,15 +242,46 @@ function openConversation(vscode, model, initialQuestion, panels) {
     stop();
   });
   panel.webview.html = conversationHtml(vscode, panel.webview);
+  void refreshGroups();
   return send(initialQuestion);
 }
 
-function createChat(vscode, {onModel = () => {}, getRememberedModelId = () => null} = {}) {
+function createChat(vscode, {
+  onModel = () => {},
+  getRememberedModelId = () => null,
+  localProviders = false,
+  twoStepPicker = false,
+  extensionPath = '',
+  discoverLocal = discoverLocalCliModels
+} = {}) {
   const panels = new Set();
   const openings = new Map();
   let nextOpening = Promise.resolve();
   let selected = null, needsChoice = false, disposed = false;
   let selectedHandle, selectedPeers = 0, catalogRevision = 0, selectedRevision = 0;
+
+  async function listAllModels() {
+    let lmModels = [];
+    try {
+      lmModels = (await vscode.lm.selectChatModels()) || [];
+    } catch {
+      lmModels = [];
+    }
+    if (!localProviders) return lmModels;
+    let localModels = [];
+    try {
+      localModels = discoverLocal({extensionPath}) || [];
+    } catch {
+      localModels = [];
+    }
+    return [...localModels, ...lmModels];
+  }
+
+  function syncOpenPanels() {
+    for (const panel of panels) {
+      panel.refreshModelGroups?.();
+    }
+  }
 
   function remember(model, peers = 1, revision = catalogRevision) {
     if (disposed) return;
@@ -136,34 +290,29 @@ function createChat(vscode, {onModel = () => {}, getRememberedModelId = () => nu
     selectedHandle = model;
     selectedPeers = model ? peers : 0;
     selectedRevision = revision;
-    selected = model ? Object.freeze({id: model.id, name: model.name || model.id, vendor: model.vendor,
-      family: model.family, version: model.version, persona: personaForModel(model)}) : null;
+    selected = model ? Object.freeze({
+      id: model.id,
+      name: model.name || model.id,
+      vendor: model.vendor,
+      family: model.family,
+      version: model.version,
+      persona: personaForModel(model),
+      providerGroup: providerForModel(model)
+    }) : null;
     onModel(selected);
+    syncOpenPanels();
   }
 
-  async function choose(models, allowFollow) {
-    if (disposed) return;
-    if (!models.length) {
-      await vscode.window.showInformationMessage('没有可用的语言模型。请先在 VS Code 中配置或登录模型提供商。');
-      return;
-    }
-    // Even when account/group metadata is private, each item carries the exact
-    // API handle the user chose. Number identical rows within this catalog only.
-    const counts = new Map();
-    const indexes = new Map();
+  async function chooseFlat(models, allowFollow) {
     const offeredRevision = catalogRevision;
-    const entries = models.map(model => {
-      const key = JSON.stringify([model.vendor, model.id, model.family, model.version, model.name || model.id]);
-      counts.set(key, (counts.get(key) || 0) + 1);
-      return {key, model};
-    });
-    const items = entries.map(({key, model}) => {
-      const peers = counts.get(key), index = (indexes.get(key) || 0) + 1;
-      indexes.set(key, index);
-      const detail = [model.id, model.family === model.id ? '' : model.family, model.version,
-        peers > 1 ? '同名项 ' + index + '/' + peers : ''].filter(Boolean).join(' · ');
-      return {label: model.name || model.id, description: model.vendor, detail, model, peers};
-    });
+    const entries = buildCatalogEntries(models);
+    const items = entries.map(entry => ({
+      label: entry.label,
+      description: entry.description,
+      detail: entry.detail,
+      model: entry.model,
+      peers: entry.peers
+    }));
     const follow = {label: '沿用 VS Code 记住的模型'};
     if (allowFollow) items.push(follow);
     const choice = await vscode.window.showQuickPick(items, {
@@ -175,6 +324,74 @@ function createChat(vscode, {onModel = () => {}, getRememberedModelId = () => nu
     return choice.model;
   }
 
+  async function chooseTwoStep(models, allowFollow) {
+    const offeredRevision = catalogRevision;
+    const entries = buildCatalogEntries(models);
+    const groups = groupCatalogEntries(entries, selected);
+    if (groups.length <= 1 && !allowFollow) {
+      return chooseFlat(models, allowFollow);
+    }
+
+    while (!disposed) {
+      const groupItems = groups.map(group => {
+        const preview = group.models.slice(0, 3).map(m => m.label).join(' / ');
+        const current = group.models.find(m => m.active);
+        return {
+          label: group.label,
+          description: current ? `当前：${current.label}` : `${group.badge} · ${group.models.length} 个模型`,
+          detail: preview,
+          groupId: group.id
+        };
+      });
+      const follow = {label: '沿用 VS Code 记住的模型', description: '跟随编辑器默认面板'};
+      if (allowFollow) groupItems.push(follow);
+
+      const pickedGroup = await vscode.window.showQuickPick(groupItems, {
+        title: '切换模型 · 先选择模型系列（ChatGPT / Claude / Gemini）',
+        placeHolder: '选择提供商系列后选择具体模型',
+        matchOnDescription: true,
+        matchOnDetail: true
+      });
+      if (!pickedGroup || disposed) return;
+      if (pickedGroup === follow) { remember(null); return; }
+
+      const groupEntries = entries.filter(e => e.group === pickedGroup.groupId);
+      const backItem = {label: '$(arrow-left) 返回上一级', description: '重新选择 ChatGPT / Claude / Gemini'};
+      const modelItems = [
+        ...groupEntries.map(entry => {
+          const isCurrent = Boolean(selected && sameModel(entry.model, selected));
+          return {
+            label: (isCurrent ? '$(check) ' : '') + entry.label,
+            description: entry.description,
+            detail: entry.detail,
+            entry
+          };
+        }),
+        backItem
+      ];
+
+      const pickedModel = await vscode.window.showQuickPick(modelItems, {
+        title: `选择 ${pickedGroup.label} 模型`,
+        placeHolder: `在 ${pickedGroup.label} 中选择要使用的具体模型`,
+        matchOnDescription: true,
+        matchOnDetail: true
+      });
+      if (!pickedModel || disposed) return;
+      if (pickedModel === backItem) continue;
+      remember(pickedModel.entry.model, pickedModel.entry.peers, offeredRevision);
+      return pickedModel.entry.model;
+    }
+  }
+
+  async function choose(models, allowFollow) {
+    if (disposed) return;
+    if (!models.length) {
+      await vscode.window.showInformationMessage('没有可用的语言模型。请先在 VS Code 中配置或登录模型提供商。');
+      return;
+    }
+    return twoStepPicker ? chooseTwoStep(models, allowFollow) : chooseFlat(models, allowFollow);
+  }
+
   function resolveSelection(models) {
     const matches = models.filter(model => sameModel(model, selected));
     if (matches.includes(selectedHandle)) return selectedHandle;
@@ -182,14 +399,15 @@ function createChat(vscode, {onModel = () => {}, getRememberedModelId = () => nu
     // A fresh API wrapper may be returned by every enumeration. Keep an explicit
     // duplicate's original live handle only while its catalogue remains unchanged.
     if (selectedRevision === catalogRevision && selectedPeers > 1 && matches.length === selectedPeers) return selectedHandle;
+    if (selected?.vendor?.endsWith('-cli') && matches.length >= 1) return matches[0];
   }
 
   const changes = vscode.lm.onDidChangeChatModels(async () => {
     const revision = ++catalogRevision;
     const previous = selected;
-    if (!previous) return;
+    if (!previous) { syncOpenPanels(); return; }
     try {
-      const models = await vscode.lm.selectChatModels();
+      const models = await listAllModels();
       if (disposed || selected !== previous || revision !== catalogRevision) return;
       const handle = resolveSelection(models);
       if (handle) {
@@ -200,24 +418,70 @@ function createChat(vscode, {onModel = () => {}, getRememberedModelId = () => nu
     } catch { /* A transient catalogue failure is checked again when the user asks. */ }
   });
 
+  async function getGroupsForModel(activeModel = selected) {
+    if (disposed) return [];
+    const models = await listAllModels();
+    if (disposed) return [];
+    return groupCatalogEntries(buildCatalogEntries(models), activeModel);
+  }
+
+  async function selectModelByKey(selectionKey, updateGlobal = true) {
+    if (disposed || typeof selectionKey !== 'string') return undefined;
+    if (selectionKey === '__follow_native__') {
+      if (updateGlobal) remember(null);
+      return null;
+    }
+    const offeredRevision = catalogRevision;
+    const models = await listAllModels();
+    if (disposed) return undefined;
+    const entries = buildCatalogEntries(models);
+    const hit = entries.find(e => e.key === selectionKey) ||
+      entries.find(e => `${e.model.vendor}/${e.model.id}` === selectionKey) ||
+      entries.find(e => e.model.id === selectionKey);
+    if (!hit) return undefined;
+    if (updateGlobal) remember(hit.model, hit.peers, offeredRevision);
+    return hit.model;
+  }
+
+  async function restoreSavedModel(savedSpec) {
+    if (disposed || !savedSpec || typeof savedSpec !== 'object') return false;
+    const offeredRevision = catalogRevision;
+    const models = await listAllModels();
+    if (disposed) return false;
+    const entries = buildCatalogEntries(models);
+    const hit = entries.find(e => sameModel(e.model, savedSpec)) ||
+      entries.find(e => e.model.vendor === savedSpec.vendor && e.model.id === savedSpec.id);
+    if (!hit) return false;
+    remember(hit.model, hit.peers, offeredRevision);
+    return true;
+  }
+
   async function launch(question) {
     if (disposed) return;
-    const models = await vscode.lm.selectChatModels();
+    const models = await listAllModels();
     if (disposed) return;
     const saved = selected, nativeId = getRememberedModelId();
     // A fully qualified ID belongs to the named provider. A different vendor
     // may expose the same string as its public model ID.
     const matches = models.filter(model => !needsChoice && nativeId && (nativeId.includes('/') ?
-        model.vendor + '/' + model.id === nativeId : model.id === nativeId));
+      model.vendor + '/' + model.id === nativeId : model.id === nativeId));
     const matched = saved ? resolveSelection(models) : matches.length === 1 ? matches[0] : undefined;
     const model = matched || await choose(models, false);
     if (!model || disposed) return;
-    return {answer: openConversation(vscode, model, question, panels)};
+    const answer = openConversation(vscode, model, question, panels, {
+      getGroupsForModel,
+      resolveByKey: (key, syncGlobal) => selectModelByKey(key, syncGlobal)
+    });
+    return {answer};
   }
 
   return {
-    async pickModel() { await choose(await vscode.lm.selectChatModels(), true); return selected; },
-    getModel: () => selected, followNative: () => remember(null),
+    async pickModel() { await choose(await listAllModels(), true); return selected; },
+    getModel: () => selected,
+    followNative: () => remember(null),
+    getModelGroups: () => getGroupsForModel(selected),
+    selectModelByKey: key => selectModelByKey(key, true),
+    restoreSavedModel,
     ask(snapshot) {
       if (disposed || !snapshot?.selections?.length) return Promise.resolve();
       const question = selectionQuestion(snapshot.selections);

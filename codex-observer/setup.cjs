@@ -37,6 +37,8 @@ function cliCommand() {
     const js = path.join(base, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
     if (fs.existsSync(js)) return [process.execPath, js];
   }
+  const bundled = path.join(home, 'plugins', '.plugin-appserver', 'codex.exe');
+  if (fs.existsSync(bundled)) return [bundled];
   throw new Error('找不到 Codex CLI。请将支持 codex plugin 的 Codex CLI 加入 PATH。');
 }
 
@@ -99,8 +101,24 @@ function checkCache(dir) {
 }
 
 function stopCachedWidgets() {
-  if (!windows) return;
   const cacheRoot = path.join(home, 'plugins', 'cache', market, plugin);
+  if (mac) {
+    try {
+      const out = spawnSync('/bin/ps', ['-axww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8', timeout: 4000 });
+      const runtimeExe = path.join(nativeRuntime().runtimeDir('codex'), 'JimiWidget');
+      for (const line of String(out.stdout || '').split(/\r?\n/)) {
+        const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]), cmd = m[2];
+        if (pid === process.pid || pid <= 1) continue;
+        if ((cmd.includes(cacheRoot) && cmd.includes('widget.cjs')) || cmd.includes(runtimeExe)) {
+          try { process.kill(pid, 'SIGTERM'); } catch {}
+        }
+      }
+    } catch {}
+    return;
+  }
+  if (!windows) return;
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const cmd = [
     "$prefix = $env:CODEX_PLUGIN_CACHE_ROOT",

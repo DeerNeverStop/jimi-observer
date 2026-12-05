@@ -140,3 +140,35 @@ test('starts safely inside very large records and detects truncate-plus-regrow w
   assert.equal(s.context.percent, null);
   assert.ok(fs.statSync(file).size > 6 * 1024 * 1024);
 });
+
+test('resolves paginated multi-UUID rollout files to the canonical thread, deduplicates segments, and reads thread_settings_applied model', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-observer-paginated-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, 'sessions', '2026', '12', '04');
+  fs.mkdirSync(dir, { recursive: true });
+  const seg1 = '01a23ff6-b767-7a13-8b08-4c83f50270ae';
+  const seg2 = '01a24099-c878-7b24-9c19-5d94f61381bf';
+  const page1 = path.join(dir, `rollout-2026-12-03T16-43-49-${mainId}.jsonl`);
+  const page2 = path.join(dir, `rollout-2026-12-04T02-31-03-${mainId}_${seg1}.jsonl`);
+  const page3 = path.join(dir, `rollout-2026-12-04T06-15-00-${mainId}_${seg1}_${seg2}.jsonl`);
+  fs.writeFileSync(page1, row('session_meta', { id: mainId }, 0) + token(20));
+  fs.utimesSync(page1, new Date('2026-12-03T16:45:00Z'), new Date('2026-12-03T16:45:00Z'));
+  fs.writeFileSync(page2, row('session_meta', { id: mainId, history_base: { thread_id: mainId, end_ordinal_exclusive: 660 } }, 660) + token(55));
+  fs.utimesSync(page2, new Date('2026-12-04T02:35:00Z'), new Date('2026-12-04T02:35:00Z'));
+  fs.writeFileSync(page3, row('session_meta', { id: mainId, history_base: { thread_id: mainId, end_ordinal_exclusive: 990 } }, 990) +
+    event('thread_settings_applied', { thread_id: mainId, thread_settings: { model: 'gpt-6.2-astra' } }, 991) +
+    token(88));
+  fs.utimesSync(page3, new Date('2026-12-04T06:20:00Z'), new Date('2026-12-04T06:20:00Z'));
+
+  const telemetry = createTelemetry({ home, refreshMs: 0 });
+  const snap = telemetry.snapshot({ recent: true });
+  assert.deepEqual(snap.sessions.map(s => s.id), [mainId]);
+  assert.equal(snap.selected.id, mainId);
+  assert.equal(snap.selected.model, 'gpt-6.2-astra');
+  assert.equal(snap.selected.context.percent, 88);
+  assert.equal(snap.selected.usage.total, 880);
+
+  const byThread = telemetry.snapshot({ threadId: mainId });
+  assert.equal(byThread.selection, 'thread');
+  assert.equal(byThread.selected.context.percent, 88);
+});

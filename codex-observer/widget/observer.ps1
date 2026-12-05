@@ -140,6 +140,7 @@ try {
         PrefsNext=[datetime]::MinValue; DisplayScale=0.0; FullMotion=$null
         Opened = $false; Quota = ''; AnnouncedQuota = ''; QuotaFresh = $false
         ExhaustedSession = ''; PendingRevivalUntil = [datetime]::MinValue; FastTrackUntil = [datetime]::MinValue
+        HostCheckNext = [datetime]::UtcNow.AddSeconds(25); HostMissingCount = 0
         X = $null; Y = $null; Scale = $null; LastVisible = $null
     }
     $styles = @{
@@ -698,10 +699,29 @@ try {
                 [CodexObserver.DesktopWindow]::TrimMemory()
             }
             if ($VSCode) { Send-EditorVisibility $false }
+            elseif ([datetime]::UtcNow -ge $ui.HostCheckNext) {
+                $ui.HostCheckNext = [datetime]::UtcNow.AddSeconds(20)
+                if ([CodexObserver.DesktopWindow]::HasCodexHostProcess()) {
+                    $ui.HostMissingCount = 0
+                } else {
+                    $ui.HostMissingCount++
+                    if ($ui.HostMissingCount -ge 2) {
+                        [Console]::Out.WriteLine('host-gone')
+                        [Console]::Out.Flush()
+                        $timer.Stop()
+                        [CodexObserver.DesktopWindow]::StopWinEventHooks()
+                        $view.Close()
+                        $dispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Normal)
+                        return
+                    }
+                }
+            }
             $idleMs = if ($VSCode -and $editor.Focused -and $editor.Marker) { 90 } elseif ($hooksActive) { 1500 } else { 420 }
             if ($timer.Interval.TotalMilliseconds -ne $idleMs) { $timer.Interval = [timespan]::FromMilliseconds($idleMs) }
             return
         }
+        $ui.HostMissingCount = 0
+        $ui.HostCheckNext = [datetime]::UtcNow.AddSeconds(25)
         Update-AutomaticSpeech
         if (!$VSCode) { $layout=[CodexObserver.DesktopWindow]::Locate($corner,$dpiScale,$view.Width,$view.Height) }
         Set-BubbleDirection $layout.FlipX $layout.FlipY

@@ -65,21 +65,50 @@ function quotaText(selected, now = Date.now()) {
   return lines.join('\n');
 }
 
+function macWidgetAddress() {
+  const key = createHash('sha256').update('jimi-codex-widget:' + os.homedir()).digest().readUInt32BE();
+  return {host:'127.0.0.1', port:25000 + key % 16000, exclusive:true};
+}
+
+function allCommands() {
+  return execFileSync('/bin/ps', ['-axww', '-o', 'comm='],
+    {encoding:'utf8', timeout:2000, stdio:['ignore','pipe','ignore']});
+}
+
+function hasDesktopAppRunning(listCommands = allCommands, info = bundleInfo) {
+  let out;
+  try { out = listCommands(); } catch { return true; }
+  const seen = new Set();
+  for (const line of String(out || '').split(/\r?\n/)) {
+    const app = /^(\/.*\.app)\/Contents\/MacOS\/([^/]+)$/i.exec(line.trim());
+    if (!app) continue;
+    const tag = app[1] + '\0' + app[2];
+    if (seen.has(tag)) continue;
+    seen.add(tag);
+    try {
+      const metadata = info(app[1]);
+      if (metadata.CFBundleExecutable === app[2] && metadata.CFBundleIdentifier === 'com.openai.codex') return true;
+    } catch {}
+  }
+  return false;
+}
+
 function startMacWidget(telemetry, createSampler, {
   desktop = isDesktopHost,
   launch = options => require(path.join(companionHome(), 'mac-runtime', 'codex', 'companion.cjs')).startWidget(options),
-  address, retryDelay = 5000
+  address, retryDelay = 5000, daemon = false, hostAlive = hasDesktopAppRunning, hostCheckMs = 20000
 } = {}) {
   if (!desktop()) return () => {};
   // A loopback listener has kernel-controlled lifetime, including SIGKILL.
   // Nothing is served over the socket. Every chat in one login competes for
   // the same address, independently of which project or chat was opened.
-  const key = createHash('sha256').update('jimi-codex-widget:' + os.homedir()).digest().readUInt32BE();
-  const listen = address || {host:'127.0.0.1', port:25000 + key % 16000, exclusive:true};
-  let stopped = false, owner, stopView, timer;
+  const listen = address || macWidgetAddress();
+  let stopped = false, launched = false, owner, stopView, timer, hostWatch;
 
   function release() {
     clearTimeout(timer);
+    clearInterval(hostWatch);
+    hostWatch = undefined;
     const view = stopView;
     stopView = undefined;
     const lock = owner;
@@ -90,6 +119,10 @@ function startMacWidget(telemetry, createSampler, {
   function retry(lock) {
     if (owner !== lock) return;
     release();
+    if (daemon && !launched) {
+      process.exit(0);
+      return;
+    }
     if (!stopped) {
       timer = setTimeout(elect, retryDelay);
       timer.unref();
@@ -98,13 +131,14 @@ function startMacWidget(telemetry, createSampler, {
 
   function elect() {
     if (stopped) return;
-    const lock = net.createServer(socket => socket.destroy());
+    const lock = net.createServer(socket => { socket.on('error', () => {}); socket.destroy(); });
     owner = lock;
     lock.once('error', () => retry(lock));
     lock.listen(listen, () => {
       if (stopped || owner !== lock) { lock.close(); return; }
+      launched = true;
       const observeQuota = createQuotaRevivalTracker();
-      let sample = createSampler(observeQuota), generation = 0;
+      let sample = createSampler(observeQuota), generation = 0, visibleState = false, missingHost = 0;
       try {
         const stop = launch({role:'codex', root:path.resolve(__dirname,'..'),
           getSnapshot:async () => {
@@ -113,10 +147,28 @@ function startMacWidget(telemetry, createSampler, {
             if (epoch !== generation || owner !== lock) return {};
             return {...sample(selected), quotaText:quotaText(selected)};
           },
-          onVisibility:visible => { if (!visible) { generation++; sample = createSampler(observeQuota); } },
+          onVisibility:visible => {
+            visibleState = Boolean(visible);
+            if (visibleState) missingHost = 0;
+            else { generation++; sample = createSampler(observeQuota); }
+          },
           onExit:() => retry(lock)
         });
-        if (owner === lock) stopView = stop;
+        if (owner === lock) {
+          stopView = stop;
+          if (daemon && hostCheckMs > 0) {
+            hostWatch = setInterval(() => {
+              if (visibleState || stopped) { missingHost = 0; return; }
+              if (hostAlive()) missingHost = 0;
+              else if (++missingHost >= 2) {
+                stopped = true;
+                release();
+                process.exit(0);
+              }
+            }, hostCheckMs);
+            hostWatch.unref?.();
+          }
+        }
         else stop?.();
       } catch { retry(lock); }
     });
@@ -125,4 +177,4 @@ function startMacWidget(telemetry, createSampler, {
   return () => { stopped = true; release(); };
 }
 
-module.exports = {companionHome, isDesktopHost, quotaText, startMacWidget};
+module.exports = {companionHome, isDesktopHost, hasDesktopAppRunning, macWidgetAddress, quotaText, startMacWidget};

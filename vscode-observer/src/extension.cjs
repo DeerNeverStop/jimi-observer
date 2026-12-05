@@ -14,13 +14,16 @@ function activate(context) {
   const companion = createCompanion(vscode, context);
   const floating = createFloating(vscode, context, {
     onPresentation: companion.setPresentation,
-    onAction: action => handle(actions[action])
+    onAction: action => handle(actions[action]),
+    onSelectModel: key => handle(() => selectModelFromMenu(key))
   });
   let nativeId = null;
   let sawNativeReading = false;
   let currentRole = 'codex';
+  let lastKnownRole = 'codex';
   let sleeping = context.workspaceState.get('companionHidden', false);
   let explicitlyAwake = false;
+  let restoringSaved = true;
   let menuModel = null, quotaRevision = 0, hasOpenedMenu = false;
   let canReadQuota = false;
   let fallbackPicker;
@@ -36,9 +39,18 @@ function activate(context) {
     }
   }
 
+  async function syncModelGroups() {
+    if (!chat.getModelGroups || !floating.setModelGroups) return;
+    try {
+      const groups = await chat.getModelGroups();
+      floating.setModelGroups(groups);
+    } catch {}
+  }
+
   async function refreshQuota(interactive = false) {
     if (interactive && !canReadQuota) return;
     hasOpenedMenu = true;
+    void syncModelGroups();
     const revision = ++quotaRevision;
     if (!menuModel) { paintQuota('选定模型后显示'); return; }
     paintQuota('读取中…');
@@ -48,23 +60,70 @@ function activate(context) {
     if (quotaRevision === revision) paintQuota(result.text, result.canAuthorize === true);
   }
 
+  function persistModelChoice(model) {
+    if (restoringSaved || !context.globalState?.update) return;
+    const payload = model
+      ? {id: model.id, name: model.name, vendor: model.vendor, family: model.family, version: model.version}
+      : undefined;
+    void Promise.resolve(context.globalState.update('jimiSelectedModel', payload)).catch(() => {});
+  }
+
   function update(model) {
     const source = model ? 'ask' : nativeId ? 'native' : 'default';
     const role = model ? model.persona : nativeId ? personaForModel({id: nativeId}) : 'codex';
+    if (role) lastKnownRole = role;
     const name = model?.name || nativeId || '';
     const nativeVendor = nativeId?.includes('/') ? nativeId.split('/')[0] : '';
     menuModel = model || (nativeId ? {id: nativeId, name: nativeId, vendor: nativeVendor} : null);
     quotaRevision++;
     canReadQuota = false;
-    const standby = !role && (explicitlyAwake || !!model);
-    currentRole = standby ? 'codex' : role;
+    // Always keep a character on duty unless the user explicitly hid the companion,
+    // so Auto or unmapped native models never make the bottom-right sprite vanish.
+    const standby = !role;
+    currentRole = standby ? (lastKnownRole || 'codex') : role;
     companion.setRole(source === 'default' ? null : currentRole, name, standby ? 'standby' : source);
     floating.setRole(currentRole, name, menuModel ? '读取中…' : '选定模型后显示');
+    persistModelChoice(model);
+    void syncModelGroups();
     if (hasOpenedMenu && !sleeping) void refreshQuota();
   }
-  const chat = createChat(vscode, {onModel: update, getRememberedModelId: () => nativeId});
-  const actions = {askSelection: ask, pickModel: () => chat.pickModel(), hide,
-    menuOpened: refreshQuota, quotaDetails: () => refreshQuota(true)};
+
+  const chat = createChat(vscode, {
+    onModel: update,
+    getRememberedModelId: () => nativeId,
+    localProviders: true,
+    twoStepPicker: true,
+    extensionPath: context.extensionPath || ''
+  });
+
+  async function selectModelFromMenu(key) {
+    if (!chat.selectModelByKey) {
+      await chat.pickModel();
+      return;
+    }
+    await chat.selectModelByKey(key);
+  }
+
+  const actions = {
+    askSelection: ask,
+    pickModel: () => chat.pickModel(),
+    hide,
+    menuOpened: refreshQuota,
+    quotaDetails: () => refreshQuota(true)
+  };
+
+  const savedSpec = context.globalState?.get?.('jimiSelectedModel');
+  if (savedSpec && chat.restoreSavedModel) {
+    Promise.resolve(chat.restoreSavedModel(savedSpec))
+      .finally(() => {
+        restoringSaved = false;
+        void syncModelGroups();
+      });
+  } else {
+    restoringSaved = false;
+    void syncModelGroups();
+  }
+
   const watcher = watchNativeModel(vscode, context, id => {
     const initial = !sawNativeReading;
     sawNativeReading = true;
@@ -75,6 +134,7 @@ function activate(context) {
     if (!initial && id && chat.getModel()) chat.followNative();
     else if (!chat.getModel()) update(null);
   });
+
   function setVisibility() {
     const visible = !sleeping && (explicitlyAwake || vscode.workspace.getConfiguration('jimi').get('showCompanion', true));
     companion.setAwake(visible);

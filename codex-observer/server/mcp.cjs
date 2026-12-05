@@ -5,7 +5,7 @@ const { createInterface } = require('node:readline');
 try { process.chdir(os.tmpdir()); } catch {}
 const { createTelemetry } = require('./telemetry.cjs');
 const { openSharedOverview } = require('./overview.cjs');
-const { startWidget } = require('./widget.cjs');
+const { ensureWidgetDaemon } = require('./widget.cjs');
 const manifest = require('../.codex-plugin/plugin.json');
 
 const statusSchema = {
@@ -18,7 +18,7 @@ const tools = [
 ].map(tool => ({ ...tool, annotations: { readOnlyHint: true, openWorldHint: false } }));
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const telemetry = createTelemetry();
-let stopWidget, closing = false;
+let widgetEnsured = false, closing = false;
 
 function reply(id, body) {
   if (!closing) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...body }) + '\n');
@@ -43,7 +43,10 @@ async function receive(line) {
           capabilities: {tools: {}},
           serverInfo: {name: manifest.name, version: manifest.version}
         });
-        stopWidget ??= startWidget(telemetry);
+        if (!widgetEnsured) {
+          widgetEnsured = true;
+          ensureWidgetDaemon();
+        }
         return;
       }
       case 'ping': return result({});
@@ -83,7 +86,6 @@ async function receive(line) {
 async function close() {
   if (closing) return;
   closing = true;
-  stopWidget?.();
 }
 
 const input = createInterface({input: process.stdin, crlfDelay: Infinity});

@@ -79,6 +79,9 @@ namespace CodexObserver
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
         [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder exeName, ref int size);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
 
         private static IntPtr cachedWindow;
         private static uint cachedPid;
@@ -182,11 +185,77 @@ namespace CodexObserver
             }
         }
 
+        private static string GetProcessImagePath(uint pid)
+        {
+            if (pid == 0) return null;
+            IntPtr handle = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (handle == IntPtr.Zero) return null;
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int cap = sb.Capacity;
+                return QueryFullProcessImageName(handle, 0, sb, ref cap) ? sb.ToString(0, cap) : null;
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        private static bool IsCodexImagePath(string imagePath)
+        {
+            if (String.IsNullOrEmpty(imagePath)) return false;
+            string name;
+            try { name = Path.GetFileNameWithoutExtension(imagePath); }
+            catch (ArgumentException) { return false; }
+            if (String.Equals(name, "Codex", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!String.Equals(name, "ChatGPT", StringComparison.OrdinalIgnoreCase)) return false;
+            return imagePath.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool HasCodexHostProcess()
+        {
+            Process[] codexProcs = null;
+            try
+            {
+                codexProcs = Process.GetProcessesByName("Codex");
+                if (codexProcs != null && codexProcs.Length > 0) return true;
+            }
+            catch { }
+            finally
+            {
+                if (codexProcs != null) for (int i = 0; i < codexProcs.Length; i++) codexProcs[i].Dispose();
+            }
+
+            Process[] chatProcs = null;
+            try
+            {
+                chatProcs = Process.GetProcessesByName("ChatGPT");
+                if (chatProcs != null)
+                {
+                    for (int i = 0; i < chatProcs.Length; i++)
+                    {
+                        string imagePath = null;
+                        try { imagePath = GetProcessImagePath((uint)chatProcs[i].Id); } catch { }
+                        if (imagePath != null && imagePath.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (chatProcs != null) for (int i = 0; i < chatProcs.Length; i++) chatProcs[i].Dispose();
+            }
+            return false;
+        }
+
         private static bool IsCodexWindow(IntPtr window, uint pid)
         {
             var name = new StringBuilder(128);
             GetClassName(window, name, name.Capacity);
             if (!name.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) return false;
+            string imagePath = GetProcessImagePath(pid);
+            if (imagePath != null) return IsCodexImagePath(imagePath);
             try
             {
                 using (var process = Process.GetProcessById((int)pid))

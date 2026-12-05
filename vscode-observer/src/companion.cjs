@@ -67,7 +67,7 @@ function createCompanion(vscode, context, {command = 'jimi.menu', role = null, m
       if (anchor) {
         // Chromium exposes the item ID as a UIA AutomationId. The accessible
         // label and the single visible menu remain meaningful to screen readers.
-        marker = vscode.window.createStatusBarItem(anchor, vscode.StatusBarAlignment.Right, -100);
+        marker = vscode.window.createStatusBarItem(anchor, vscode.StatusBarAlignment.Right, 10000);
         marker.name = entry.name;
       }
     }

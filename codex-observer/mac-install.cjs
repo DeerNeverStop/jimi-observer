@@ -15,8 +15,10 @@ function indexedBundles() {
 
 function macCli(env = process.env, user = os.homedir(), executable = process.execPath, discover = indexedBundles) {
   const paths = (env.PATH || '').split(':').filter(dir => path.isAbsolute(dir));
+  const codexHome = env.CODEX_HOME && path.isAbsolute(env.CODEX_HOME) ? env.CODEX_HOME : path.join(user, '.codex');
   const appDirs = [path.join(user,'Applications'),'/Applications'];
   const names = [...paths, path.dirname(executable), path.join(user,'.local','bin'), path.join(user,'.codex','bin'),
+    path.join(codexHome, 'plugins', '.plugin-appserver'),
     '/opt/homebrew/bin', '/usr/local/bin', ...appDirs.flatMap(dir =>
       ['ChatGPT.app','Codex.app'].map(name => path.join(dir,name,'Contents','Resources')))].map(dir => path.join(dir,'codex'));
   function runnable(name) {

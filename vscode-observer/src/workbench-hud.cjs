@@ -176,8 +176,13 @@ const HUD_CLIENT_SOURCE = `(function () {
     const style = el('style');
     style.id = STYLE_ID;
     style.textContent = [
-      '#' + ROOT_ID + ' { position: fixed; right: 14px; bottom: 22px; z-index: 2500; pointer-events: none; user-select: none; -webkit-user-select: none; font-family: var(--vscode-font-family, "Microsoft YaHei UI", "Segoe UI", sans-serif); }',
+      '#' + ROOT_ID + ' { position: fixed; right: 14px; bottom: 22px; z-index: 95; pointer-events: none; user-select: none; -webkit-user-select: none; font-family: var(--vscode-font-family, "Microsoft YaHei UI", "Segoe UI", sans-serif); transition: opacity 0.18s ease; }',
+      '#' + ROOT_ID + '.menu-open { z-index: 2560; }',
       '#' + ROOT_ID + '.is-hidden { display: none !important; }',
+      '#' + ROOT_ID + '.is-yielding { opacity: 0; pointer-events: none !important; }',
+      '#' + ROOT_ID + '.is-yielding * { pointer-events: none !important; }',
+      '#' + ROOT_ID + '.is-toast-dim { opacity: 0.22; }',
+      '#' + ROOT_ID + '.is-toast-dim .jm-hit, #' + ROOT_ID + '.is-toast-dim .jm-bubble-ellipse, #' + ROOT_ID + '.is-toast-dim .jm-tab { pointer-events: none !important; }',
       '#' + ROOT_ID + ' .jm-stage { position: relative; width: 116px; height: 116px; pointer-events: none; }',
       '#' + ROOT_ID + ' .jm-hit { position: absolute; inset: 0; pointer-events: auto; cursor: pointer; overflow: visible; }',
       '#' + ROOT_ID + '.is-collapsed .jm-hit, #' + ROOT_ID + '.is-collapsed .jm-bubble { display: none !important; }',
@@ -206,15 +211,32 @@ const HUD_CLIENT_SOURCE = `(function () {
       '#' + ROOT_ID + ' .jm-particles { position: absolute; inset: 0; pointer-events: none; overflow: visible; }',
       '#' + ROOT_ID + ' .jm-particle { position: absolute; font-size: 14px; font-weight: 700; pointer-events: none; animation: jmParticle 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards; }',
       '@keyframes jmParticle { 0% { opacity: 0; transform: translateY(0) scale(0.6); } 20% { opacity: 1; transform: translateY(-10px) scale(1.12); } 100% { opacity: 0; transform: translateY(-48px) scale(0.88); } }',
-      '#' + ROOT_ID + ' .jm-menu { position: absolute; right: 98px; bottom: 28px; width: 236px; pointer-events: auto; background: var(--vscode-menu-background, #1f2230); color: var(--vscode-menu-foreground, #f3f4f6); border: 1px solid var(--vscode-menu-border, rgba(169, 153, 203, 0.38)); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36); padding: 10px; box-sizing: border-box; z-index: 2510; }',
+      '#' + ROOT_ID + ' .jm-menu { position: absolute; right: 98px; bottom: 24px; width: 242px; pointer-events: auto; background: var(--vscode-menu-background, #1f2230); color: var(--vscode-menu-foreground, #f3f4f6); border: 1px solid var(--vscode-menu-border, rgba(169, 153, 203, 0.38)); border-radius: 10px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38); padding: 10px; box-sizing: border-box; z-index: 2565; }',
       '#' + ROOT_ID + ' .jm-menu.is-hidden { display: none !important; }',
       '#' + ROOT_ID + ' .jm-meta-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 1.45; margin-bottom: 4px; }',
       '#' + ROOT_ID + ' .jm-meta-key { color: var(--vscode-descriptionForeground, #9ca3af); flex-shrink: 0; }',
       '#' + ROOT_ID + ' .jm-meta-val { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: pre-line; word-break: break-word; }',
       '#' + ROOT_ID + ' .jm-quota-btn { background: none; border: 0; padding: 0; color: var(--vscode-textLink-foreground, #60a5fa); font: inherit; font-weight: 600; text-align: left; cursor: pointer; text-decoration: underline; }',
       '#' + ROOT_ID + ' .jm-divider { height: 1px; background: var(--vscode-menu-separatorBackground, rgba(148, 163, 184, 0.24)); margin: 7px 0 5px; }',
-      '#' + ROOT_ID + ' .jm-item { display: block; width: 100%; text-align: left; background: transparent; color: inherit; border: 0; border-radius: 6px; padding: 6px 9px; font: inherit; font-size: 12.5px; cursor: pointer; }',
-      '#' + ROOT_ID + ' .jm-item:hover { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.35)); color: var(--vscode-menu-selectionForeground, inherit); }'
+      '#' + ROOT_ID + ' .jm-item { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left; background: transparent; color: inherit; border: 0; border-radius: 6px; padding: 6px 9px; font: inherit; font-size: 12.5px; cursor: pointer; box-sizing: border-box; }',
+      '#' + ROOT_ID + ' .jm-item:hover, #' + ROOT_ID + ' .jm-item.is-open { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.35)); color: var(--vscode-menu-selectionForeground, inherit); }',
+      '#' + ROOT_ID + ' .jm-arrow { opacity: 0.72; font-size: 11px; margin-left: 8px; }',
+      '#' + ROOT_ID + ' .jm-cascade { position: absolute; right: calc(100% + 6px); bottom: 0; display: flex; align-items: stretch; background: var(--vscode-menu-background, #1f2230); color: var(--vscode-menu-foreground, #f3f4f6); border: 1px solid var(--vscode-menu-border, rgba(169, 153, 203, 0.38)); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); overflow: hidden; z-index: 2570; }',
+      '#' + ROOT_ID + ' .jm-cascade.is-hidden { display: none !important; }',
+      '#' + ROOT_ID + ' .jm-cascade.is-stacked { right: 0; bottom: calc(100% + 6px); }',
+      '#' + ROOT_ID + ' .jm-providers { width: 126px; padding: 6px; border-right: 1px solid var(--vscode-menu-separatorBackground, rgba(148, 163, 184, 0.22)); display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
+      '#' + ROOT_ID + ' .jm-prov-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; border-radius: 6px; padding: 6px 8px; background: transparent; color: inherit; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; text-align: left; }',
+      '#' + ROOT_ID + ' .jm-prov-btn:hover, #' + ROOT_ID + ' .jm-prov-btn.is-active { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.35)); color: var(--vscode-menu-selectionForeground, inherit); }',
+      '#' + ROOT_ID + ' .jm-prov-dot { width: 6px; height: 6px; border-radius: 50%; background: #a78bfa; margin-right: 6px; flex-shrink: 0; opacity: 0; }',
+      '#' + ROOT_ID + ' .jm-prov-btn.is-current .jm-prov-dot { opacity: 1; }',
+      '#' + ROOT_ID + ' .jm-prov-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '#' + ROOT_ID + ' .jm-models { width: 214px; max-height: 268px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
+      '#' + ROOT_ID + ' .jm-model-btn { display: flex; flex-direction: column; align-items: flex-start; width: 100%; border: 0; border-radius: 6px; padding: 5px 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; text-align: left; }',
+      '#' + ROOT_ID + ' .jm-model-btn:hover, #' + ROOT_ID + ' .jm-model-btn.is-current { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.32)); color: var(--vscode-menu-selectionForeground, inherit); }',
+      '#' + ROOT_ID + ' .jm-model-top { display: flex; align-items: center; width: 100%; gap: 5px; font-size: 12px; font-weight: 600; }',
+      '#' + ROOT_ID + ' .jm-model-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+      '#' + ROOT_ID + ' .jm-model-check { font-size: 11px; color: #a78bfa; flex-shrink: 0; }',
+      '#' + ROOT_ID + ' .jm-model-sub { font-size: 10.5px; color: var(--vscode-descriptionForeground, #9ca3af); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; margin-top: 1px; }'
     ].join('\\n');
     document.head.appendChild(style);
   }
@@ -236,6 +258,11 @@ const HUD_CLIENT_SOURCE = `(function () {
       attributes: true,
       attributeFilter: ['id', 'class', 'style']
     });
+    // Self-healing poll ensures WebSocket reconnects even if Extension Host restarts or anchor renders asynchronously
+    setInterval(() => {
+      if (!connected) scanAnchorAndConnect();
+      else if (toastOverlaps) syncVisibility();
+    }, 800);
     scanAnchorAndConnect();
     syncVisibility();
   }
@@ -276,18 +303,30 @@ const HUD_CLIENT_SOURCE = `(function () {
   quotaBtn.hidden = true;
   quotaRow.append(el('span', 'jm-meta-key', '额度'), quotaVal, quotaBtn);
 
-  const btnAsk = el('button', 'jm-item', '帮我看看');
+  const btnAsk = el('button', 'jm-item');
   btnAsk.type = 'button';
-  const btnPick = el('button', 'jm-item', '切换模型');
+  btnAsk.appendChild(el('span', '', '帮我看看'));
+
+  const btnPick = el('button', 'jm-item');
   btnPick.type = 'button';
-  const btnHide = el('button', 'jm-item', '隐藏');
+  btnPick.append(el('span', '', '切换模型'), el('span', 'jm-arrow', '▸'));
+
+  const btnHide = el('button', 'jm-item');
   btnHide.type = 'button';
-  menu.append(modelRow, quotaRow, el('div', 'jm-divider'), btnAsk, btnPick, btnHide);
+  btnHide.appendChild(el('span', '', '隐藏'));
+
+  const cascade = el('div', 'jm-cascade is-hidden');
+  const providersCol = el('div', 'jm-providers');
+  const modelsCol = el('div', 'jm-models');
+  cascade.append(providersCol, modelsCol);
+
+  menu.append(modelRow, quotaRow, el('div', 'jm-divider'), btnAsk, btnPick, btnHide, cascade);
 
   stage.append(bubble, particles, hit, tab, menu);
   root.appendChild(stage);
 
   let domTimer = null;
+  let reconnectTimeout = null;
   let ws = null;
   let connected = false;
   let currentAnchor = '';
@@ -297,8 +336,10 @@ const HUD_CLIENT_SOURCE = `(function () {
     role: '',
     model: '',
     quota: '选定模型后显示',
-    quotaAction: false
+    quotaAction: false,
+    modelGroups: []
   };
+  let activeProviderId = '';
   const roleAssets = new Map();
   let dialogue = createDialogueEngine(null);
   let openedRoleGreeting = '';
@@ -397,8 +438,106 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
   }
 
+  function closeCascade() {
+    cascade.classList.add('is-hidden');
+    btnPick.classList.remove('is-open');
+  }
+
   function closeMenu() {
+    closeCascade();
     menu.classList.add('is-hidden');
+    root.classList.remove('menu-open');
+  }
+
+  function renderCascadeModels(group) {
+    modelsCol.replaceChildren();
+    if (!group || !Array.isArray(group.models) || !group.models.length) {
+      const empty = el('div', 'jm-model-sub', '暂无可用模型');
+      empty.style.padding = '8px';
+      modelsCol.appendChild(empty);
+      return;
+    }
+    for (const m of group.models) {
+      const btn = el('button', 'jm-model-btn' + (m.active ? ' is-current' : ''));
+      btn.type = 'button';
+      const top = el('div', 'jm-model-top');
+      top.append(
+        el('span', 'jm-model-name', m.label || m.id),
+        el('span', 'jm-model-check', m.active ? '✓' : '')
+      );
+      const subText = [m.vendor, m.detail && m.detail !== m.label ? m.detail : ''].filter(Boolean).join(' · ');
+      btn.appendChild(top);
+      if (subText) btn.appendChild(el('div', 'jm-model-sub', subText));
+      btn.title = (m.label || m.id) + (subText ? ' (' + subText + ')' : '');
+      btn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        sendEvent({ type: 'selectModel', key: m.key, generation: state.generation });
+      });
+      modelsCol.appendChild(btn);
+    }
+  }
+
+  function renderCascade() {
+    const groups = Array.isArray(state.modelGroups) ? state.modelGroups : [];
+    providersCol.replaceChildren();
+    modelsCol.replaceChildren();
+    if (!groups.length) return false;
+
+    const currentGroup = groups.find(g => g.active) || groups.find(g => g.persona === state.role) || groups[0];
+    if (!activeProviderId || !groups.some(g => g.id === activeProviderId)) {
+      activeProviderId = currentGroup.id;
+    }
+
+    const selectProvider = gid => {
+      activeProviderId = gid;
+      for (const child of providersCol.children) {
+        if (child.dataset && child.dataset.gid) {
+          child.classList.toggle('is-active', child.dataset.gid === gid);
+        }
+      }
+      const target = groups.find(g => g.id === gid) || groups[0];
+      renderCascadeModels(target);
+    };
+
+    for (const g of groups) {
+      const pbtn = el('button', 'jm-prov-btn' + (g.active ? ' is-current' : '') + (g.id === activeProviderId ? ' is-active' : ''));
+      pbtn.type = 'button';
+      pbtn.dataset.gid = g.id;
+      pbtn.append(el('span', 'jm-prov-dot'), el('span', 'jm-prov-label', g.label), el('span', 'jm-arrow', '▸'));
+      pbtn.addEventListener('mouseenter', () => selectProvider(g.id));
+      pbtn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectProvider(g.id);
+      });
+      providersCol.appendChild(pbtn);
+    }
+
+    providersCol.appendChild(el('div', 'jm-divider'));
+    const followBtn = el('button', 'jm-prov-btn');
+    followBtn.type = 'button';
+    followBtn.append(el('span', 'jm-prov-dot'), el('span', 'jm-prov-label', '跟随默认'));
+    followBtn.title = '沿用 VS Code 记住的模型';
+    followBtn.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+      sendEvent({ type: 'selectModel', key: '__follow_native__', generation: state.generation });
+    });
+    providersCol.appendChild(followBtn);
+
+    selectProvider(activeProviderId);
+    cascade.classList.toggle('is-stacked', window.innerWidth < 720);
+    return true;
+  }
+
+  function openCascade() {
+    if (!renderCascade()) return false;
+    cascade.classList.remove('is-hidden');
+    btnPick.classList.add('is-open');
+    return true;
   }
 
   function resetInteraction() {
@@ -430,6 +569,9 @@ const HUD_CLIENT_SOURCE = `(function () {
       quotaVal.textContent = quotaStr;
       quotaVal.title = quotaStr;
     }
+    if (!cascade.classList.contains('is-hidden')) {
+      renderCascade();
+    }
   }
 
   function syncStatusBarInset() {
@@ -450,6 +592,11 @@ const HUD_CLIENT_SOURCE = `(function () {
       toastOverlaps = false;
       return;
     }
+    const cs = window.getComputedStyle(toasts);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) {
+      toastOverlaps = false;
+      return;
+    }
     const r = toasts.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) {
       toastOverlaps = false;
@@ -466,14 +613,16 @@ const HUD_CLIENT_SOURCE = `(function () {
     syncStatusBarInset();
     checkToastOverlap();
     const yielding = shiftHeld || Date.now() < yieldUntil;
-    const canShow = connected && state.visible && Boolean(state.role) && roleAssets.has(state.role) && !toastOverlaps && !yielding;
-    root.classList.toggle('is-hidden', !canShow);
+    const logicalReady = connected && state.visible && Boolean(state.role) && roleAssets.has(state.role);
+    root.classList.toggle('is-hidden', !logicalReady);
+    root.classList.toggle('is-yielding', logicalReady && yielding);
+    root.classList.toggle('is-toast-dim', logicalReady && !yielding && toastOverlaps && menu.classList.contains('is-hidden'));
     root.classList.toggle('is-collapsed', collapsed);
     root.classList.toggle('no-motion', !fullMotionEnabled());
     root.classList.toggle('is-unfocused', !document.hasFocus());
     root.style.setProperty('--jm-bscale', String(soundPrefs.bubbleScale || 1));
 
-    if (!canShow) {
+    if (!logicalReady || yielding) {
       closeMenu();
       resetInteraction();
     } else if (!collapsed && openedRoleGreeting !== state.role) {
@@ -483,10 +632,10 @@ const HUD_CLIENT_SOURCE = `(function () {
       showBubbleLine(lines[0], '', 0);
     }
 
-    if (connected && state.generation >= 0 && (lastReportedGen !== state.generation || lastReportedVis !== canShow)) {
+    if (connected && state.generation >= 0 && (lastReportedGen !== state.generation || lastReportedVis !== logicalReady)) {
       lastReportedGen = state.generation;
-      lastReportedVis = canShow;
-      sendEvent({ type: 'visibility', visible: canShow, generation: state.generation });
+      lastReportedVis = logicalReady;
+      sendEvent({ type: 'visibility', visible: logicalReady, generation: state.generation });
     }
   }
 
@@ -503,7 +652,8 @@ const HUD_CLIENT_SOURCE = `(function () {
   window.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !menu.classList.contains('is-hidden')) {
       e.stopPropagation();
-      closeMenu();
+      if (!cascade.classList.contains('is-hidden')) closeCascade();
+      else closeMenu();
       return;
     }
     if (e.key === 'Shift' && !e.repeat && hoveredTarget && !e.ctrlKey && !e.altKey && !e.metaKey && !pressState) {
@@ -538,7 +688,9 @@ const HUD_CLIENT_SOURCE = `(function () {
       resetInteraction();
       syncMenuDetails();
       const wasOpen = !menu.classList.contains('is-hidden');
+      closeCascade();
       menu.classList.remove('is-hidden');
+      root.classList.add('menu-open');
       if (!wasOpen) sendEvent({ type: 'menuOpened', generation: state.generation });
       return;
     }
@@ -637,8 +789,24 @@ const HUD_CLIENT_SOURCE = `(function () {
     closeMenu();
     sendEvent({ type: action, generation: state.generation });
   }
+  btnAsk.addEventListener('mouseenter', closeCascade);
+  btnHide.addEventListener('mouseenter', closeCascade);
   btnAsk.addEventListener('click', () => chooseMenu('askSelection'));
-  btnPick.addEventListener('click', () => chooseMenu('pickModel'));
+  btnPick.addEventListener('mouseenter', () => {
+    if (Array.isArray(state.modelGroups) && state.modelGroups.length > 0) {
+      openCascade();
+    }
+  });
+  btnPick.addEventListener('click', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (Array.isArray(state.modelGroups) && state.modelGroups.length > 0) {
+      if (cascade.classList.contains('is-hidden')) openCascade();
+      else closeCascade();
+    } else {
+      chooseMenu('pickModel');
+    }
+  });
   btnHide.addEventListener('click', () => chooseMenu('hide'));
   quotaBtn.addEventListener('click', () => {
     if (!quotaBtn.hidden) chooseMenu('quotaDetails');
@@ -663,7 +831,19 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
     syncVisibility();
   });
-  window.addEventListener('resize', syncVisibility);
+  window.addEventListener('resize', () => {
+    if (!cascade.classList.contains('is-hidden')) {
+      cascade.classList.toggle('is-stacked', window.innerWidth < 720);
+    }
+    syncVisibility();
+  });
+
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimeout);
+    reconnectTimeout = setTimeout(() => {
+      if (!connected) scanAnchorAndConnect();
+    }, 350);
+  }
 
   // Observe VS Code workbench DOM for statusbar anchor handshake & toast notifications
   function scanAnchorAndConnect() {
@@ -713,7 +893,8 @@ const HUD_CLIENT_SOURCE = `(function () {
             role: msg.role || '',
             model: msg.model || '',
             quota: msg.quota || '',
-            quotaAction: Boolean(msg.quotaAction)
+            quotaAction: Boolean(msg.quotaAction),
+            modelGroups: Array.isArray(msg.modelGroups) ? msg.modelGroups : state.modelGroups
           };
           if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
           if (prevRole !== state.role) {
@@ -726,17 +907,26 @@ const HUD_CLIENT_SOURCE = `(function () {
           }
           syncMenuDetails();
           syncVisibility();
+        } else if (msg.type === 'modelGroups' && Array.isArray(msg.groups)) {
+          state.modelGroups = msg.groups;
+          syncMenuDetails();
         }
       });
-      socket.addEventListener('close', () => {
+      const onDisconnect = () => {
         if (ws !== socket) return;
         connected = false;
         ws = null;
         currentAnchor = '';
         lastReportedVis = null;
+        closeMenu();
         root.classList.add('is-hidden');
-      });
-    } catch {}
+        scheduleReconnect();
+      };
+      socket.addEventListener('close', onDisconnect);
+      socket.addEventListener('error', onDisconnect);
+    } catch {
+      scheduleReconnect();
+    }
   }
 
   if (document.body) boot();

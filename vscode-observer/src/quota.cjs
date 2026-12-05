@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {readLocalObserverQuota} = require('./local-models.cjs');
 
 const endpoint = 'https://api.github.com/copilot_internal/user';
 const scope = ['read:user'];
@@ -144,6 +145,9 @@ function publicResult(result) {
 
 async function readModelQuota(vscode, context, model, {interactive = false} = {}) {
   if (!model) return {text: '尚未选择模型'};
+  if (['codex-cli', 'claude-cli', 'gemini-cli'].includes(model.vendor)) {
+    return (await readLocalObserverQuota(model.vendor)) || {text: '此提供商未提供额度'};
+  }
   if (model.vendor !== 'copilot') return {text: '此提供商未提供额度'};
   const enterprise = () => vscode.workspace.getConfiguration('github.copilot.advanced').get('authProvider') === 'github-enterprise';
   if (enterprise()) return {text: 'GHE 专用账户额度未提供'};
