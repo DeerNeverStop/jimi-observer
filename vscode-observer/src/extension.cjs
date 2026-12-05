@@ -232,20 +232,13 @@ function activate(context) {
     }
   }
 
-  async function restoreWorkbench() {
-    const appRoot = vscode.env?.appRoot;
-    if (!appRoot) return;
-    const {uninstallWorkbenchHud} = require('./workbench-hud.cjs');
-    const res = uninstallWorkbenchHud(appRoot);
-    if (res.ok) {
-      const choice = await vscode.window.showInformationMessage('已还原 VS Code 原始窗口文件，重载窗口后生效。', '立即重载');
-      if (choice === '立即重载') await vscode.commands.executeCommand('workbench.action.reloadWindow');
-    }
-  }
+  // Changing VS Code's own files is opt-in; restoring also records the opt-out.
+  const restoreWorkbench = () => require('./workbench-consent.cjs').restoreWorkbenchHud(vscode, context);
+  const enableWorkbench = () => require('./workbench-consent.cjs').enableWorkbenchHud(vscode, context, {interactive: true});
 
   for (const [command, run] of Object.entries({
     'jimi.menu': menu, 'jimi.wake': wake, 'jimi.pickModel': actions.pickModel,
-    'jimi.openOverview': overview, 'jimi.restoreWorkbench': restoreWorkbench
+    'jimi.openOverview': overview, 'jimi.restoreWorkbench': restoreWorkbench, 'jimi.enableWorkbench': enableWorkbench
   })) {
     context.subscriptions.push(vscode.commands.registerCommand(command, () => handle(run)));
   }

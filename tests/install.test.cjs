@@ -18,12 +18,94 @@ test('each host ships the original Gemini press, release and alert recordings', 
   }
 });
 
-test('user installation repairs an interrupted copy and uninstall preserves personal files', async () => {
+function sandbox(t) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'jimi-install-test-'));
   const env = {...process.env,JIMI_OBSERVER_HOME:temp, CODEX_HOME:path.join(temp,'codex'),
     CLAUDE_CONFIG_DIR:path.join(temp,'conversations'),CLAUDE_DESKTOP_DATA_DIR:path.join(temp,'desktop'),
     CLAUDE_OBSERVER_DATA_DIR:path.join(temp,'state'),ANTIGRAVITY_APP_DATA_DIR:path.join(temp,'ag'),ANTIGRAVITY_CONFIG_DIR:path.join(temp,'gem')};
-  const control = op => execFileSync(process.execPath,['-e','require("./setup.cjs").' + op + '()'],{cwd:path.join(__dirname,'..'),env,windowsHide:true});
+  const control = op => execFileSync(process.execPath,['-e','require("./setup.cjs").' + op + '()'],{cwd:path.join(__dirname,'..'),env,windowsHide:true,encoding:'utf8'});
+  t?.after(() => {
+    if (fs.existsSync(path.join(temp,'overview.cjs'))) control('removeCore');
+    if (path.dirname(path.resolve(temp)) === path.resolve(os.tmpdir())) fs.rmSync(temp,{recursive:true,force:true});
+  });
+  return {temp,env,control};
+}
+
+test('an upgrade keeps the current and previous releases and prunes older ones by their receipts', t => {
+  const {temp,control} = sandbox(t);
+  control('installCore');
+  const releases = path.join(temp,'releases');
+  const current = JSON.parse(fs.readFileSync(path.join(temp,'active.json'),'utf8')).release;
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(releases,current,'.files.json'),'utf8')),Object.keys(require('../setup.cjs').files));
+  const fake = name => {
+    const dir = path.join(releases,name);
+    fs.mkdirSync(path.join(dir,'claude','server'),{recursive:true});
+    for (const file of ['overview.cjs','claude/server/mcp_server.cjs']) fs.writeFileSync(path.join(dir,file),'old');
+    return dir;
+  };
+  const older = fake('1.3.0-aaaaaaaaaaaaaaaa'), previous = fake('1.4.0-bbbbbbbbbbbbbbbb'), custom = fake('1.2.0-cccccccccccccccc');
+  fs.writeFileSync(path.join(older,'retired.bin'),'only listed by its own receipt');
+  fs.writeFileSync(path.join(older,'.files.json'),JSON.stringify(['retired.bin','../escape.txt']));
+  fs.writeFileSync(path.join(releases,'escape.txt'),'outside');
+  fs.writeFileSync(path.join(custom,'my-notes.txt'),'user file');
+  // Simulate that 1.4.0 was active, and that its panel can no longer be stopped.
+  fs.writeFileSync(path.join(temp,'active.json'),JSON.stringify({product:'jimi-observer',version:'1.4.0',release:'1.4.0-bbbbbbbbbbbbbbbb'}));
+  control('installCore');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(temp,'active.json'),'utf8')).previous,'1.4.0-bbbbbbbbbbbbbbbb');
+  assert.equal(fs.existsSync(older),false);
+  assert.equal(fs.readFileSync(path.join(previous,'overview.cjs'),'utf8'),'old');
+  assert.deepEqual(fs.readdirSync(custom),['my-notes.txt']);
+  assert.equal(fs.readFileSync(path.join(releases,'escape.txt'),'utf8'),'outside');
+  control('installCore');
+  assert.ok(fs.existsSync(previous),'a repeated install keeps the release running hosts may still use');
+  control('removeCore');
+  assert.deepEqual(fs.readdirSync(releases).sort(),['1.2.0-cccccccccccccccc','escape.txt']);
+});
+
+test('removal finishes leftovers even after an earlier attempt already deleted the install record', t => {
+  const {temp,control} = sandbox(t);
+  control('installCore');
+  const cache = path.join(temp,'native-cache');
+  fs.mkdirSync(cache,{recursive:true});
+  // Only the Windows panel compiles native libraries; macOS never touches this folder.
+  if (process.platform === 'win32') fs.writeFileSync(path.join(cache,'PanelHost-4-0123456789abcdef.dll'),'dll');
+  fs.writeFileSync(path.join(cache,'mine.txt'),'keep');
+  fs.writeFileSync(path.join(temp,'panel.log'),'log');
+  fs.rmSync(path.join(temp,'active.json'));
+  assert.match(control('removeCore'),/共享程序已卸载/);
+  assert.deepEqual(fs.readdirSync(cache),['mine.txt']);
+  for (const file of ['releases','overview.cjs','instance.key','panel.log']) assert.equal(fs.existsSync(path.join(temp,file)),false,file);
+  assert.match(control('removeCore'),/共享程序已卸载/);
+});
+
+test('a library held by an open widget is reported and cleaned by the next removal',{skip:process.platform !== 'win32'}, async t => {
+  const {temp,control} = sandbox(t);
+  control('installCore');
+  const cache = path.join(temp,'native-cache');
+  fs.mkdirSync(cache,{recursive:true});
+  const panel = path.join(cache,'PanelHost-4-0123456789abcdef.dll'), editor = path.join(cache,'VSCodeWindow-4-0123456789abcdef.dll');
+  for (const file of [panel,editor]) fs.writeFileSync(file,'dll');
+  // The panel library is released shortly after --stop; the editor keeps its library until it closes.
+  const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+  const holder = require('node:child_process').spawn(ps,['-NoProfile','-NonInteractive','-Command',
+    "$a=[IO.File]::Open($env:EDITOR_DLL,'Open','Read','None'); $b=[IO.File]::Open($env:PANEL_DLL,'Open','Read','None');" +
+    "[Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 1200; $b.Close(); [void][Console]::In.ReadLine(); $a.Close()"],
+    {env:{...process.env,EDITOR_DLL:editor,PANEL_DLL:panel},windowsHide:true});
+  t.after(() => holder.kill());
+  await new Promise((resolve,reject) => {holder.stdout.on('data',d => String(d).includes('ready') && resolve()); holder.once('exit',reject);});
+  const first = control('removeCore');
+  assert.match(first,/1 个文件正被占用/);
+  assert.equal(fs.existsSync(panel),false);
+  assert.equal(fs.existsSync(editor),true);
+  for (const file of ['active.json','overview.cjs','releases']) assert.equal(fs.existsSync(path.join(temp,file)),false,file);
+  holder.stdin.end('\n');
+  await new Promise(resolve => holder.once('exit',resolve));
+  assert.doesNotMatch(control('removeCore'),/正被占用/);
+  assert.equal(fs.existsSync(cache),false);
+});
+
+test('user installation repairs an interrupted copy and uninstall preserves personal files', async () => {
+  const {temp,control} = sandbox();
   try {
     control('installCore');
     const marker = fs.readFileSync(path.join(temp,'active.json'),'utf8');

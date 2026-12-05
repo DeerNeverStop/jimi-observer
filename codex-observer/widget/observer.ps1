@@ -5,10 +5,12 @@ param([switch]$Check,
       [switch]$VSCode,
       [string]$ExtensionRoot,
       [string]$EditorPath,
-      [string]$CheckCaptureDirectory)
+      [string]$CheckCaptureDirectory,
+      [int]$HostPid = 0)
 
 $ErrorActionPreference = 'Stop'
-# Exit 23 tells the MCP parent to retry after the other owner's pipe closes.
+# Exit 23: another companion already owns this desktop session.
+# Exit 24: the MCP host is a CLI or IDE client, not the Codex desktop app.
 $mutex = $null
 $dialogueWorker = @{ Process = $null; Engine = $null; Directory = $PSScriptRoot }
 function Stop-DialogueWorker {
@@ -19,7 +21,9 @@ function Stop-DialogueWorker {
 function Start-DialogueWorker {
     if ($null -eq $dialogueWorker.Engine) {
         $scriptFile = Join-Path $dialogueWorker.Directory 'dialogue.js'
-        $dialogueWorker.Engine = [CodexObserver.DialogueEngine]::FromFile($scriptFile)
+        # The self-check reports a malformed catalog; a running companion falls back to built-in lines.
+        $dialogueWorker.Engine = if ($Check) { [CodexObserver.DialogueEngine]::FromFile($scriptFile) }
+            else { [CodexObserver.DialogueEngine]::FromFileOrDefault($scriptFile) }
         $dialogueWorker.Process = $dialogueWorker.Engine
     }
 }
@@ -83,6 +87,13 @@ try {
             (Join-Path $PSScriptRoot 'FeedbackAudio.cs')
         ) @('System','System.Core','System.Windows.Forms','WindowsBase','PresentationCore','PresentationFramework','System.Xaml')
     }
+    if (!$Check -and !$VSCode -and $HostPid -gt 0 -and [CodexObserver.DesktopWindow]::DesktopHostState($HostPid) -eq 0) {
+        # CLI and IDE sessions keep the text tools; the desktop app starts its own companion.
+        [Console]::Out.WriteLine('host-gone')
+        [Console]::Out.Flush()
+        if ($mutex) { $mutex.Dispose(); $mutex = $null }
+        exit 24
+    }
     if ($VSCode) {
         if (!$ExtensionRoot -or (!$Check -and !$EditorPath)) { throw 'Missing VS Code extension or executable path' }
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -139,7 +150,7 @@ try {
         Topic = ''; BubbleReply = ''; HoverBubble = $false; MotionUntil=[datetime]::MinValue
         PrefsNext=[datetime]::MinValue; DisplayScale=0.0; FullMotion=$null
         Opened = $false; Quota = ''; AnnouncedQuota = ''; QuotaFresh = $false
-        ExhaustedSession = ''; PendingRevivalUntil = [datetime]::MinValue; FastTrackUntil = [datetime]::MinValue
+        ExhaustedSeen = $false; PendingRevivalUntil = [datetime]::MinValue; FastTrackUntil = [datetime]::MinValue
         HostCheckNext = [datetime]::UtcNow.AddSeconds(25); HostMissingCount = 0
         X = $null; Y = $null; Scale = $null; LastVisible = $null
     }
@@ -345,7 +356,6 @@ try {
         $firstBinding = $sessionChanged -and -not $ui.SessionId -and $ui.Topic -eq 'opening'
         if ($sessionChanged) {
             $ui.SessionId = $sessionId
-            if ($sessionId -and $sessionId -ne $ui.ExhaustedSession) { $ui.ExhaustedSession = '' }
             if (-not $firstBinding) { Reset-Interaction }
         } elseif ($ui.Topic -eq 'quotaRevived' -and -not $positive) {
             Clear-Speech
@@ -360,9 +370,10 @@ try {
         $watching = $ui.LastVisible -eq $true -and $portrait.Visibility -eq 'Visible'
         if (-not $positive) {
             $ui.PendingRevivalUntil = [datetime]::MinValue
-            if ($watching -and $ui.Quota -eq 'quotaEmpty') { $ui.ExhaustedSession = $sessionId }
-        } elseif ($message.announceRevival -eq $true -and $sessionId -and $ui.ExhaustedSession -eq $sessionId -and $watching) {
-            $ui.ExhaustedSession = ''
+            # Quota is account-wide: an exhaustion seen in one chat can revive in another.
+            if ($watching -and $ui.Quota -eq 'quotaEmpty') { $ui.ExhaustedSeen = $true }
+        } elseif ($message.announceRevival -eq $true -and $sessionId -and $ui.ExhaustedSeen -and $watching) {
+            $ui.ExhaustedSeen = $false
             $ui.PendingRevivalUntil = $now.AddSeconds(8)
         }
         $manualActive = $ui.ManualSpeech -and $now -lt $ui.BubbleUntil

@@ -1,13 +1,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const childProcess = require('node:child_process');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const { PassThrough } = require('node:stream');
 const test = require('node:test');
-const {createWidgetSampler, ensureWidgetDaemon, widgetPipeName} = require('../server/widget.cjs');
+const {createWidgetSampler, ensureWidgetDaemon, widgetPipeName, codexHomeIdentity, startWidget} = require('../server/widget.cjs');
 const {createQuotaRevivalTracker} = require('../server/quota-revival.js');
 
 const start = Date.parse('2026-01-01T00:00:00Z');
@@ -38,6 +40,15 @@ test('a fresh view can display recent results quietly, including after wake or a
   sample(working, start + 25000);
   sample(null, start + 26000);
   assert.equal(sample({...completed, turnOutcomeAt: null}, start + 27000).state, 'idle');
+});
+
+test('a brief look at another chat does not hide the watched chat’s completion', () => {
+  const sample = createWidgetSampler();
+  sample(working, start);
+  sample({...working, id: 'b'}, start + 1000);
+  const back = sample({...completed, turnOutcomeAt: new Date(start + 1500).toISOString()}, start + 2000);
+  assert.equal(back.state, 'done');
+  assert.equal(back.announceCompletion, true);
 });
 
 test('old clients can report completion or interruption without an event timestamp', () => {
@@ -83,7 +94,7 @@ test('every exhausted window must recover and a different limit with the same ti
   assert.equal(corrected(snapshot(90, quota(300, 10, 1100, 5000), quota(10080, 10, 1100, 9000)), start + 1200), false);
 });
 
-test('resuming the same chat preserves an observed quota reset, while switching chat or correcting it early stays quiet', () => {
+test('resuming or switching chat preserves an observed account quota reset, while correcting it early stays quiet', () => {
   const history = createQuotaRevivalTracker();
   const empty = snapshot(0, quota(300, 100, 100, 1000));
   const fresh = snapshot(90, quota(300, 10, 1100, 9000));
@@ -95,12 +106,39 @@ test('resuming the same chat preserves an observed quota reset, while switching 
   assert.equal(after.announceCompletion, false);
   assert.equal(after.announceRevival, true);
 
-  for (const intervening of [{...working, id: 'b'}, snapshot(5, quota(300, 95, 800, 1000))]) {
+  // Rate limits belong to the account: another chat reports the same windows.
+  for (const intervening of [{...working, id: 'b'}, {...empty, id: 'b'}]) {
     const sample = createWidgetSampler();
     sample(empty, start + 500);
     sample(intervening, start + 900);
+    assert.equal(sample(fresh, start + 1500).announceRevival, true);
+  }
+  for (const id of ['a', 'b']) {
+    const sample = createWidgetSampler();
+    sample(empty, start + 500);
+    sample({...snapshot(5, quota(300, 95, 800, 1000)), id}, start + 900);
     assert.equal(sample(fresh, start + 1500).announceRevival, false);
   }
+});
+
+test('spellings of the default or a custom CODEX_HOME elect the same widget owner', t => {
+  const prevHome = process.env.CODEX_HOME;
+  t.after(() => { if (prevHome == null) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome; });
+  const standard = path.join(os.homedir(), '.codex');
+  assert.equal(codexHomeIdentity(''), '');
+  assert.equal(codexHomeIdentity(standard), '');
+  assert.equal(codexHomeIdentity(standard + path.sep), '');
+  delete process.env.CODEX_HOME;
+  const unset = widgetPipeName();
+  process.env.CODEX_HOME = standard + path.sep;
+  assert.equal(widgetPipeName(), unset);
+  const custom = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-id-'));
+  t.after(() => fs.rmSync(custom, {recursive: true, force: true}));
+  assert.notEqual(codexHomeIdentity(custom), '');
+  assert.equal(codexHomeIdentity(custom + path.sep), codexHomeIdentity(custom));
+  if (process.platform === 'win32') assert.equal(codexHomeIdentity(custom.toUpperCase()), codexHomeIdentity(custom));
+  process.env.CODEX_HOME = custom;
+  assert.notEqual(widgetPipeName(), unset);
 });
 
 test('ensureWidgetDaemon skips spawning when pipe is active and spawns detached daemon when absent', {skip: process.platform !== 'win32'}, async t => {
@@ -133,6 +171,67 @@ test('ensureWidgetDaemon skips spawning when pipe is active and spawns detached 
   await new Promise(r => setTimeout(r, 80));
   assert.equal(spawns.length, 1);
   assert.equal(spawns[0].cmd, process.execPath);
-  assert.deepEqual(spawns[0].args, [path.resolve(__dirname, '..', 'server', 'widget.cjs'), '--daemon']);
+  // The app-server parent is passed on so the view can tell the desktop app from a CLI or IDE.
+  assert.deepEqual(spawns[0].args, [path.resolve(__dirname, '..', 'server', 'widget.cjs'), '--daemon', '--host-pid', String(process.ppid)]);
   assert.equal(spawns[0].opts.detached, true);
+});
+
+// The daemon owns the pipe for its whole life: a crashed view is relaunched,
+// while another owner (23), a CLI/IDE host (24), host-gone or a removed plugin end it.
+test('widget daemon relaunches a crashed view and exits for a taken session, a non-desktop host or a removed plugin', {skip: process.platform !== 'win32'}, async t => {
+  const prev = {home: process.env.CODEX_HOME, off: process.env.CODEX_OBSERVER_NO_WIDGET};
+  t.after(() => {
+    for (const [key, value] of [['CODEX_HOME', prev.home], ['CODEX_OBSERVER_NO_WIDGET', prev.off]]) {
+      if (value == null) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-daemon-life-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  process.env.CODEX_HOME = dir;
+  process.env.CODEX_OBSERVER_NO_WIDGET = '0';
+  const script = path.join(dir, 'observer.ps1');
+  const spawns = [];
+  const exits = [];
+  t.mock.method(childProcess, 'spawn', (cmd, args) => {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stdin.resume();
+    spawns.push({args, proc});
+    return proc;
+  });
+  t.mock.method(process, 'exit', code => { exits.push(code); });
+  const telemetry = {snapshot: async () => ({selected: null})};
+  const until = async check => {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(check());
+  };
+  const listening = () => new Promise(resolve => {
+    const probe = net.createConnection(widgetPipeName());
+    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('error', () => resolve(false));
+  });
+
+  for (const [ending, removeScript] of [[proc => proc.emit('exit', 23)], [proc => proc.emit('exit', 24)],
+    [proc => proc.stdout.write('host-gone\n')], [proc => proc.emit('exit', 1), true]]) {
+    fs.writeFileSync(script, '');
+    spawns.length = 0;
+    exits.length = 0;
+    const stop = startWidget(telemetry, {daemon: true, script, hostPid: 4242, relaunchMs: 5});
+    try {
+      await until(() => spawns.length === 1);
+      assert.deepEqual(spawns[0].args.slice(-2), ['-HostPid', '4242']);
+      spawns[0].proc.emit('exit', 1);
+      await until(() => spawns.length === 2);
+      assert.deepEqual(exits, []);
+      assert.equal(await listening(), true, 'a relaunch keeps the session lock');
+      if (removeScript) fs.rmSync(script);
+      ending(spawns[1].proc);
+      await until(() => exits.length === 1);
+      assert.deepEqual(exits, [0]);
+      assert.equal(await listening(), false);
+      await new Promise(r => setTimeout(r, 30));
+      assert.equal(spawns.length, 2);
+    } finally { stop(); }
+  }
 });

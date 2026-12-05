@@ -17,11 +17,14 @@
       { "command": "jimi.wake", "category": "基米", "title": "唤醒 AI 娘" },
       { "command": "jimi.pickModel", "category": "基米", "title": "选择模型" },
       { "command": "jimi.openOverview", "category": "基米", "title": "打开桌面用量观察台" },
+      { "command": "jimi.enableWorkbench", "category": "基米", "title": "启用窗内角色（会修改 VS Code 安装文件）" },
       { "command": "jimi.restoreWorkbench", "category": "基米", "title": "还原 VS Code 原始窗口文件" }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "jimi.openOverview", "when": "isWindows || isMac" }
+        { "command": "jimi.openOverview", "when": "isWindows || isMac" },
+        { "command": "jimi.enableWorkbench", "when": "isWindows" },
+        { "command": "jimi.restoreWorkbench", "when": "isWindows" }
       ]
     },
     "configuration": {
@@ -43,6 +46,7 @@
   "scripts": {
     "test": "node --test tests/*.test.cjs",
     "vscode:prepublish": "node scripts/prepare.cjs",
+    "vscode:uninstall": "node ./src/uninstall.cjs",
     "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-star-activation --out jimi-companion.vsix"
   },
   "files": ["src/*.cjs", "webview/*.html", "characters/*/dialogue.js", "characters/*/frames/*.png", "native/widget/*.cs", "native/widget/*.ps1", "native/widget/*.xaml", "native/macos/*.swift", "native/assets/sounds/*.wav", "widget/characters.woff", "widget/*.png", "README.md", "NOTICES.md", "LICENSE", "LICENSES/*.txt"],

@@ -51,3 +51,24 @@ test('enforces the total limit before allocating selection text and never trunca
   assert.throws(() => captureSelection(large.api), /32,768.*缩小选区/);
   assert.deepEqual(large.reads, []);
 });
+
+test('a workspace-relative file name, language and 1-based line spans travel with the selection', () => {
+  const pos = (offset, line, character) => ({offset, line, character,
+    compareTo: other => offset - other.offset, isAfter: other => offset > other.offset});
+  const span = (a, b) => ({start: a, end: b, isEmpty: a.offset === b.offset});
+  const text = 'line1\nline2\nline3\nline4\n';
+  const document = {
+    uri: {path: '/c:/Users/someone/project/src/app.ts', fsPath: 'c:\Users\someone\project\src\app.ts'},
+    languageId: 'typescript',
+    offsetAt: position => position.offset,
+    getText: range => text.slice(range.start.offset, range.end.offset)
+  };
+  // The second selection ends at the start of line 4, which therefore is not part of it.
+  const selections = [span(pos(0, 0, 0), pos(3, 0, 3)), span(pos(12, 2, 0), pos(18, 3, 0))];
+  const inside = {window: {activeTextEditor: {document, selections}}, workspace: {asRelativePath: () => 'src/app.ts'}};
+  assert.deepEqual(captureSelection(inside), {
+    selections: ['lin', 'line3\n'], file: 'src/app.ts', languageId: 'typescript', lines: [[1, 1], [3, 3]]
+  });
+  const outside = {window: {activeTextEditor: {document, selections}}, workspace: {asRelativePath: uri => uri.fsPath}};
+  assert.equal(captureSelection(outside).file, 'app.ts', 'an absolute path (with the account name) is never sent');
+});

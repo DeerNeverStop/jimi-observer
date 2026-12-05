@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import http.client
 import json
 import math
 import os
+import queue
 import random
 import subprocess
 import sys
@@ -15,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 import winreg
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +51,7 @@ DEFAULT_PET_SIZE = 116
 DEFAULT_BUBBLE_SECONDS = 8
 FRAMES = ("idle", "think", "strict", "shy", "proud", "tsundere", "tired", "dizzy", "dead", "revived")
 QUOTA_FRAMES = {"quotaLow": "dizzy", "quotaEmpty": "dead"}
+EXIT_ALREADY_RUNNING = 3  # must match WIDGET_EXIT_ALREADY_RUNNING in server/mcp_server.cjs
 
 
 def bezier(x1: float, y1: float, x2: float, y2: float) -> QtCore.QEasingCurve:
@@ -429,7 +433,10 @@ class LocalServerBridge:
 
     def ensure_started(self) -> bool:
         info = self._read_server_info()
-        if info and self._probe_health(int(info["port"]), str(info["token"])):
+        # A server whose widget has died exits within seconds (it watches --parent-pid), so it is not reused.
+        owner = int((info or {}).get("ownerPid") or 0)
+        orphaned = owner > 0 and owner != os.getpid() and not is_pid_alive(owner)
+        if info and not orphaned and self._probe_health(int(info["port"]), str(info["token"])):
             self.port = int(info["port"])
             self.token = str(info["token"])
             self._owns_server = False
@@ -439,7 +446,7 @@ class LocalServerBridge:
         creationflags = 0x08000000 if os.name == "nt" else 0
         try:
             self._proc = subprocess.Popen(
-                [node_exe, str(SERVER_SCRIPT)],
+                [node_exe, str(SERVER_SCRIPT), "--parent-pid", str(os.getpid())],
                 cwd=str(PROJECT_ROOT),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -453,10 +460,18 @@ class LocalServerBridge:
         while time.time() < deadline:
             time.sleep(0.18)
             info = self._read_server_info()
-            if info and self._probe_health(int(info["port"]), str(info["token"])):
+            if info and int(info.get("ownerPid") or 0) in (0, os.getpid()) and \
+                    self._probe_health(int(info["port"]), str(info["token"])):
                 self.port = int(info["port"])
                 self.token = str(info["token"])
                 return True
+        # The widget is about to exit with an error; do not leave the server it started behind.
+        try:
+            self._proc.terminate()
+        except Exception:
+            pass
+        self._proc = None
+        self._owns_server = False
         return False
 
     def get_json(self, path: str, timeout: float = 2.5) -> Optional[dict[str, Any]]:
@@ -923,8 +938,20 @@ class HeatmapGridWidget(QtWidgets.QWidget):
                 p.drawRoundedRect(rect.adjusted(0.8, 0.8, -0.8, -0.8), 3.5, 3.5)
 
 
+_DASHBOARDS: "weakref.WeakSet[DashboardWindow]" = weakref.WeakSet()
+
+
+@atexit.register
+def _stop_dashboard_workers() -> None:
+    # A request thread still parked in the queue while Qt tears down crashes the interpreter on exit.
+    for board in list(_DASHBOARDS):
+        board.stop_worker()
+
+
 class DashboardWindow(QtWidgets.QMainWindow):
     """Claude-native adaptive dark/light PySide6 Observer Dashboard."""
+
+    fetched = QtCore.Signal(object, object)
 
     def __init__(self, bridge: LocalServerBridge, dark: bool, dialogue: Dialogue) -> None:
         super().__init__()
@@ -934,6 +961,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._selected_conv_id: str = ""
         self._daily_days: list[dict[str, Any]] = []
         self._daily_range: int = 14
+        # Requests run in order on one worker thread so a slow server never freezes the window.
+        self._jobs: queue.Queue[tuple[str, float, Any]] = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._pending = 0
+        self.fetched.connect(self._on_fetched)
+        _DASHBOARDS.add(self)
         pal = theme_palette(dark)
 
         self.setWindowTitle("克劳德大小姐观察台 · Claude Observer")
@@ -1174,11 +1207,53 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _fetch(self, path: str, done: Any, timeout: float = 2.5) -> None:
+        self._pending += 1
+        self._jobs.put((path, timeout, done))
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._fetch_loop, daemon=True)
+            self._worker.start()
+
+    def stop_worker(self, timeout: float = 4.0) -> None:
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            self._jobs.put(None)
+            worker.join(timeout)
+
+    def _fetch_loop(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            path, timeout, done = job
+            data = self.bridge.get_json(path, timeout=timeout)
+            try:
+                self.fetched.emit(done, data)
+            except RuntimeError:  # window already destroyed during shutdown
+                return
+
+    def _on_fetched(self, done: Any, data: Any) -> None:
+        self._pending -= 1
+        done(data)
+
+    def wait_idle(self, timeout: float = 6.0) -> None:
+        """Process events until queued requests have rendered (self-test captures)."""
+        deadline = time.monotonic() + timeout
+        while self._pending and time.monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.01)
+
     def refresh_all(self, force: bool = False) -> None:
-        st = self.bridge.get_json(f"/api/status?refresh={'1' if force else '0'}", timeout=3.0)
+        flag = "1" if force else "0"
+        self._fetch(f"/api/status?refresh={flag}", self._on_status, timeout=3.0)
+        self._fetch(f"/api/daily-tokens?days=126&refresh={flag}", self._on_daily, timeout=3.0)
+
+    def _on_status(self, st: Any) -> None:
         if st and st.get("ok"):
             self._render_status(st)
-        dl = self.bridge.get_json(f"/api/daily-tokens?days=126&refresh={'1' if force else '0'}", timeout=3.0)
+        self._load_handoff()
+
+    def _on_daily(self, dl: Any) -> None:
         if dl and dl.get("ok"):
             self._daily_days = dl.get("days") or []
             self.hm_widget.set_days(self._daily_days)
@@ -1187,7 +1262,6 @@ class DashboardWindow(QtWidgets.QMainWindow):
                 f"连续活跃 {dl.get('streakDays', 0)} 天 · 历史累计 {fmt_tokens(at.get('totalTokens'))}（缓存 {at.get('cacheHitPct', 0)}%）"
             )
             self._render_daily_table()
-        self._load_handoff()
 
     def _render_status(self, st: dict[str, Any]) -> None:
         self.lbl_sub.setText(
@@ -1270,7 +1344,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._load_handoff()
 
     def _load_breakdown(self, conv_id: str) -> None:
-        bd = self.bridge.get_json(f"/api/context-breakdown?convId={urllib.parse.quote(conv_id)}", timeout=2.5)
+        self._fetch(f"/api/context-breakdown?convId={urllib.parse.quote(conv_id)}", self._render_breakdown)
+
+    def _render_breakdown(self, bd: Any) -> None:
         if not bd or not bd.get("ok"):
             return
         c = bd.get("conversation") or {}
@@ -1313,7 +1389,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.tbl_daily.resizeColumnsToContents()
 
     def _load_handoff(self) -> None:
-        res = self.bridge.get_json(f"/api/handoff-summary?convId={urllib.parse.quote(self._selected_conv_id)}", timeout=2.5)
+        self._fetch(f"/api/handoff-summary?convId={urllib.parse.quote(self._selected_conv_id)}", self._render_handoff)
+
+    def _render_handoff(self, res: Any) -> None:
         if res and res.get("ok"):
             self.lbl_ho_title.setText(f"Smart Handoff · {res.get('projectName', 'Claude')}")
             self.txt_handoff.setPlainText(str(res.get("markdown") or ""))
@@ -2216,21 +2294,28 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.dashboard.open_tab(tab)
 
     def copy_smart_handoff(self) -> None:
-        conv_id = (self.status or {}).get("activeConv", {}).get("id", "") if self.status else ""
+        # activeConv is null until a Claude Code session exists.
+        conv_id = ((self.status or {}).get("activeConv") or {}).get("id") or ""
         res = self.bridge.get_json(f"/api/handoff-summary?convId={urllib.parse.quote(str(conv_id))}")
-        if res and res.get("ok") and res.get("markdown"):
+        ok = bool(res and res.get("ok") and res.get("markdown"))
+        if ok:
             QtWidgets.QApplication.clipboard().setText(str(res["markdown"]))
-            if not self._collapsed and not self._review_bubble_visible():
-                self._ambient_scene = ""
-                self.dialogue.clear_reply()
-                self.bubble.show_bubble(
-                    "📋 已复制交接提示词！",
-                    f"已将「{res.get('projectName', 'Claude')}」的 Smart Handoff 写入剪贴板，可直接粘贴到新对话。",
-                    self.dialogue.first("handoffFooter"),
-                    mode="complete",
-                    auto_hide_ms=4000,
-                )
-                self._position_bubble()
+        if self._collapsed or self._review_bubble_visible():
+            return
+        self._ambient_scene = ""
+        self.dialogue.clear_reply()
+        if ok:
+            self.bubble.show_bubble(
+                "📋 已复制交接提示词！",
+                f"已将「{res.get('projectName', 'Claude')}」的 Smart Handoff 写入剪贴板，可直接粘贴到新对话。",
+                self.dialogue.first("handoffFooter"),
+                mode="complete",
+                auto_hide_ms=4000,
+            )
+        else:
+            self.bubble.show_bubble("📋 交接提示词", "暂时没有可交接的会话，开始一段 Claude Code 会话后再试。",
+                                    auto_hide_ms=3000)
+        self._position_bubble()
 
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.prefs, self._dark, shared=self.feedback.shared)
@@ -2495,7 +2580,7 @@ def _run_self_test(widget: ClaudeMascotWidget, out_dir: Path) -> None:
 
     widget.open_dashboard("overview")
     assert widget.dashboard is not None
-    QtWidgets.QApplication.processEvents()
+    widget.dashboard.wait_idle()
     _grab(widget.dashboard, "13_dashboard_overview_dark.png")
 
     widget.dashboard.tabs.setCurrentIndex(1)
@@ -2528,7 +2613,8 @@ def main() -> int:
     )
     mutex = acquire_single_instance_mutex(mutex_name)
     if mutex is None:
-        return 0
+        # mcp_server.cjs retries later on this code, e.g. while the previous widget is still closing.
+        return EXIT_ALREADY_RUNNING
 
     QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -2540,6 +2626,8 @@ def main() -> int:
 
     bridge = LocalServerBridge()
     if not bridge.ensure_started():
+        if sys.stderr:  # captured into mcp.log by mcp_server.cjs
+            sys.stderr.write(f"claude-observer: local HTTP server ({SERVER_SCRIPT}) did not start within 8 s\n")
         return 1
 
     widget = ClaudeMascotWidget(bridge)

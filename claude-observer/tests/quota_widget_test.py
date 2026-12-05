@@ -2,8 +2,10 @@
 import os
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -55,6 +57,10 @@ class QuotaWidgetTest(unittest.TestCase):
         self.w.detail_card.close()
         self.w.close()
         self.w.dialogue.close()
+        # Destroy each test's windows now; leaving dozens for interpreter shutdown can crash PySide6 on exit.
+        for window in (self.w.bubble, self.w.detail_card, self.w):
+            window.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
 
     def host_visible(self, visible):
         self.tracker.find_claude_window.return_value = self.host if visible else None
@@ -779,6 +785,93 @@ finally:
         env = {**os.environ, "QT_QPA_PLATFORM": "windows", "PYTHONIOENCODING": "utf-8"}
         subprocess.run([sys.executable, "-c", program], env=env, check=True,
                        cwd=Path(__file__).resolve().parents[1] / "widget", timeout=15)
+
+    def test_handoff_copy_without_a_session_explains_instead_of_raising(self):
+        self.w._opening_pending = False
+        self.host_visible(True)
+        self.w.status = {"ok": True, "activeConv": None}
+        self.w.bridge.get_json.return_value = {"ok": False, "error": "暂无会话"}
+        self.w.copy_smart_handoff()
+        self.assertTrue(self.w.bridge.get_json.call_args[0][0].endswith("convId="))
+        self.assertIn("暂时没有可交接的会话", self.body())
+        self.w.status = {"ok": True, "activeConv": {"id": "abc"}}
+        self.w.bridge.get_json.return_value = {"ok": True, "markdown": "# 交接", "projectName": "demo"}
+        self.w.copy_smart_handoff()
+        self.assertTrue(self.w.bridge.get_json.call_args[0][0].endswith("convId=abc"))
+        self.assertEqual(QtWidgets.QApplication.clipboard().text(), "# 交接")
+        self.assertIn("demo", self.body())
+
+    def test_dashboard_requests_run_in_order_off_the_gui_thread(self):
+        gui = threading.current_thread()
+        seen = []
+        def slow(path, timeout=2.5):
+            seen.append((path.split("?")[0], threading.current_thread() is gui))
+            time.sleep(.2)
+            if path.startswith("/api/status"):
+                conv = {"id": "c1", "contextPct": 42, "modelShort": "Opus", "projectName": "demo", "title": "t"}
+                return {"ok": True, "totalConversations": 1, "quota": {}, "today": {}, "activeConv": conv, "conversations": [conv]}
+            if path.startswith("/api/handoff-summary"):
+                return {"ok": True, "markdown": "交接内容", "projectName": "demo"}
+            return None
+        self.w.bridge.get_json.side_effect = slow
+        dash = cw.DashboardWindow(self.w.bridge, False, self.w.dialogue)
+        self.addCleanup(dash.deleteLater)
+        self.addCleanup(dash.close)
+        self.addCleanup(dash.stop_worker)
+        started = time.monotonic()
+        dash.refresh_all(force=True)
+        self.assertLess(time.monotonic() - started, .15, "the window must not wait for the server")
+        dash.wait_idle(5)
+        self.assertEqual(dash._pending, 0)
+        self.assertEqual(dash._kpis["ctx"][0].text(), "42.0%")
+        self.assertEqual(dash.txt_handoff.toPlainText(), "交接内容")
+        self.assertEqual([p for p, _ in seen], ["/api/status", "/api/daily-tokens", "/api/context-breakdown", "/api/handoff-summary"])
+        self.assertFalse(any(on_gui for _, on_gui in seen))
+
+
+class ServerBridgeTest(unittest.TestCase):
+    """The widget's local HTTP server: reuse, ownership and cleanup."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="claude-bridge-")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.enterContext(patch.dict(os.environ, {"CLAUDE_OBSERVER_DATA_DIR": self.folder}))
+        self.bridge = cw.LocalServerBridge()
+        self.started = []
+
+    def publish(self, **info):
+        (Path(self.folder) / "server_info.json").write_text(json.dumps({"port": 1234, "token": "t", **info}), encoding="utf-8")
+
+    def popen(self, args, **kwargs):
+        self.started.append(args)
+        self.publish(port=5678, ownerPid=os.getpid())
+        return Mock()
+
+    def test_server_of_a_dead_widget_is_replaced_by_one_watching_this_widget(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.publish(ownerPid=gone.pid)
+        with patch.object(cw.LocalServerBridge, "_probe_health", return_value=True), \
+                patch.object(cw.subprocess, "Popen", self.popen), patch.object(cw.time, "sleep"):
+            self.assertTrue(self.bridge.ensure_started())
+        self.assertEqual(self.started[0][1:], [str(cw.SERVER_SCRIPT), "--parent-pid", str(os.getpid())])
+        self.assertEqual((self.bridge.port, self.bridge._owns_server), (5678, True))
+
+    def test_server_of_a_running_widget_is_reused(self):
+        self.publish(ownerPid=os.getppid())
+        with patch.object(cw.LocalServerBridge, "_probe_health", return_value=True), \
+                patch.object(cw.subprocess, "Popen", self.popen):
+            self.assertTrue(self.bridge.ensure_started())
+        self.assertEqual((self.started, self.bridge.port, self.bridge._owns_server), ([], 1234, False))
+
+    def test_server_that_never_answers_is_not_left_running(self):
+        proc = Mock()
+        clock = iter([0.0, 1.0, 9.0])
+        with patch.object(cw.subprocess, "Popen", return_value=proc), \
+                patch.object(cw, "time", SimpleNamespace(time=lambda: next(clock), sleep=lambda _: None)):
+            self.assertFalse(self.bridge.ensure_started())
+        proc.terminate.assert_called_once()
+        self.assertFalse(self.bridge._owns_server)
 
 
 if __name__ == "__main__":

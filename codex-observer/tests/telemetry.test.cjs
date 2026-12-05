@@ -172,3 +172,123 @@ test('resolves paginated multi-UUID rollout files to the canonical thread, dedup
   assert.equal(byThread.selection, 'thread');
   assert.equal(byThread.selected.context.percent, 88);
 });
+
+const rowAt = (time, type, payload) => JSON.stringify({ timestamp: new Date(time).toISOString(), type, payload }) + '\n';
+const eventAt = (time, type, data) => rowAt(time, 'event_msg', { type, ...data });
+const limitsAt = (time, used, extra = {}) => eventAt(time, 'token_count', { info: null,
+  rate_limits: { limit_id: 'codex', primary: { window_minutes: 300, used_percent: used, resets_at: 4102444800 }, ...extra } });
+const touch = (file, time) => fs.utimesSync(file, new Date(time), new Date(time));
+
+test('quota is account-wide: every chat shows the newest sample, including chats that never reported one', t => {
+  const { rollout, create } = fixture(t);
+  const thirdId = '00000000-0000-0000-0000-000000000003';
+  const old = rollout(mainId, limitsAt('2026-01-03T00:01:00Z', 90));
+  rollout(childId, limitsAt('2026-01-03T00:02:00Z', 20));
+  touch(old, Date.now() - 60_000);
+  const quiet = rollout(thirdId, event('task_started', { turn_id: 'q' }));
+  touch(quiet, Date.now() - 120_000);
+  const telemetry = create();
+  assert.equal(telemetry.snapshot({ sessionId: mainId }).selected.quotaRemainingPercent, 80);
+  const fresh = telemetry.snapshot({ sessionId: thirdId }).selected;
+  assert.equal(fresh.quotaRemainingPercent, 80);
+  assert.equal(fresh.limits[0].sampledAt, '2026-01-03T00:02:00.000Z');
+  // A later sample in any chat replaces the whole account snapshot.
+  fs.appendFileSync(old, limitsAt('2026-01-03T00:03:00Z', 50));
+  assert.equal(telemetry.snapshot({ sessionId: thirdId }).selected.quotaRemainingPercent, 50);
+});
+
+test('clamps overshooting usage and honors a reached limit unless credits can pay for requests', t => {
+  const { rollout, create } = fixture(t);
+  const file = rollout(mainId, limitsAt('2026-01-03T00:01:00Z', 104));
+  const telemetry = create();
+  const current = () => telemetry.snapshot().selected;
+  assert.equal(current().limits[0].usedPercent, 100);
+  assert.equal(current().quotaRemainingPercent, 0);
+  fs.appendFileSync(file, limitsAt('2026-01-03T00:02:00Z', -3));
+  assert.equal(current().quotaRemainingPercent, 100);
+  fs.appendFileSync(file, limitsAt('2026-01-03T00:03:00Z', 30, { rate_limit_reached_type: 'workspace_member_usage_limit_reached',
+    credits: { has_credits: false, unlimited: false, balance: '0' } }));
+  assert.equal(current().quotaRemainingPercent, 0);
+  assert.deepEqual(current().credits, { unlimited: false, available: false, balance: 0 });
+  fs.appendFileSync(file, limitsAt('2026-01-03T00:04:00Z', 30, { rate_limit_reached_type: 'workspace_member_usage_limit_reached',
+    credits: { has_credits: true, unlimited: false, balance: '12.5' } }));
+  assert.equal(current().quotaRemainingPercent, 70);
+  assert.deepEqual(current().credits, { unlimited: false, available: true, balance: 12.5 });
+  fs.appendFileSync(file, limitsAt('2026-01-03T00:05:00Z', 30));
+  assert.equal(current().credits, null);
+});
+
+test('the shared widget stays on a running or just-finished chat until another chat starts a newer turn', t => {
+  const { rollout, create } = fixture(t);
+  const now = Date.now();
+  const a = rollout(mainId, eventAt(now - 5_000, 'task_started', { turn_id: 'a1' }));
+  const b = rollout(childId, eventAt(now - 60_000, 'task_started', { turn_id: 'b1' }));
+  touch(a, now - 1_000);
+  touch(b, now - 2_000);
+  const telemetry = create();
+  const recent = () => telemetry.snapshot({ recent: true }).selected.id;
+  assert.equal(recent(), mainId);
+  // B writes output for an older turn while A still works: stay with A.
+  fs.appendFileSync(b, token(3));
+  touch(b, now + 1_000);
+  assert.equal(recent(), mainId);
+  // A turn that starts after A's makes B the chat the user is in.
+  fs.appendFileSync(b, eventAt(now, 'task_started', { turn_id: 'b2' }) + eventAt(now, 'task_complete', { turn_id: 'b2' }));
+  touch(b, now + 2_000);
+  assert.equal(recent(), childId);
+  // B just finished: A's background writes do not steal the view yet...
+  fs.appendFileSync(a, token(4));
+  touch(a, now + 3_000);
+  assert.equal(recent(), childId);
+  // ...but once B's result is older than the hold, the latest chat wins again.
+  fs.appendFileSync(b, eventAt(now - 20_000, 'task_complete', { turn_id: 'b2' }));
+  touch(b, now + 2_000);
+  assert.equal(recent(), mainId);
+});
+
+test('between full scans only recent day folders and hot rollouts are listed; a requested missing chat forces a rescan', t => {
+  const { rollout } = fixture(t);
+  const a = rollout(mainId, token(5));
+  const home = path.dirname(path.dirname(path.dirname(path.dirname(path.dirname(a)))));
+  const root = path.join(home, 'sessions');
+  const telemetry = createTelemetry({ home, threadId: '', refreshMs: 0, fullScanMs: 3_600_000 });
+  assert.equal(telemetry.snapshot().selected.id, mainId);
+  const listed = [];
+  const readdir = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (dir, ...rest) => { listed.push(path.resolve(dir)); return readdir(dir, ...rest); });
+
+  const day = new Date();
+  const today = path.join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'));
+  fs.mkdirSync(today, { recursive: true });
+  const newId = '00000000-0000-0000-0000-00000000000b';
+  fs.writeFileSync(path.join(today, 'rollout-now-' + newId + '.jsonl'), row('session_meta', { id: newId }, 0) + token(9));
+  const snap = telemetry.snapshot({ recent: true });
+  assert.equal(snap.selected.id, newId);
+  assert.ok(!listed.includes(path.resolve(root)), 'no walk of the whole history');
+
+  const lateId = '00000000-0000-0000-0000-00000000000c';
+  const archive = path.join(root, '2025', '06', '01');
+  fs.mkdirSync(archive, { recursive: true });
+  fs.writeFileSync(path.join(archive, 'rollout-old-' + lateId + '.jsonl'), row('session_meta', { id: lateId }, 0) + token(7));
+  assert.ok(!telemetry.snapshot({ recent: true }).sessions.some(s => s.id === lateId));
+  const requested = telemetry.snapshot({ sessionId: lateId });
+  assert.equal(requested.selected.id, lateId);
+  assert.equal(requested.selected.context.percent, 7);
+  assert.ok(listed.includes(path.resolve(root)));
+
+  // A hot rollout's new writes reorder the list without a full scan.
+  listed.length = 0;
+  fs.appendFileSync(a, token(6));
+  touch(a, Date.now() + 5_000);
+  assert.equal(telemetry.snapshot({ recent: true }).sessions[0].id, mainId);
+  assert.ok(!listed.includes(path.resolve(root)));
+});
+
+test('recovers the model of a huge rollout whose last turn_context precedes the tail window', t => {
+  const { rollout, create } = fixture(t);
+  rollout(mainId, row('turn_context', { model: 'deep-model' }) + row('response_item', { type: 'turn_context', model: 'decoy' }) +
+    row('response_item', { text: 'x'.repeat(5 * 1024 * 1024) }) + token(8));
+  const s = create().snapshot().selected;
+  assert.equal(s.model, 'deep-model');
+  assert.equal(s.usage.total, 80);
+});

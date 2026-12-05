@@ -1,11 +1,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const {once} = require('node:events');
 const {setTimeout: delay} = require('node:timers/promises');
 const net = require('node:net');
 const {createClaudeSampler, startMacWidget} = require('../server/macos_widget.cjs');
+const {ClaudeTelemetryEngine} = require('../server/telemetry.cjs');
 
 const now = 1736230000000;
 const zero = [0, now - 3000, now + 60000];
@@ -71,6 +75,31 @@ test('Claude announces a visible terminal assistant event once, and clears the t
   get(now+4000,{working:true});
   s.onVisibility(false);
   assert.equal(get(now+5000,{ended:now+4500}).announceCompletion,false);
+});
+
+test('the real telemetry status drives the macOS turn-complete announcement', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mac-turn-'));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const dir = path.join(root, 'projects', 'D--work-demo');
+  fs.mkdirSync(dir, {recursive:true});
+  const file = path.join(dir, 'turn.jsonl');
+  const usage = {input_tokens:3, cache_creation_input_tokens:0, cache_read_input_tokens:50, output_tokens:4};
+  const line = (type, t0, message, extra={}) => JSON.stringify({type, timestamp:new Date(t0).toISOString(), ...extra, message}) + '\n';
+  const start = Date.now() - 2000;
+  fs.writeFileSync(file, line('user', start, {role:'user', content:'跑一下构建'}, {permissionMode:'auto'}) +
+    line('assistant', start + 500, {id:'m1', role:'assistant', stop_reason:'tool_use', usage,
+      content:[{type:'tool_use', id:'tu1', name:'Bash', input:{command:'npm run build'}}]}, {requestId:'r1'}));
+  const engine = new ClaudeTelemetryEngine({claudeCodeDir:root, desktopDataDirs:[], stateDir:root, readOnly:true});
+  const sampler = createClaudeSampler();
+  const working = sampler.snapshot(engine.getStatus({force:true, noBackfill:true}), Date.now());
+  assert.equal(working.state, 'working');
+  fs.appendFileSync(file, line('user', Date.now(), {role:'user', content:[{type:'tool_result', tool_use_id:'tu1', content:'ok'}]}) +
+    line('assistant', Date.now(), {id:'m2', role:'assistant', stop_reason:'end_turn', usage, content:[{type:'text', text:'构建通过'}]}, {requestId:'r2'}));
+  const status = engine.getStatus({force:true, noBackfill:true});
+  assert.ok(Number.isFinite(status.activeConv.turnEndedAt) && status.activeConv.turnEndedAt > 0);
+  const done = sampler.snapshot(status, Date.now());
+  assert.deepEqual([done.state, done.pose, done.announceCompletion], ['done', 'proud', true]);
+  assert.equal(sampler.snapshot(engine.getStatus({force:true, noBackfill:true}), Date.now()).announceCompletion, false);
 });
 
 test('simultaneous Claude connections elect one widget and release ownership to the waiting connection', async t => {

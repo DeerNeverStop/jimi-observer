@@ -110,13 +110,18 @@ function timingSafeTokenEqual(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-function isLoopbackOrigin(origin) {
-  if (!origin) return true;
+// Only loopback names with this server's port are accepted, which defeats DNS rebinding.
+function isOwnHost(host, port) {
+  const value = String(host || '').toLowerCase();
+  return ['127.0.0.1', 'localhost', '[::1]'].some((name) => value === `${name}:${port}` || (port === 80 && value === name));
+}
+
+function isPidAlive(pid) {
   try {
-    const u = new URL(origin);
-    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
-  } catch {
-    return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
   }
 }
 
@@ -152,6 +157,7 @@ class ClaudeObserverHttpServer {
     this.port = Number(options.port ?? process.env.CLAUDE_OBSERVER_PORT ?? 0);
     this.publishEndpoint = options.publishEndpoint !== false;
     this.token = options.token || crypto.randomBytes(24).toString('hex');
+    this.ownerPid = Number(options.ownerPid) || 0;
     this.engine = new ClaudeTelemetryEngine(options.engineOptions || {});
     this.server = null;
     this.actualPort = 0;
@@ -164,20 +170,17 @@ class ClaudeObserverHttpServer {
   }
 
   async _handleRequest(req, res) {
-    const origin = req.headers.origin || '';
-    if (origin && isLoopbackOrigin(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Observer-Token');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    // Every client is same-origin (the dashboard page) or a local program (widget, hub, setup),
+    // so no CORS headers are sent and foreign pages or rebound host names are refused.
+    const host = req.headers.host || '';
+    const origin = req.headers.origin;
+    if (!isOwnHost(host, this.actualPort) || (origin !== undefined && origin.toLowerCase() !== `http://${host.toLowerCase()}`)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
     }
 
     if (req.method === 'OPTIONS') {
-      if (origin && !isLoopbackOrigin(origin)) {
-        res.writeHead(403);
-        res.end();
-        return;
-      }
       res.writeHead(204);
       res.end();
       return;
@@ -186,19 +189,25 @@ class ClaudeObserverHttpServer {
     const urlObj = new URL(req.url || '/', `http://127.0.0.1:${this.actualPort || 80}`);
     const pathname = urlObj.pathname;
 
-    // Serve Web Dashboard UI (loopback only, injects auth token ONLY into same-origin script via secure boot meta?
-    // Wait: keep UI auth safe by issuing token only if requested with valid ?boot= or local loopback WebEngine header;
-    // even better: read token from window.__CLAUDE_OBSERVER_TOKEN__ injected by Qt WebEngine OR loopback page with no CORS!)
+    // The dashboard page carries the API token, so it is served only to a direct navigation
+    // (Sec-Fetch-Site: none, e.g. opened from the widget) or to this origin itself. Local
+    // programs send no Fetch Metadata and can read server_info.json anyway.
     if (req.method === 'GET' && (pathname === '/' || pathname === '/ui.html')) {
+      const site = req.headers['sec-fetch-site'];
+      if (site !== undefined && site !== 'none' && site !== 'same-origin') {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('请从 Claude 娘挂件中打开观察台。');
+        return;
+      }
       try {
         let html = fs.readFileSync(UI_HTML_PATH, 'utf8');
-        // Inject loopback-only runtime token strictly on same-origin direct load (CORS blocks cross-origin reads!)
         const bootScript = `<script>window.__OBSERVER_BOOT__=${JSON.stringify({ token: this.token, port: this.actualPort })};</script>`;
         html = html.replace('<!--__OBSERVER_BOOT__-->', bootScript);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
-          'X-Frame-Options': 'SAMEORIGIN'
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer'
         });
         res.end(html);
       } catch (err) {
@@ -323,6 +332,7 @@ class ClaudeObserverHttpServer {
       pid: process.pid,
       port: this.actualPort,
       token: this.token,
+      ownerPid: this.ownerPid,
       startedAt: Date.now(),
       version: '1.0.0'
     };
@@ -385,7 +395,10 @@ class ClaudeObserverHttpServer {
 }
 
 if (require.main === module) {
-  const srv = new ClaudeObserverHttpServer();
+  // The widget passes its pid so a crashed or killed widget does not leave this server behind.
+  const at = process.argv.indexOf('--parent-pid');
+  const ownerPid = at > 0 ? Number(process.argv[at + 1]) || 0 : 0;
+  const srv = new ClaudeObserverHttpServer({ ownerPid });
   srv
     .start()
     .then(({ port }) => {
@@ -401,6 +414,13 @@ if (require.main === module) {
   };
   process.on('SIGINT', handleExit);
   process.on('SIGTERM', handleExit);
+  if (ownerPid > 0) {
+    const ownerWatch = setInterval(() => {
+      if (isPidAlive(ownerPid)) return;
+      clearInterval(ownerWatch);
+      handleExit();
+    }, 2000);
+  }
 }
 
 module.exports = {

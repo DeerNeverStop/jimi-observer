@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -10,29 +11,38 @@ const { createQuotaRevivalTracker } = require('./quota-revival.js');
 const { overviewScript } = require('./overview.cjs');
 
 // A recent outcome can be shown when opening the window. Only a transition
-// seen in this same visible chat may also start a conversation.
+// seen in the same chat may also start a conversation. Each chat keeps its
+// own last sample, so a brief look at another chat cannot hide it.
 function createWidgetSampler(observeQuota = createQuotaRevivalTracker()) {
-  let previous;
+  const seen = new Map();
+  let current = null;
   let outcomeUntil = 0;
   return function sample(selected, now = Date.now()) {
     const sessionId = selected?.id ?? null;
     const status = selected?.status ?? 'unknown';
     const outcome = selected?.turnOutcome;
     const ended = Date.parse(selected?.turnOutcomeAt);
-    const observedEnd = sessionId !== null && previous?.id === sessionId &&
-      previous.status === 'working' && status === 'idle' &&
+    const previous = sessionId === null ? undefined : seen.get(sessionId);
+    const observedEnd = !!previous && previous.status === 'working' && status === 'idle' &&
       now >= previous.at && now - previous.at <= 10000;
 
     if (status !== 'idle' || !outcome) outcomeUntil = 0;
     else if (Number.isFinite(ended)) outcomeUntil = ended <= now ? ended + 10000 : 0;
     else if (observedEnd) outcomeUntil = now + 10000;
-    else if (sessionId !== previous?.id) outcomeUntil = 0;
+    else if (sessionId !== current) outcomeUntil = 0;
 
     let state = status;
     if (now < outcomeUntil) state = outcome === 'aborted' ? 'interrupted' : 'done';
     const announceCompletion = state === 'done' && observedEnd &&
       (!Number.isFinite(ended) || ended >= previous.at);
-    previous = {id: sessionId, status, at: now};
+    current = sessionId;
+    // A failed read or a missing chat is a gap: nothing before it was observed.
+    if (sessionId === null) seen.clear();
+    else {
+      seen.delete(sessionId);
+      seen.set(sessionId, {status, at: now});
+      if (seen.size > 16) seen.delete(seen.keys().next().value);
+    }
     return {
       state, sessionId, announceCompletion, announceRevival: selected ? observeQuota(selected, now) : false,
       contextPercent: selected?.context?.percent ?? null,
@@ -41,11 +51,28 @@ function createWidgetSampler(observeQuota = createQuotaRevivalTracker()) {
   };
 }
 
+// Spellings of the same CODEX_HOME (case, trailing separator, a junction to
+// ~/.codex) must elect the same owner instead of fighting over the window.
+function codexHomeIdentity(value = process.env.CODEX_HOME) {
+  if (!value) return '';
+  const canonical = file => {
+    let full = path.resolve(file);
+    try { full = fs.realpathSync.native(full); } catch { /* Not created yet. */ }
+    return process.platform === 'win32' ? full.toLowerCase() : full;
+  };
+  const home = canonical(value);
+  return home === canonical(path.join(os.homedir(), '.codex')) ? '' : home;
+}
+
 function widgetPipeName() {
-  const identity = [os.homedir(), process.env.CODEX_HOME || '', process.env.SESSIONNAME || ''].join('|');
+  const identity = [os.homedir(), codexHomeIdentity(), process.env.SESSIONNAME || ''].join('|');
   const digest = createHash('sha256').update(identity).digest('hex').slice(0, 24);
   return '\\\\.\\pipe\\jimi-codex-observer-' + digest;
 }
+
+// Exit codes from observer.ps1: another companion already owns this desktop
+// session (23), or the MCP host is a CLI or IDE client rather than the app (24).
+const WIDGET_TAKEN = 23, NOT_DESKTOP = 24;
 
 // Many Codex sessions can initialize an MCP server at once, and newer Codex
 // clients close stdio right after capability discovery. Keep a single
@@ -55,8 +82,14 @@ function startWidget(telemetry, options = {}) {
   if (process.platform === 'darwin') return require('./macos.cjs').startMacWidget(telemetry, createWidgetSampler, options);
   if (process.platform !== 'win32') return () => {};
   const daemon = Boolean(options.daemon);
+  const hostPid = Number.isInteger(options.hostPid) && options.hostPid > 0 ? options.hostPid : 0;
+  const script = options.script || path.join(__dirname, '..', 'widget', 'observer.ps1');
+  const relaunchMs = options.relaunchMs ?? 2000;
   const pipe = widgetPipeName();
-  let lock, child, timer, retry;
+  // An exhausted quota may genuinely reset while the window is away or the
+  // view restarts; keep its evidence for the lifetime of this owner.
+  const observeQuota = createQuotaRevivalTracker();
+  let lock, child, timer, retry, startedAt = 0, failures = 0;
   let launched = false;
   let stopped = false;
 
@@ -70,32 +103,47 @@ function startWidget(telemetry, options = {}) {
     lock = null;
   }
 
-  function retryLater() {
+  function quit() {
+    stopped = true;
+    clearTimeout(retry);
     release();
-    if (daemon && !launched) {
-      process.exit(0);
+    if (daemon) process.exit(0);
+  }
+
+  function retryLater(code) {
+    if (stopped) return;
+    // Nothing to show: a removed plugin, another owner, or a non-desktop host.
+    if (code === NOT_DESKTOP || !fs.existsSync(script)) return quit();
+    if (daemon) {
+      if (!launched || code === WIDGET_TAKEN || !lock?.listening) return quit();
+      // Keep ownership and restart a crashed view soon, backing off if it keeps failing.
+      clearTimeout(timer);
+      if (child) { child.stdin.end(); child = null; }
+      failures = Date.now() - startedAt > 120000 ? 1 : failures + 1;
+      retry = setTimeout(launch, Math.min(60000, relaunchMs * 2 ** (failures - 1)));
       return;
     }
-    if (!stopped) retry = setTimeout(elect, 45000 + Math.random() * 30000);
+    release();
+    retry = setTimeout(elect, 45000 + Math.random() * 30000);
   }
 
   function launch() {
     try {
       if (stopped) return;
+      if (!fs.existsSync(script)) return quit();
       launched = true;
+      startedAt = Date.now();
       const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-      const script = path.join(__dirname, '..', 'widget', 'observer.ps1');
       const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
         '-File', script, '-NodePath', process.execPath];
       const overview = overviewScript();
       if (overview) args.push('-OverviewScript', overview);
+      if (hostPid) args.push('-HostPid', String(hostPid));
       const proc = childProcess.spawn(executable, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
       child = proc;
       let visible = false;
       let reading = false;
-      // A tab switch interrupts observing work. An exhausted quota, however,
-      // may genuinely reset while the window is away; keep its evidence.
-      const observeQuota = createQuotaRevivalTracker();
+      // A tab switch interrupts observing work.
       let sample = createWidgetSampler(observeQuota);
       function send(data) {
         if (child === proc && proc.stdin.writable && !proc.stdin.writableEnded) {
@@ -119,16 +167,10 @@ function startWidget(telemetry, options = {}) {
         }
       }
       proc.stdin.on('error', () => {}); // A host can close the pipe while a sample is in flight.
-      proc.once('error', () => { if (child === proc && !stopped) retryLater(); });
-      proc.once('exit', () => { if (child === proc && !stopped) retryLater(); });
+      proc.once('error', () => { if (child === proc) retryLater(null); });
+      proc.once('exit', code => { if (child === proc) retryLater(code); });
       createInterface({input: proc.stdout}).on('line', line => {
-        if (line === 'host-gone') {
-          stopped = true;
-          clearTimeout(retry);
-          release();
-          if (daemon) process.exit(0);
-          return;
-        }
+        if (line === 'host-gone') return quit();
         if (line !== 'visible' && line !== 'hidden') return;
         visible = line === 'visible';
         if (!visible) sample = createWidgetSampler(observeQuota);
@@ -137,7 +179,7 @@ function startWidget(telemetry, options = {}) {
       });
       send(sample(null));
     } catch {
-      retryLater();
+      retryLater(null);
     }
   }
 
@@ -148,7 +190,7 @@ function startWidget(telemetry, options = {}) {
       socket.end();
     });
     lock = candidate;
-    candidate.once('error', retryLater);
+    candidate.once('error', () => retryLater(null));
     candidate.listen(pipe, () => {
       if (stopped) { candidate.close(); return; }
       void launch();
@@ -187,7 +229,10 @@ function ensureWidgetDaemon(options = {}) {
     if (settled) return;
     settled = true;
     try {
-      const proc = childProcess.spawn(process.execPath, [__filename, '--daemon'], {
+      // The app-server that launched this MCP server identifies the host client.
+      const args = [__filename, '--daemon'];
+      if (platform === 'win32' && process.ppid > 0) args.push('--host-pid', String(process.ppid));
+      const proc = childProcess.spawn(process.execPath, args, {
         cwd: os.tmpdir(), detached: true, stdio: 'ignore', windowsHide: true,
       });
       proc.on('error', () => {});
@@ -198,9 +243,11 @@ function ensureWidgetDaemon(options = {}) {
 
 if (require.main === module && process.argv[2] === '--daemon') {
   const { createTelemetry } = require('./telemetry.cjs');
+  const hostArg = process.argv.indexOf('--host-pid');
+  const hostPid = hostArg > 0 ? Number(process.argv[hostArg + 1]) || 0 : 0;
   const stop = process.platform === 'darwin'
     ? require('./macos.cjs').startMacWidget(createTelemetry(), createWidgetSampler, { daemon: true, desktop: () => true })
-    : startWidget(createTelemetry(), { daemon: true });
+    : startWidget(createTelemetry(), { daemon: true, hostPid });
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.once(sig, () => {
       stop();
@@ -209,4 +256,4 @@ if (require.main === module && process.argv[2] === '--daemon') {
   }
 }
 
-module.exports = { startWidget, ensureWidgetDaemon, widgetPipeName, createWidgetSampler };
+module.exports = { startWidget, ensureWidgetDaemon, widgetPipeName, codexHomeIdentity, createWidgetSampler };

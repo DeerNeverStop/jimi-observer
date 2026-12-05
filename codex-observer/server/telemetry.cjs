@@ -7,12 +7,22 @@ const path = require('node:path');
 const CHUNK = 64 * 1024;
 const MAX_RECORD = 1024 * 1024;
 const TAIL_BYTES = 4 * 1024 * 1024;
+const MODEL_SCAN_BYTES = 64 * 1024 * 1024;
 const RECENT_COUNT = 30;
+const HOT_COUNT = 48;
+const HOLD_MS = 12_000;
+const STALE_MS = 10 * 60_000;
 const UUID_PART = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const ROLLOUT = new RegExp('^rollout-.*?(' + UUID_PART + ')(?:_(' + UUID_PART + '))*\\.jsonl$', 'i');
+let quotaSeq = 0;
 
 function number(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function percent(value) {
+  // Usage can overshoot a limit by the last request; it still means exhausted.
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : null;
 }
 
 function timestamp(value) {
@@ -75,41 +85,68 @@ function firstMeta(fd, id) {
   return null;
 }
 
-function fileIndex(root) {
-  const list = [];
-  function visit(dir) {
+function rolloutEntry(file, name) {
+  const match = ROLLOUT.exec(name);
+  if (!match) return null;
+  try {
+    return { id: match[1].toLowerCase(), segmentId: match[2]?.toLowerCase() || null, file, stat: fs.statSync(file) };
+  } catch { return null; /* The client may be moving this thread to archived_sessions. */ }
+}
+
+function scanAll(root, known) {
+  known.clear();
+  (function visit(dir) {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        visit(file);
-        continue;
+      if (entry.isDirectory()) visit(file);
+      else if (entry.isFile()) {
+        const item = rolloutEntry(file, entry.name);
+        if (item) known.set(file, item);
       }
-      const match = entry.isFile() && ROLLOUT.exec(entry.name);
-      if (!match) continue;
-      try {
-        const stat = fs.statSync(file);
-        list.push({ id: match[1].toLowerCase(), segmentId: match[2]?.toLowerCase() || null, file, stat });
-      } catch { /* The client may be moving this thread to archived_sessions. */ }
+    }
+  })(root);
+}
+
+// Between full scans, list only the folders that receive new chats (today's
+// date in local time and UTC, plus yesterday's) and re-stat the rollouts that
+// were written most recently. A long history then costs nothing per poll.
+function scanRecent(root, known, hot, now) {
+  const two = value => String(value).padStart(2, '0');
+  const dirs = new Set(hot.map(item => path.dirname(item.file)));
+  for (const offset of [0, -86_400_000]) {
+    const d = new Date(now + offset);
+    dirs.add(path.join(root, String(d.getFullYear()), two(d.getMonth() + 1), two(d.getDate())));
+    dirs.add(path.join(root, String(d.getUTCFullYear()), two(d.getUTCMonth() + 1), two(d.getUTCDate())));
+  }
+  for (const dir of dirs) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (!entry.isFile() || known.has(file)) continue;
+      const item = rolloutEntry(file, entry.name);
+      if (item) known.set(file, item);
     }
   }
-  visit(root);
-  list.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || (b.segmentId ? 1 : 0) - (a.segmentId ? 1 : 0) || b.file.localeCompare(a.file));
-  const seen = new Set();
-  const deduped = [];
-  for (const item of list) {
-    if (seen.has(item.id)) continue;
-    seen.add(item.id);
-    deduped.push(item);
+  for (const item of hot) {
+    if (known.get(item.file) !== item) continue;
+    try { item.stat = fs.statSync(item.file); } catch { known.delete(item.file); }
   }
-  return deduped;
+}
+
+function ordered(known) {
+  const list = [...known.values()].sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs ||
+    (b.segmentId ? 1 : 0) - (a.segmentId ? 1 : 0) || b.file.localeCompare(a.file));
+  const seen = new Set();
+  return { list, entries: list.filter(item => !seen.has(item.id) && seen.add(item.id)) };
 }
 
 function emptyState() {
   return {
-    model: null, status: 'unknown', turnId: null, turnOutcome: null, turnOutcomeAt: null, usage: usage(null), perThreadUsage: false,
-    used: null, window: null, limits: [], sampledAt: null,
+    model: null, status: 'unknown', turnId: null, turnStartedAt: null, turnOutcome: null, turnOutcomeAt: null,
+    usage: usage(null), perThreadUsage: false, used: null, window: null, quota: null, sampledAt: null,
     cursor: 0, ino: null, mtimeMs: null, anchor: Buffer.alloc(0),
     pieces: [], length: 0, discard: false,
   };
@@ -121,21 +158,40 @@ function quotaWindows(info, at) {
     name: typeof name === 'string' ? name.slice(0, 100) : 'Codex',
     ...(typeof info.limit_id === 'string' && info.limit_id ? {limitId: info.limit_id.slice(0, 100)} : {}),
     windowMinutes: number(window.window_minutes),
-    usedPercent: number(window.used_percent),
+    usedPercent: percent(window.used_percent),
     resetsAt: number(window.resets_at) === null ? null : timestamp(window.resets_at * 1000),
     sampledAt: at,
   }));
 }
 
-function remainingQuota(limits, now) {
-  let remaining = null;
-  for (const {usedPercent, resetsAt} of limits) {
-    if (!Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) continue;
+// Rate limits belong to the account, not to the chat that happened to report them.
+function quotaSample(info, at) {
+  const credits = info.credits && typeof info.credits === 'object' ? info.credits : null;
+  const raw = credits?.balance;
+  const balance = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN;
+  const reached = info.rate_limit_reached_type;
+  const time = Date.parse(at);
+  return {
+    at: Number.isFinite(time) ? time : -Infinity, seq: ++quotaSeq, limits: quotaWindows(info, at),
+    reached: typeof reached === 'string' && reached ? reached.slice(0, 100) : null,
+    credits: credits && { unlimited: credits.unlimited === true, available: credits.has_credits === true,
+      balance: Number.isFinite(balance) ? balance : null },
+  };
+}
+
+function creditsUsable(credits) {
+  return !!credits && (credits.unlimited || (credits.available && (credits.balance === null || credits.balance > 0)));
+}
+
+function remainingQuota(sample, now) {
+  let remaining = null, live = false;
+  for (const {usedPercent, resetsAt} of sample?.limits || []) {
     if (!(Date.parse(resetsAt) > now)) continue;
-    const available = 100 - usedPercent;
-    remaining = remaining === null ? available : Math.min(remaining, available);
+    live = true;
+    if (usedPercent !== null) remaining = Math.min(remaining ?? 100, 100 - usedPercent);
   }
-  return remaining;
+  // A reached limit blocks requests until its window resets, unless credits pay for them.
+  return live && sample.reached && !creditsUsable(sample.credits) ? 0 : remaining;
 }
 
 function acceptRecord(state, raw, entry) {
@@ -169,7 +225,7 @@ function acceptRecord(state, raw, entry) {
   if (record.type !== 'event_msg') return;
   switch (p.type) {
     case 'token_count': {
-      if (p.rate_limits && typeof p.rate_limits === 'object') state.limits = quotaWindows(p.rate_limits, at);
+      if (p.rate_limits && typeof p.rate_limits === 'object') state.quota = quotaSample(p.rate_limits, at);
       if (!p.info) break;
       if (p.info.total_token_usage && !state.perThreadUsage) state.usage = usage(p.info.total_token_usage);
       if (p.info.last_token_usage) state.used = number(p.info.last_token_usage.total_tokens);
@@ -181,6 +237,7 @@ function acceptRecord(state, raw, entry) {
     case 'turn_started':
       state.status = 'working';
       state.turnId = p.turn_id;
+      state.turnStartedAt = at;
       state.turnOutcome = null;
       state.turnOutcomeAt = null;
       if (number(p.model_context_window) !== null) {
@@ -233,6 +290,46 @@ function consume(state, chunk, entry) {
   }
 }
 
+function readLine(fd, start, end) {
+  const pieces = [];
+  for (let at = start, length = 0; at < end && length <= MAX_RECORD; ) {
+    const part = readAt(fd, at, Math.min(CHUNK, end - at));
+    if (!part.length) break;
+    const newline = part.indexOf(10);
+    pieces.push(newline < 0 ? part : part.subarray(0, newline));
+    if (newline >= 0) return Buffer.concat(pieces);
+    at += part.length;
+    length += part.length;
+  }
+  return null;
+}
+
+// A huge rollout's tail can miss its last turn_context. Search backwards for
+// one, accepting only a record whose envelope declares that type.
+function earlierModel(fd, end, size, entry) {
+  const needle = Buffer.from('"turn_context"');
+  const stop = Math.max(0, end - MODEL_SCAN_BYTES);
+  for (let hi = end; hi > stop; ) {
+    const lo = Math.max(stop, hi - 16 * CHUNK);
+    // Overlap blocks so a record start or type field on a block edge is still seen.
+    const offset = Math.max(0, lo - 512);
+    const block = readAt(fd, offset, Math.min(size, hi + needle.length) - offset);
+    for (let i = block.lastIndexOf(needle); i >= 0; i = i > 0 ? block.lastIndexOf(needle, i - 1) : -1) {
+      const newline = block.lastIndexOf(10, i);
+      if (newline < 0 && offset > 0) continue;
+      const start = newline + 1;
+      if (i - start > 512 || offset + start >= end) continue;
+      const line = readLine(fd, offset + start, size);
+      if (!line) continue;
+      const probe = emptyState();
+      acceptRecord(probe, line, entry);
+      if (probe.model) return probe.model;
+    }
+    hi = lo;
+  }
+  return null;
+}
+
 function readSelected(entry, previous) {
   return openRead(entry.file, fd => {
     const stat = fs.fstatSync(fd);
@@ -243,10 +340,11 @@ function readSelected(entry, previous) {
     if (state.ino !== stat.ino || stat.size < state.cursor ||
         !readAt(fd, state.cursor - state.anchor.length, state.anchor.length).equals(state.anchor) ||
         (state.cursor === stat.size && state.mtimeMs !== stat.mtimeMs)) state = emptyState();
+    let skipped = 0;
     if (stat.size - state.cursor > TAIL_BYTES) {
       // Telemetry records carry cumulative totals. Never invent deltas across an omitted range.
       state = emptyState();
-      state.cursor = stat.size - TAIL_BYTES;
+      state.cursor = skipped = stat.size - TAIL_BYTES;
       state.discard = readAt(fd, state.cursor - 1, 1)[0] !== 10;
     }
     while (state.cursor < stat.size) {
@@ -255,6 +353,7 @@ function readSelected(entry, previous) {
       consume(state, chunk, entry);
       state.cursor += chunk.length;
     }
+    if (skipped && state.model === null) state.model = earlierModel(fd, skipped, stat.size, entry);
     const anchorSize = Math.min(128, state.cursor);
     state.anchor = readAt(fd, state.cursor - anchorSize, anchorSize);
     state.ino = stat.ino;
@@ -265,10 +364,14 @@ function readSelected(entry, previous) {
 
 function createTelemetry(options = {}) {
   const root = path.join(options.home || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+  const refreshMs = options.refreshMs ?? 3000;
+  // Old rollouts only change when an old chat is resumed; the hot list catches
+  // the usual case at once and a periodic full scan catches the rest.
+  const fullScanMs = options.fullScanMs ?? (refreshMs > 0 ? Math.max(refreshMs, 30_000) : 0);
+  const known = new Map();
   const states = new Map();
   const headers = new Map();
-  let indexedAt = -Infinity;
-  let entries = [];
+  let indexedAt = -Infinity, scannedAt = -Infinity, list = [], entries = [], account = null, bound = null;
   function header(entry) {
     const cached = headers.get(entry.file);
     const { ino, size, mtimeMs } = entry.stat;
@@ -277,63 +380,103 @@ function createTelemetry(options = {}) {
     headers.set(entry.file, { ino, size, mtimeMs, meta });
     return meta;
   }
+  function refresh(now, full) {
+    if (full || now - scannedAt >= fullScanMs) {
+      scanAll(root, known);
+      scannedAt = now;
+    } else scanRecent(root, known, list.slice(0, HOT_COUNT), now);
+    indexedAt = now;
+    ({ list, entries } = ordered(known));
+    for (const file of headers.keys()) if (!known.has(file)) headers.delete(file);
+    for (const file of states.keys()) if (!known.has(file)) states.delete(file);
+  }
+  function lookup(id, now, rescan = true) {
+    let found = entries.find(e => e.id === id);
+    if (!found && rescan && now - scannedAt >= refreshMs) {
+      refresh(now, true);
+      found = entries.find(e => e.id === id);
+    }
+    return found;
+  }
+  function stateOf(entry) {
+    entry.meta = header(entry);
+    const state = readSelected(entry, states.get(entry.file));
+    if (!state) return null;
+    states.delete(entry.file);
+    states.set(entry.file, state);
+    if (states.size > 12) states.delete(states.keys().next().value);
+    const q = state.quota;
+    if (q && (!account || q.at > account.at || (q.at === account.at && q.seq > account.seq))) account = q;
+    return state;
+  }
+  // Concurrent chats write in turn. Stay with the bound chat while its turn
+  // runs or has just ended; follow another chat once a newer turn starts there.
+  function recentEntry(main, now) {
+    const candidate = main[0];
+    let held = bound && candidate && bound !== candidate.id ? entries.find(e => e.id === bound) : null;
+    if (held && header(held)?.child !== false) held = null;
+    if (held) {
+      const mine = stateOf(held), next = stateOf(candidate);
+      const busy = mine?.status === 'working' && now - mine.mtimeMs <= STALE_MS;
+      const settling = Date.parse(mine?.turnOutcomeAt) > now - HOLD_MS;
+      const newer = Date.parse(next?.turnStartedAt) > (Date.parse(mine?.turnStartedAt) || -Infinity);
+      if (mine && !newer && (busy || settling)) return held;
+    }
+    bound = candidate?.id ?? null;
+    return candidate;
+  }
   function snapshot({ sessionId, threadId, recent = false } = {}) {
     const now = Date.now();
-    if (now - indexedAt >= (options.refreshMs ?? 3000)) {
-      entries = fileIndex(root);
-      indexedAt = now;
-      const files = new Set(entries.map(e => e.file));
-      for (const file of headers.keys()) if (!files.has(file)) headers.delete(file);
-      for (const file of states.keys()) if (!files.has(file)) states.delete(file);
-    }
-    const main = [];
-    for (const entry of entries) {
-      entry.meta = header(entry);
-      if (entry.meta?.child === false) main.push(entry);
-      if (main.length >= RECENT_COUNT) break;
-    }
+    if (now - indexedAt >= refreshMs) refresh(now, false);
     const envThread = options.threadId ?? process.env.CODEX_THREAD_ID;
     let selection = 'recent';
-    let entry = main[0];
+    let entry;
     if (sessionId != null) {
       selection = 'requested';
-      entry = entries.find(e => e.id === sessionId);
+      entry = lookup(sessionId, now);
     } else if (!recent && threadId != null) {
       // The MCP request identifies the calling chat; a long-lived server's
       // environment can belong to a different chat.
       selection = 'thread';
-      entry = entries.find(e => e.id === threadId);
+      entry = lookup(threadId, now);
     } else if (!recent && envThread) {
-      const match = entries.find(e => e.id === envThread);
+      const match = lookup(envThread, now, false);
       if (match) {
         selection = 'thread';
         entry = match;
       }
     }
+    const main = [];
+    for (const item of entries) {
+      item.meta = header(item);
+      if (item.meta?.child === false) main.push(item);
+      if (main.length >= RECENT_COUNT) break;
+    }
+    if (selection === 'recent') entry = recentEntry(main, now);
+    const state = entry ? stateOf(entry) : null;
+    // The newest rollout carries the latest account-wide quota sample.
+    for (const item of entries.slice(0, 3)) {
+      stateOf(item);
+      if (account) break;
+    }
     let selected = null;
-    if (entry) {
-      entry.meta = header(entry);
-      const state = readSelected(entry, states.get(entry.file));
-      if (state) {
-        states.delete(entry.file);
-        states.set(entry.file, state);
-        if (states.size > 8) states.delete(states.keys().next().value);
-        const percent = state.used !== null && state.window > 0 ? Math.round(state.used / state.window * 1000) / 10 : null;
-        selected = {
-          id: entry.id, updatedAt: timestamp(state.mtimeMs), model: state.model,
-          status: state.status === 'working' && now - state.mtimeMs > 10 * 60_000 ? 'unknown' : state.status,
-          turnOutcome: state.turnOutcome, turnOutcomeAt: state.turnOutcomeAt,
-          usage: { ...state.usage }, sampledAt: state.sampledAt,
-          context: { used: state.used, window: state.window, percent },
-          quotaRemainingPercent: remainingQuota(state.limits, now),
-          limits: state.limits.filter(row => !row.resetsAt || Date.parse(row.resetsAt) > now).map(row => ({ ...row })),
-        };
-        if (!main.includes(entry)) main.unshift(entry);
-      }
+    if (state) {
+      const percent = state.used !== null && state.window > 0 ? Math.round(state.used / state.window * 1000) / 10 : null;
+      selected = {
+        id: entry.id, updatedAt: timestamp(state.mtimeMs), model: state.model,
+        status: state.status === 'working' && now - state.mtimeMs > STALE_MS ? 'unknown' : state.status,
+        turnOutcome: state.turnOutcome, turnOutcomeAt: state.turnOutcomeAt,
+        usage: { ...state.usage }, sampledAt: state.sampledAt,
+        context: { used: state.used, window: state.window, percent },
+        quotaRemainingPercent: remainingQuota(account, now),
+        limits: (account?.limits || []).filter(row => !row.resetsAt || Date.parse(row.resetsAt) > now).map(row => ({ ...row })),
+        credits: account?.credits ? { ...account.credits } : null,
+      };
+      if (!main.includes(entry)) main.unshift(entry);
     }
     const sessions = main.map(e => {
-      const state = states.get(e.file);
-      return { id: e.id, updatedAt: timestamp(Math.max(e.stat.mtimeMs, state?.mtimeMs ?? 0)), model: state?.model ?? null };
+      const cached = states.get(e.file);
+      return { id: e.id, updatedAt: timestamp(Math.max(e.stat.mtimeMs, cached?.mtimeMs ?? 0)), model: cached?.model ?? null };
     });
     return { sessions, selected, selection };
   }

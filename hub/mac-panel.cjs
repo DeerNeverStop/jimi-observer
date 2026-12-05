@@ -6,7 +6,7 @@ const {createInterface} = require('node:readline');
 const {home} = require('./providers.cjs');
 
 function panelText(info) {
-  if (info.host === 'gemini') return '请在 Antigravity 的 Settings → Models 查看模型额度。';
+  if (info.host === 'gemini') return '请在 Antigravity 的 Settings（设置）→ Models（模型）查看模型额度。';
   const rows = ['模型　' + (info.model || '—'), '上下文　' + (info.context == null ? '—' : info.context + '%'),
     '会话用量　' + (info.total == null ? '—' : info.total.toLocaleString() + ' tokens')];
   for (const window of info.limits) {

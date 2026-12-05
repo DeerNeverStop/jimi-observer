@@ -93,24 +93,57 @@
     return node;
   }
 
-  function renderAnswer(body, text) {
-    const fragment = document.createDocumentFragment();
-    // Build text nodes so code and model output are never interpreted as HTML.
-    const lines = text.split('\n');
-    let fence = '', buffer = [];
-    function flush() {
-      if (buffer.length) fragment.append(element(fence ? 'pre' : 'div', buffer.join('\n'), fence ? '' : 'prose'));
-      buffer = [];
+  function fenceMarker(line, fence) {
+    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    return marker && (!fence || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim())) ? marker[1] : null;
+  }
+
+  // Answers only grow while streaming. Finished blocks stay; the last block is extended in
+  // place, so each chunk costs its own length instead of re-rendering the whole answer.
+  // Only text nodes are created, so code and model output are never interpreted as HTML.
+  function renderAnswer(item, text) {
+    let p = item.parse;
+    if (!p || item.text === null || !text.startsWith(item.text)) {
+      item.body.replaceChildren();
+      p = item.parse = {done: 0, fence: '', lines: 0, node: null, head: null, tail: null};
     }
-    for (const line of lines) {
-      const marker = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
-      if (marker && (!fence || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()))) {
-        flush();
-        fence = fence ? '' : marker[1];
-      } else buffer.push(line);
+    const openBlock = () => {
+      if (p.node) return;
+      p.node = element(p.fence ? 'pre' : 'div', undefined, p.fence ? '' : 'prose');
+      p.head = document.createTextNode('');
+      p.tail = document.createTextNode('');
+      p.node.append(p.head, p.tail);
+      item.body.append(p.node);
+    };
+    const closeBlock = () => {
+      if (p.node && !p.lines) p.node.remove();
+      else if (p.node) p.tail.data = '';
+      p.node = null;
+      p.lines = 0;
+    };
+    const parts = text.slice(p.done).split('\n');
+    const tail = parts.pop();
+    for (const line of parts) {
+      p.done += line.length + 1;
+      const marker = fenceMarker(line, p.fence);
+      if (marker !== null) {
+        closeBlock();
+        p.fence = p.fence ? '' : marker;
+      } else {
+        openBlock();
+        p.head.appendData((p.lines++ ? '\n' : '') + line);
+      }
     }
-    flush();
-    body.replaceChildren(fragment);
+    // The unfinished last line shows like any other until it turns out to be a fence.
+    if (fenceMarker(tail, p.fence) === null) {
+      openBlock();
+      p.tail.data = (p.lines ? '\n' : '') + tail;
+    } else if (p.node && !p.lines) {
+      p.node.remove();
+      p.node = null;
+    } else if (p.node) {
+      p.tail.data = '';
+    }
   }
 
   function show(messages) {
@@ -138,9 +171,9 @@
       const labelText = message.notSent ? author + ' · 未发送' : author;
       if (item.label.textContent !== labelText) item.label.textContent = labelText;
       if (item.text !== message.text) {
-        item.text = message.text;
-        if (message.role === 'assistant') renderAnswer(item.body, message.text);
+        if (message.role === 'assistant') renderAnswer(item, message.text);
         else { item.body.className = 'prose'; item.body.textContent = message.text; }
+        item.text = message.text;
       }
     }
     while (rendered.length > messages.length) rendered.pop().article.remove();
@@ -246,6 +279,19 @@
   });
   window.addEventListener('message', event => {
     const state = event.data;
+    if (state?.type === 'append' && typeof state.text === 'string') {
+      const item = rendered[state.index];
+      if (!item || item.selected || typeof item.text !== 'string' || item.text.length !== state.from) {
+        host.postMessage({type: 'resync'});
+        return;
+      }
+      const atEnd = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 40;
+      const text = item.text + state.text;
+      renderAnswer(item, text);
+      item.text = text;
+      if (atEnd) scrollArea.scrollTop = scrollArea.scrollHeight;
+      return;
+    }
     if (state?.type !== 'state' || !Array.isArray(state.messages)) return;
     busy = state.busy;
     if (Array.isArray(state.groups)) {

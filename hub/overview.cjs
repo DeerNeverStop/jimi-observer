@@ -10,6 +10,21 @@ const {setTimeout: delay} = require('node:timers/promises');
 const {home, hosts, createProviders} = require('./providers.cjs');
 const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
 const panelArgs = ['-NoLogo','-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'panel.ps1')];
+const logFile = path.join(home,'panel.log');
+
+// Runtime failures of the detached panel are kept in a small log; stdio stays piped so no console window appears.
+function note(text) {
+  try {
+    const size = fs.statSync(logFile,{throwIfNoEntry:false})?.size || 0;
+    fs[size > 256*1024 ? 'writeFileSync' : 'appendFileSync'](logFile,'[' + new Date().toISOString() + '] ' + text.trim() + '\n');
+  } catch { /* Logging must never break the panel. */ }
+}
+function capture(stream) {
+  let text = '';
+  stream.setEncoding('utf8');
+  stream.on('data',chunk => {text = (text + chunk).slice(-16384);});
+  stream.on('end',() => {if (text.trim()) note(text);});
+}
 
 function socketName() {
   const key = fs.readFileSync(path.join(home,'instance.key'),'utf8').trim();
@@ -50,10 +65,11 @@ async function serve() {
     if (panel) return;
     const mac = process.platform === 'darwin';
     panel = spawn(mac ? process.execPath : ps,mac ? [path.join(__dirname,'mac-panel.cjs')] : panelArgs,
-      {stdio:['pipe','pipe','ignore'],windowsHide:true});
+      {stdio:['pipe','pipe','pipe'],windowsHide:true});
     panel.stdin.on('error',() => {});
-    panel.once('exit',stop);
-    panel.once('error',stop);
+    capture(panel.stderr);
+    panel.once('exit',code => {if (code) note('观察面板进程已退出，代码 ' + code); stop();});
+    panel.once('error',e => {note('观察面板无法启动：' + e.message); stop();});
     const lines = createInterface({input:panel.stdout});
     lines.on('line',async line => {
       let msg;
@@ -97,7 +113,7 @@ async function serve() {
     });
   });
   const startup = setTimeout(stop,20000);
-  ipc.once('error',e => {stop(); if (e.code !== 'EADDRINUSE') process.exitCode = 1;});
+  ipc.once('error',e => {stop(); if (e.code !== 'EADDRINUSE') {note('面板控制通道无法建立：' + e.message); process.exitCode = 1;}});
   ipc.listen(socketName());
   process.once('SIGTERM',stop);
   process.once('SIGINT',stop);
@@ -112,12 +128,25 @@ async function open(host,thread) {
     child.unref();
     for (let i=0; i<50 && !result; i++) {await delay(100); result = await control(message);}
   }
-  if (!result?.ok) throw new Error('原生观察面板未能打开。');
+  if (!result?.ok) {
+    note('原生观察面板未能打开（' + host + '）。');
+    throw new Error('原生观察面板未能打开。详细原因见日志：' + logFile);
+  }
   return result;
+}
+// The Start menu shortcut starts a console program, so it only hands the request to a hidden process and exits.
+async function launch(host) {
+  const child = spawn(process.execPath,[__filename,'--open',host],{detached:true,stdio:'ignore',windowsHide:true});
+  await new Promise((resolve,reject) => child.once('spawn',resolve).once('error',reject));
+  child.unref();
 }
 async function main([action,host = 'codex',flag,thread,...extra]) {
   if (action === '--serve') return serve();
   if (action === '--stop') {await control({op:'stop'}); return;}
+  if (action === '--launch') {
+    if (!valid(host,null) || flag) throw new Error('用法：overview.cjs --launch [gemini|claude|codex]');
+    return launch(host);
+  }
   if (action === '--check') {
     if (process.platform === 'darwin') {
       const check = spawnSync(path.join(home,'mac-runtime','panel','JimiWidget'),['--self-test'],{encoding:'utf8',timeout:20000});
@@ -137,4 +166,4 @@ async function main([action,host = 'codex',flag,thread,...extra]) {
   finally {providers.close();}
 }
 if (require.main === module) main(process.argv.slice(2)).catch(e => {console.error(e.message);process.exitCode = 1;});
-module.exports = {main, open, control};
+module.exports = {main, open, control, logFile};

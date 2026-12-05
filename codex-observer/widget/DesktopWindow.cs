@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace CodexObserver
 {
@@ -82,10 +83,24 @@ namespace CodexObserver
         [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder exeName, ref int size);
         [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct ProcessEntry
+        {
+            public uint Size, Usage, ProcessId;
+            public IntPtr DefaultHeapId;
+            public uint ModuleId, Threads, ParentProcessId;
+            public int PriorityBase;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "Process32FirstW")] private static extern bool Process32First(IntPtr snapshot, ref ProcessEntry entry);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "Process32NextW")] private static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry entry);
 
-        private static IntPtr cachedWindow;
-        private static uint cachedPid;
-        private static bool cachedHost;
+        // Foreground, current host and the background scan ask about different
+        // processes in one tick, so remember each answer for a while. Expiry
+        // bounds the effect of a process ID being reused by another program.
+        private static readonly Dictionary<uint, KeyValuePair<bool, DateTime>> processVerdicts = new Dictionary<uint, KeyValuePair<bool, DateTime>>();
         private static IntPtr currentHost;
         private static DateTime nextSearch;
 
@@ -213,6 +228,50 @@ namespace CodexObserver
             return imagePath.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        // The desktop app's own app-server: inside the Codex MSIX package, or
+        // resources\codex.exe beside an Electron Codex.exe/ChatGPT.exe.
+        public static bool IsDesktopHostImage(string imagePath)
+        {
+            if (String.IsNullOrEmpty(imagePath)) return false;
+            if (imagePath.IndexOf(@"\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            try
+            {
+                string resources = Path.GetDirectoryName(imagePath);
+                if (!String.Equals(Path.GetFileName(imagePath), "codex.exe", StringComparison.OrdinalIgnoreCase) ||
+                    !String.Equals(Path.GetFileName(resources), "resources", StringComparison.OrdinalIgnoreCase)) return false;
+                string app = Path.GetDirectoryName(resources);
+                return File.Exists(Path.Combine(app, "Codex.exe")) || File.Exists(Path.Combine(app, "ChatGPT.exe"));
+            }
+            catch (ArgumentException) { return false; }
+        }
+
+        // 1: the Codex desktop app launched this process tree. 0: another client
+        // (CLI, IDE extension). -1: the process is gone, so the window watcher decides.
+        public static int DesktopHostState(int pid)
+        {
+            var parents = new Dictionary<uint, uint>();
+            IntPtr snapshot = CreateToolhelp32Snapshot(0x2, 0); // TH32CS_SNAPPROCESS
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return -1;
+            try
+            {
+                var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+                for (bool more = Process32First(snapshot, ref entry); more; more = Process32Next(snapshot, ref entry))
+                    parents[entry.ProcessId] = entry.ParentProcessId;
+            }
+            finally { CloseHandle(snapshot); }
+            uint current = (uint)pid;
+            if (pid <= 0 || !parents.ContainsKey(current)) return -1;
+            // A launcher shim or shell can sit between the app-server and Node.
+            for (int depth = 0; depth < 16 && current != 0; depth++)
+            {
+                if (IsDesktopHostImage(GetProcessImagePath(current))) return 1;
+                uint parent;
+                if (!parents.TryGetValue(current, out parent) || parent == current) break;
+                current = parent;
+            }
+            return 0;
+        }
+
         public static bool HasCodexHostProcess()
         {
             Process[] codexProcs = null;
@@ -254,6 +313,17 @@ namespace CodexObserver
             var name = new StringBuilder(128);
             GetClassName(window, name, name.Capacity);
             if (!name.ToString().StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal)) return false;
+            var now = DateTime.UtcNow;
+            KeyValuePair<bool, DateTime> verdict;
+            if (processVerdicts.TryGetValue(pid, out verdict) && now < verdict.Value) return verdict.Key;
+            if (processVerdicts.Count >= 256) processVerdicts.Clear();
+            bool codex = IsCodexProcess(pid);
+            processVerdicts[pid] = new KeyValuePair<bool, DateTime>(codex, now.AddSeconds(30));
+            return codex;
+        }
+
+        private static bool IsCodexProcess(uint pid)
+        {
             string imagePath = GetProcessImagePath(pid);
             if (imagePath != null) return IsCodexImagePath(imagePath);
             try
@@ -333,13 +403,7 @@ namespace CodexObserver
             if (window == IntPtr.Zero || !IsWindowVisible(window) || IsIconic(window)) return false;
             uint pid;
             GetWindowThreadProcessId(window, out pid);
-            if (window != cachedWindow || pid != cachedPid)
-            {
-                cachedWindow = window;
-                cachedPid = pid;
-                cachedHost = IsCodexWindow(window, pid);
-            }
-            if (!cachedHost) return false;
+            if (!IsCodexWindow(window, pid)) return false;
             return ReadClientCorner(window, out corner, out scale);
         }
 
@@ -413,6 +477,9 @@ namespace CodexObserver
             SetWindowPos(window, previous, layout.X, layout.Y, layout.Width, layout.Height, flags);
         }
 
+        // The panel server answers once the panel is shown, or gives up after 9.5 s.
+        public static int PanelReplyTimeoutMs = 10000;
+
         private static bool TrySendPanelPipe(string homeDir, string host, string threadId)
         {
             try
@@ -431,14 +498,21 @@ namespace CodexObserver
                     ? "{\"op\":\"open\",\"host\":\"" + host + "\",\"thread\":\"" + validThread + "\"}\n"
                     : "{\"op\":\"open\",\"host\":\"" + host + "\",\"thread\":null}\n";
 
-                using (var pipe = new NamedPipeClientStream(".", "jimi-panel-" + key, PipeDirection.InOut))
+                using (var pipe = new NamedPipeClientStream(".", "jimi-panel-" + key, PipeDirection.InOut, PipeOptions.Asynchronous))
                 {
                     pipe.Connect(120);
                     byte[] outBytes = Encoding.UTF8.GetBytes(json);
                     pipe.Write(outBytes, 0, outBytes.Length);
                     pipe.Flush();
                     byte[] buf = new byte[512];
-                    int n = pipe.Read(buf, 0, buf.Length);
+                    // A stalled panel must not hold this worker; fall back to launching it.
+                    Task<int> read = pipe.ReadAsync(buf, 0, buf.Length);
+                    if (!read.Wait(PanelReplyTimeoutMs))
+                    {
+                        read.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                        return false;
+                    }
+                    int n = read.Result;
                     if (n <= 0) return false;
                     string reply = Encoding.UTF8.GetString(buf, 0, n);
                     return reply.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
@@ -570,7 +644,30 @@ namespace CodexObserver
 
         private DialogueEngine(Dictionary<string, string[][]> parsed)
         {
-            catalog = parsed;
+            catalog = WithoutUnfilled(parsed);
+        }
+
+        // This engine has no live values for {quota_5h}-style placeholders (the VS Code WPF fallback
+        // shows Gemini's lines too), so groups that need them are left out while others remain.
+        private static readonly System.Text.RegularExpressions.Regex Unfilled =
+            new System.Text.RegularExpressions.Regex(@"\{[A-Za-z_][A-Za-z0-9_]*\}");
+
+        private static Dictionary<string, string[][]> WithoutUnfilled(Dictionary<string, string[][]> parsed)
+        {
+            var result = new Dictionary<string, string[][]>(StringComparer.Ordinal);
+            foreach (var pair in parsed)
+            {
+                var kept = new List<string[]>();
+                foreach (var group in pair.Value)
+                {
+                    bool unfilled = false;
+                    foreach (var line in group)
+                        if (line != null && Unfilled.IsMatch(line)) { unfilled = true; break; }
+                    if (!unfilled) kept.Add(group);
+                }
+                result[pair.Key] = kept.Count > 0 ? kept.ToArray() : pair.Value;
+            }
+            return result;
         }
 
         private static long NowMs()
@@ -676,7 +773,37 @@ namespace CodexObserver
             return (string[])chosen.Clone();
         }
 
+        // Short lines for every event the desktop companion asks for. Used only
+        // when dialogue.js is missing an event or cannot be read at all.
+        private static readonly string[][] Fallback = {
+            new[] { "opening", "\u6211\u5728\u8fd9\u513f\u770b\u7740\u3002" }, new[] { "idle", "\u5f85\u673a\u4e2d\u3002" },
+            new[] { "working", "\u6b63\u5728\u5e72\u6d3b\u3002" }, new[] { "focus", "\u4e0a\u4e0b\u6587\u5feb\u6ee1\u4e86\u3002" },
+            new[] { "done", "\u8fd9\u4e00\u8f6e\u505a\u5b8c\u4e86\u3002" }, new[] { "interrupted", "\u8fd9\u4e00\u8f6e\u4e2d\u65ad\u4e86\u3002" },
+            new[] { "unknown", "\u8fd8\u6ca1\u8bfb\u5230\u7528\u91cf\u3002" }, new[] { "poke", "\u522b\u6233\u5566\u3002" },
+            new[] { "playful", "\u563f\u563f\u3002" }, new[] { "quotaLow", "\u989d\u5ea6\u4e0d\u591a\u4e86\u3002" },
+            new[] { "quotaEmpty", "\u989d\u5ea6\u7528\u5b8c\u4e86\u3002" }, new[] { "quotaRevived", "\u989d\u5ea6\u56de\u6765\u4e86\u3002" }
+        };
+
         public static DialogueEngine FromFile(string scriptPath)
+        {
+            return new DialogueEngine(ParseFile(scriptPath));
+        }
+
+        public static DialogueEngine FromFileOrDefault(string scriptPath)
+        {
+            Dictionary<string, string[][]> parsed;
+            try { parsed = ParseFile(scriptPath); }
+            catch (Exception error)
+            {
+                try { Console.Error.WriteLine("Dialogue catalog unavailable: " + error.Message); } catch { }
+                parsed = new Dictionary<string, string[][]>(StringComparer.Ordinal);
+            }
+            foreach (var line in Fallback)
+                if (!parsed.ContainsKey(line[0])) parsed[line[0]] = new[] { new[] { line[1] } };
+            return new DialogueEngine(parsed);
+        }
+
+        private static Dictionary<string, string[][]> ParseFile(string scriptPath)
         {
             string src = File.ReadAllText(scriptPath, Encoding.UTF8);
             int marker = src.IndexOf("const catalog =", StringComparison.Ordinal);
@@ -684,12 +811,28 @@ namespace CodexObserver
             int start = src.IndexOf('{', marker);
             if (start < 0) throw new InvalidOperationException("Malformed dialogue catalog in " + scriptPath);
             int pos = start;
-            return new DialogueEngine(ParseCatalogObject(src, ref pos));
+            return ParseCatalogObject(src, ref pos);
         }
 
+        // Also accepts what a hand edit commonly leaves behind: comments,
+        // trailing commas, single quotes and unquoted keys.
         private static void SkipWs(string s, ref int i)
         {
-            while (i < s.Length && Char.IsWhiteSpace(s[i])) i++;
+            while (i < s.Length)
+            {
+                if (Char.IsWhiteSpace(s[i])) i++;
+                else if (s[i] == '/' && i + 1 < s.Length && s[i + 1] == '/')
+                {
+                    while (i < s.Length && s[i] != '\n') i++;
+                }
+                else if (s[i] == '/' && i + 1 < s.Length && s[i + 1] == '*')
+                {
+                    int close = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    if (close < 0) throw new InvalidOperationException("Unterminated comment at " + i);
+                    i = close + 2;
+                }
+                else break;
+            }
         }
 
         private static void Expect(string s, ref int i, char ch)
@@ -700,22 +843,28 @@ namespace CodexObserver
             i++;
         }
 
+        private static bool Peek(string s, ref int i, char ch)
+        {
+            SkipWs(s, ref i);
+            return i < s.Length && s[i] == ch;
+        }
+
         private static string ReadJsonString(string s, ref int i)
         {
-            Expect(s, ref i, '"');
+            SkipWs(s, ref i);
+            if (i >= s.Length || (s[i] != '"' && s[i] != '\''))
+                throw new InvalidOperationException("Expected string at " + i);
+            char quote = s[i++];
             var sb = new StringBuilder();
             while (i < s.Length)
             {
                 char c = s[i++];
-                if (c == '"') return sb.ToString();
+                if (c == quote) return sb.ToString();
                 if (c != '\\') { sb.Append(c); continue; }
                 if (i >= s.Length) break;
                 char esc = s[i++];
                 switch (esc)
                 {
-                    case '"': sb.Append('"'); break;
-                    case '\\': sb.Append('\\'); break;
-                    case '/': sb.Append('/'); break;
                     case 'b': sb.Append('\b'); break;
                     case 'f': sb.Append('\f'); break;
                     case 'n': sb.Append('\n'); break;
@@ -730,51 +879,48 @@ namespace CodexObserver
                     default: sb.Append(esc); break;
                 }
             }
-            throw new InvalidOperationException("Unterminated JSON string");
+            throw new InvalidOperationException("Unterminated string");
+        }
+
+        private static string ReadKey(string s, ref int i)
+        {
+            SkipWs(s, ref i);
+            if (i < s.Length && (s[i] == '"' || s[i] == '\'')) return ReadJsonString(s, ref i);
+            int start = i;
+            while (i < s.Length && (Char.IsLetterOrDigit(s[i]) || s[i] == '_' || s[i] == '$')) i++;
+            if (i == start) throw new InvalidOperationException("Expected key at " + i);
+            return s.Substring(start, i - start);
         }
 
         private static Dictionary<string, string[][]> ParseCatalogObject(string s, ref int i)
         {
             var dict = new Dictionary<string, string[][]>(StringComparer.Ordinal);
             Expect(s, ref i, '{');
-            SkipWs(s, ref i);
-            if (i < s.Length && s[i] == '}') { i++; return dict; }
-            while (true)
+            while (!Peek(s, ref i, '}'))
             {
-                string key = ReadJsonString(s, ref i);
+                string key = ReadKey(s, ref i);
                 Expect(s, ref i, ':');
                 var groups = new List<string[]>();
                 Expect(s, ref i, '[');
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] != ']')
+                while (!Peek(s, ref i, ']'))
                 {
-                    while (true)
+                    var lines = new List<string>();
+                    Expect(s, ref i, '[');
+                    while (!Peek(s, ref i, ']'))
                     {
-                        var lines = new List<string>();
-                        Expect(s, ref i, '[');
-                        SkipWs(s, ref i);
-                        if (i < s.Length && s[i] != ']')
-                        {
-                            while (true)
-                            {
-                                lines.Add(ReadJsonString(s, ref i));
-                                SkipWs(s, ref i);
-                                if (i < s.Length && s[i] == ',') { i++; continue; }
-                                break;
-                            }
-                        }
-                        Expect(s, ref i, ']');
-                        groups.Add(lines.ToArray());
-                        SkipWs(s, ref i);
-                        if (i < s.Length && s[i] == ',') { i++; continue; }
-                        break;
+                        lines.Add(ReadJsonString(s, ref i));
+                        if (!Peek(s, ref i, ',')) break;
+                        i++;
                     }
+                    Expect(s, ref i, ']');
+                    if (lines.Count > 0) groups.Add(lines.ToArray());
+                    if (!Peek(s, ref i, ',')) break;
+                    i++;
                 }
                 Expect(s, ref i, ']');
-                dict[key] = groups.ToArray();
-                SkipWs(s, ref i);
-                if (i < s.Length && s[i] == ',') { i++; continue; }
-                break;
+                if (groups.Count > 0) dict[key] = groups.ToArray();
+                if (!Peek(s, ref i, ',')) break;
+                i++;
             }
             Expect(s, ref i, '}');
             return dict;

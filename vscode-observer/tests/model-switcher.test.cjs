@@ -299,7 +299,7 @@ test('DOM bridge forwards modelGroups and dispatches selectModel directly from H
   floating.setVisible(true);
 
   const anchor = await anchorPromise;
-  const hex = anchor.slice('jimi-anchor-'.length);
+  const hex = anchor.slice('jimi-dom-'.length);
   const port = parseInt(hex.slice(0, 4), 16);
   const secret = hex.slice(4);
 

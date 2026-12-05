@@ -1,9 +1,17 @@
 'use strict';
 
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
 const test=require('node:test');
-const {interact}=require('./companion.cjs');
+const {interact,claudePreferences,savedPlace}=require('./companion.cjs');
 const {panelText}=require('../hub/mac-panel.cjs');
+function tempDir(t) {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jimi-mac-companion-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  return dir;
+}
 for (const role of ['claude','codex']) {
   test(role+' keeps the exhausted, revived and low poses while accepting clicks',()=>{
     let now=0;
@@ -39,8 +47,56 @@ for (const role of ['claude','codex']) {
     assert.equal(messages.at(-1).pose,'dizzy');
   });
 }
+test('the Mac Claude widget reads the personal settings saved for the Windows widget',t=>{
+  const dir=tempDir(t), file=path.join(dir,'widget_prefs.json'), previous=process.env.CLAUDE_OBSERVER_DATA_DIR;
+  process.env.CLAUDE_OBSERVER_DATA_DIR=dir;
+  t.after(()=>{if (previous===undefined) delete process.env.CLAUDE_OBSERVER_DATA_DIR; else process.env.CLAUDE_OBSERVER_DATA_DIR=previous;});
+  const defaults={soundEnabled:true,size:116,bubbleMs:8000,turnEnd:true,reviewAlert:true,quotes:[]};
+  assert.deepEqual(claudePreferences(['内置']),defaults);
+  fs.writeFileSync(file,'{broken');
+  assert.deepEqual(claudePreferences(['内置']),defaults);
+  fs.writeFileSync(file,JSON.stringify({interactionPrefsVersion:1,size:300,soundEnabled:false,bubbleAutoHideSec:0,
+    turnEndBubbleEnabled:false,reviewAlertEnabled:false,customQuotes:[' 自己的话 ','',3]}));
+  assert.deepEqual(claudePreferences(['内置']),{soundEnabled:false,size:220,bubbleMs:120000,turnEnd:false,reviewAlert:false,quotes:['自己的话']});
+  // Older dialogs stored their defaults (size 138, 7 seconds, the built-in quotes) even for unrelated changes.
+  fs.writeFileSync(file,JSON.stringify({size:138,bubbleAutoHideSec:7,customQuotes:['内置']}));
+  assert.deepEqual(claudePreferences(['内置']),defaults);
+  fs.writeFileSync(file,JSON.stringify({interactionPrefsVersion:1,size:90,bubbleAutoHideSec:12.4}));
+  assert.deepEqual(claudePreferences(['内置']),{...defaults,size:90,bubbleMs:12000});
+});
+test('Claude personal quotes, bubble time and announcement switches drive the Mac bubbles',()=>{
+  const messages=[];
+  let settings={quotes:['自己的话'],bubbleMs:12000,turnEnd:false,reviewAlert:false};
+  const dialogue=require('../claude-observer/widget/dialogue.js').createDialogue(()=>0);
+  const ui=interact('claude',dialogue,message=>messages.push(message),()=>0,()=>settings);
+  const idle={sessionId:'fixture',state:'idle',quotaRemainingPercent:80};
+  ui.update(idle);
+  assert.equal(messages.at(-1).durationMs,12000);
+  dialogue.clearReply();
+  ui.tap({source:'pet',combo:false});
+  assert.deepEqual([messages.at(-1).text,messages.at(-1).durationMs],['自己的话',12000]);
+  const before=messages.length;
+  ui.update({...idle,announceCompletion:true});
+  ui.update({...idle,review:true});
+  assert.ok(messages.slice(before).every(m=>m.type==='state'),'switched-off announcements stay silent');
+  settings={};
+  ui.update({...idle,review:false});
+  ui.update({...idle,review:true});
+  assert.equal(messages.at(-1).attention,true);
+  assert.equal(messages.at(-1).durationMs,8000);
+});
+test('a dragged position is restored only when it is a valid fraction',t=>{
+  const file=path.join(tempDir(t),'position.json');
+  assert.deepEqual(savedPlace(file),{});
+  fs.writeFileSync(file,JSON.stringify({x:0.25,y:1}));
+  assert.deepEqual(savedPlace(file),{positionX:0.25,positionY:1});
+  for (const bad of ['{"x":2,"y":0}','{"x":"0.5","y":0.5}','null','not json']) {
+    fs.writeFileSync(file,bad);
+    assert.deepEqual(savedPlace(file),{});
+  }
+});
 test('the panel preserves real zero values and each host shows only its own quota',()=>{
-  assert.match(panelText({host:'gemini'}),/Settings → Models/);
+  assert.match(panelText({host:'gemini'}),/Settings.*→.*Models/);
   const text=panelText({host:'claude',model:'example',context:0,total:0,limits:[{label:'每周',remaining:0}]});
   for (const visible of ['example','0 tokens','每周　剩余 0%']) assert.ok(text.includes(visible));
 });

@@ -105,17 +105,23 @@ class InteractionView: NSView {
     var onUp: ((CGPoint) -> Void)?
     var onQuota: (() -> Void)?
     var onCollapse: (() -> Void)?
-    private var optionClick = false
+    private var modifiedClick = false
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     func screenPoint(_ e: NSEvent) -> CGPoint { window?.convertPoint(toScreen: e.locationInWindow) ?? .zero }
     override func mouseDown(with event: NSEvent) {
-        optionClick = event.modifierFlags.contains(.option) && onCollapse != nil
-        if optionClick { onCollapse?() } else { onDown?(screenPoint(event)) }
+        // Control-click is the Mac secondary click for one-button mice and trackpads without two-finger click.
+        if event.modifierFlags.contains(.control) && onQuota != nil {
+            modifiedClick = true
+            onQuota?()
+            return
+        }
+        modifiedClick = event.modifierFlags.contains(.option) && onCollapse != nil
+        if modifiedClick { onCollapse?() } else { onDown?(screenPoint(event)) }
     }
-    override func mouseDragged(with event: NSEvent) { if !optionClick { onDrag?(screenPoint(event)) } }
+    override func mouseDragged(with event: NSEvent) { if !modifiedClick { onDrag?(screenPoint(event)) } }
     override func mouseUp(with event: NSEvent) {
-        if !optionClick { onUp?(screenPoint(event)) }
-        optionClick = false
+        if !modifiedClick { onUp?(screenPoint(event)) }
+        modifiedClick = false
     }
     override func rightMouseDown(with event: NSEvent) { onQuota?() }
     override func otherMouseDown(with event: NSEvent) { if event.buttonNumber == 2 { onCollapse?() } }
@@ -377,7 +383,7 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
     var followTimer: Timer?, paintTimer: Timer?
     var followInterval: TimeInterval = 0, paintInterval: TimeInterval = 0
     var lastMoveAt: TimeInterval = -.infinity
-    var dragFastTick: UInt8 = 0
+    var fastTick: UInt8 = 0
     var lastMouse = CGPoint(x: -99999, y: -99999)
     var hitDirty = true
     var lastBreathStep = -1
@@ -507,10 +513,11 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
         guard let app = frontmostHostApp(),
               let primaryTop = NSScreen.screens.first?.frame.maxY else { return nil }
         let screens = NSScreen.screens.map { $0.frame }
-        // Fast single-window bounds query on 3 of 4 60FPS ticks during active mouse drag/resize.
-        if windowID != 0 && (NSEvent.pressedMouseButtons & 1) != 0 {
-            dragFastTick &+= 1
-            if (dragFastTick & 3) != 0,
+        // Query only the tracked window on 3 of 4 ticks, both at rest and during a drag or resize.
+        // The full scan on the fourth tick finds another host window that came to the front.
+        if windowID != 0 {
+            fastTick &+= 1
+            if (fastTick & 3) != 0,
                let region = singleWindowBounds(windowID, pid: app.processIdentifier, primaryTop: primaryTop, screens: screens) {
                 return (region, windowID)
             }
@@ -645,12 +652,13 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
                 pet.needsDisplay = true
                 schedulePaint(1.0 / 60.0)
             } else if pet.resting {
-                let step = Int(((1 - cos(current * 2 * .pi / 4.4)) * 24).rounded())
+                // 16 steps per breath, each well under a pixel, keep idle repaints near 7 per second.
+                let step = Int(((1 - cos(current * 2 * .pi / 4.4)) * 8).rounded())
                 if step != lastBreathStep {
                     lastBreathStep = step
                     pet.needsDisplay = true
                 }
-                schedulePaint(1.0 / 15.0)
+                schedulePaint(1.0 / 10.0)
             } else {
                 lastBreathStep = -1
                 schedulePaint(0.20)
@@ -702,7 +710,11 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
         pet.pressed = false
         pet.released = clock()
         hitDirty = true
-        guard !dragged, visible, petPanel.frame.contains(point) else { animate(); return }
+        guard !dragged, visible, petPanel.frame.contains(point) else {
+            // Node saves the spot so the character returns there after a restart.
+            if dragged { send(["type":"position","x":Double(fraction.x),"y":Double(fraction.y)]) }
+            animate(); return
+        }
         if pet.collapsed { collapse(false, notify: true); return }
         let now = clock()
         let combo = taps.next(now)
@@ -852,6 +864,7 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
             scale = number(m,"bubbleScale",scale,0.65,1.6)
             rightInset = number(m,"rightInset",rightInset,0,80)
             bottomInset = number(m,"bottomInset",bottomInset,0,80)
+            fraction = CGPoint(x: number(m,"positionX",fraction.x,0,1), y: number(m,"positionY",fraction.y,0,1))
             if let sy = m["shiftYield"] as? Bool { allowShiftYield = sy }
             if let menuDict = m["menu"] as? Message { applyMenuUpdate(menuDict) }
             audio.volume = Float(number(m,"volume",CGFloat(audio.volume),0,1))
@@ -949,6 +962,8 @@ final class QuotaWindow: NSWindow {
                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.minSize = CGSize(width: 260, height: 150)
+        // Open on the current Space, including beside a full-screen host, instead of switching Spaces.
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
         window.title = title
         window.delegate = self
@@ -1132,6 +1147,19 @@ func selfTest() {
             "real panel three clicks (emitted=\(tapped), panel=\(widget.petPanel.frame), view=\(widget.pet.bounds), local=\(local), accepts=\(widget.pet.accepts(local)), events=\(eventTrace))")
     mouse(widget.pet,.rightMouseDown,point)
     require(output.last?["type"] as? String == "quota", "right click")
+    let beforeControl = output.count
+    mouse(widget.pet,.leftMouseDown,point,.control)
+    mouse(widget.pet,.leftMouseUp,point,.control)
+    require(output.count == beforeControl + 1 && output.last?["type"] as? String == "quota", "Control-click opens the quota panel without a tap")
+    let dropped = CGPoint(x:point.x - 60,y:point.y + 40)
+    mouse(widget.pet,.leftMouseDown,point)
+    mouse(widget.pet,.leftMouseDragged,dropped)
+    mouse(widget.pet,.leftMouseUp,dropped)
+    let place = output.last
+    require(place?["type"] as? String == "position" && (place?["x"] as? Double ?? 1) < 1 && (place?["y"] as? Double ?? 0) > 0,
+            "dragged position is reported: \(String(describing: place))")
+    widget.receive(["type":"configure","positionX":0.25,"positionY":0.5])
+    require(widget.fraction == CGPoint(x:0.25,y:0.5), "saved position restored")
     for top in [false,true] {
         widget.fraction = CGPoint(x:1,y:top ? 1 : 0)
         for sentence in ["在。","你还真点了\n1919810下？","第一行\n第二行\n第三行"] {

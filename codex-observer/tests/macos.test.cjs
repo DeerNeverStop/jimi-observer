@@ -119,6 +119,20 @@ test('Dock installation pins Node in the managed source, can switch runtime, and
   assert.deepEqual(macCli({PATH:''},home,path.join(home,'node')),[bin]);
 });
 
+test('Windows managed copy keeps the plain node command, and uninstall removes files only an older release shipped', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),'jimi market '));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const repo = path.resolve(__dirname,'..','..');
+  const older = createMacMarket(home,repo,['.mcp.json','.codex-plugin/plugin.json','widget/dialogue.js'],null);
+  const previous = older.prepare();
+  assert.deepEqual(fs.readFileSync(path.join(previous,'.mcp.json')),fs.readFileSync(path.join(repo,'codex-observer','.mcp.json')));
+  const current = createMacMarket(home,repo,['.mcp.json','.codex-plugin/plugin.json'],null);
+  assert.notEqual(current.prepare(),previous);
+  current.remove();
+  assert.equal(fs.existsSync(path.join(previous,'widget','dialogue.js')),false);
+  assert.equal(fs.existsSync(current.root),false);
+});
+
 test('macOS daemon probe checks desktop ancestry, skips occupied loopback port, and detects running Codex bundle', async t => {
   const bundles = {'/Applications/Codex.app': {CFBundleIdentifier:'com.openai.codex', CFBundleExecutable:'Codex'},
     '/Applications/ChatGPT.app': {CFBundleIdentifier:'com.openai.chat', CFBundleExecutable:'ChatGPT'}};

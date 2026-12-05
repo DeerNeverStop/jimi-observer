@@ -8,6 +8,7 @@ const {execFileSync} = require('node:child_process');
 
 const component = 'jimi-macos-runtime';
 const managed = ['JimiWidget', 'companion.cjs'];
+const remembered = ['collapsed.json', 'position.json']; // Written by companion.cjs beside itself.
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function runtimeDir(role) {
   if (!['codex', 'claude', 'panel'].includes(role)) throw new Error('未知的挂件');
@@ -17,7 +18,9 @@ function runtimeDir(role) {
 function receipt(dir) {
   const file = path.join(dir, 'receipt.json');
   if (!fs.existsSync(file)) return null;
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  let data;
+  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { data = null; }
+  if (!data || typeof data !== 'object') throw new Error('macOS 挂件的安装记录已损坏：' + file + '。请在访达中删除文件夹「' + dir + '」，再重新运行安装命令。');
   if (data.component !== component || !data.hashes) throw new Error('原生挂件目录已被其他程序使用。');
   return data;
 }
@@ -76,7 +79,27 @@ function removeRuntime(role) {
     const file = path.join(dir, name);
     if (fs.existsSync(file) && digest(fs.readFileSync(file)) === data.hashes[name]) fs.unlinkSync(file);
   }
+  // The widget's remembered fold and position, and stages left by an interrupted installation.
+  for (const name of fs.readdirSync(dir)) {
+    if (remembered.includes(name) || name.startsWith('.install-')) fs.rmSync(path.join(dir, name), {recursive:true, force:true});
+  }
   fs.unlinkSync(path.join(dir, 'receipt.json'));
   if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+  try { fs.rmdirSync(path.dirname(dir)); } catch { /* Other widgets are still installed. */ }
 }
-module.exports = {runtimeDir, installRuntime, checkRuntime, removeRuntime};
+// Node reports Homebrew's versioned Cellar path, which `brew upgrade` deletes.
+// Register the formula's stable opt/bin link instead when it is the same binary.
+function stableNodePath(executable = process.execPath, platform = process.platform, real = file => fs.realpathSync.native(file)) {
+  const match = platform === 'darwin' && /^(.+)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/.exec(executable);
+  if (!match) return executable;
+  const [, prefix, formula] = match;
+  const links = [path.posix.join(prefix, 'opt', formula, 'bin', 'node')];
+  if (formula === 'node') links.push(path.posix.join(prefix, 'bin', 'node'));
+  let target;
+  try { target = real(executable); } catch { return executable; }
+  for (const link of links) {
+    try { if (real(link) === target) return link; } catch { /* Link absent. */ }
+  }
+  return executable;
+}
+module.exports = {runtimeDir, installRuntime, checkRuntime, removeRuntime, stableNodePath};

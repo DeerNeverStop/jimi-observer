@@ -198,7 +198,7 @@ test('role asset payload packs frames, dialogue catalogs, and wav sounds for all
   }
 });
 
-test('in-window DOM floating bridge handshakes via 16-hex statusbar anchor without spawning powershell', async t => {
+test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar anchor without spawning powershell', async t => {
   const { dir } = makeTempAppRoot();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   installWorkbenchHud(dir);
@@ -241,8 +241,8 @@ test('in-window DOM floating bridge handshakes via 16-hex statusbar anchor witho
   floating.setVisible(true);
 
   const anchor = await waitAnchor;
-  assert.match(anchor, /^jimi-anchor-[0-9a-f]{16}$/);
-  const hex = anchor.slice('jimi-anchor-'.length);
+  assert.match(anchor, /^jimi-dom-[0-9a-f]{16}$/);
+  const hex = anchor.slice('jimi-dom-'.length);
   const port = parseInt(hex.slice(0, 4), 16);
   const secret = hex.slice(4);
 
@@ -418,4 +418,145 @@ test('macOS AppKit floating companion drives JimiWidget with statusbar insets, d
   assert.equal(blurState.type, 'state');
   assert.equal(blurState.enabled, false);
   assert.deepEqual(presentations.at(-1), { anchor: null, floating: false });
+});
+
+test('an install the user cannot write is reported as read-only and left exactly as found', t => {
+  const { dir, wbDir, htmlPath, origHtml } = makeTempAppRoot();
+  t.after(() => {
+    for (const file of [htmlPath, path.join(dir, 'product.json')]) fs.chmodSync(file, 0o666);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const productBefore = fs.readFileSync(path.join(dir, 'product.json'));
+  fs.chmodSync(htmlPath, 0o444);
+  assert.equal(checkWorkbenchHud(dir).writable, false);
+  assert.deepEqual(installWorkbenchHud(dir), { ok: false, reason: 'readonly' });
+  fs.chmodSync(htmlPath, 0o666);
+
+  // A failure half-way (here: product.json cannot be replaced) rolls the page back.
+  const rename = fs.renameSync;
+  t.after(() => { fs.renameSync = rename; });
+  fs.renameSync = (from, to) => {
+    if (path.basename(to) === 'product.json') throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    return rename(from, to);
+  };
+  const res = installWorkbenchHud(dir);
+  fs.renameSync = rename;
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'readonly');
+  assert.equal(fs.readFileSync(htmlPath, 'utf8'), origHtml);
+  assert.equal(fs.existsSync(path.join(wbDir, HUD_FILENAME)), false);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'product.json')), productBefore);
+  assert.deepEqual(fs.readdirSync(wbDir).filter(name => name.endsWith('.tmp')), []);
+});
+
+test('activation survives a read-only install and keeps the separate widget without prompting', async t => {
+  const { dir, htmlPath, origHtml } = makeTempAppRoot();
+  t.after(() => { fs.chmodSync(htmlPath, 0o666); fs.rmSync(dir, { recursive: true, force: true }); });
+  fs.chmodSync(htmlPath, 0o444);
+  const prompts = [];
+  const vscode = {
+    UIKind: { Desktop: 1 },
+    env: { uiKind: 1, appRoot: dir },
+    window: {
+      state: { focused: true },
+      onDidChangeWindowState: () => ({ dispose() {} }),
+      showInformationMessage: async (...args) => { prompts.push(args); }
+    }
+  };
+  const context = { extensionPath: EXTENSION_ROOT, extension: { id: 'jimi-observer.jimi-companion' }, globalState: { get() {}, update() {} } };
+  const launched = [];
+  const floating = createFloating(vscode, context, { dom: true, launch: () => { launched.push(1); throw new Error('no host in tests'); }, onPresentation() {}, onAction() {} });
+  t.after(() => floating.dispose());
+  assert.equal(typeof floating.setVisible, 'function');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(prompts, []);
+  assert.equal(fs.readFileSync(htmlPath, 'utf8'), origHtml);
+});
+
+test('the checksum only follows our own markup and product.json keeps its original formatting', t => {
+  const { dir, htmlPath, origSum } = makeTempAppRoot();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const productPath = path.join(dir, 'product.json');
+  const key = 'vs/code/electron-browser/workbench/workbench.html';
+  const shipped = '{\r\n    "nameShort": "Code",\r\n    "checksums": {\r\n        "' + key + '": "' + origSum + '",\r\n        "other": "keep"\r\n    }\r\n}';
+  fs.writeFileSync(productPath, shipped);
+
+  assert.equal(installWorkbenchHud(dir).ok, true);
+  const patchedSum = computeVscodeChecksum(fs.readFileSync(htmlPath));
+  // Only the value changes: indentation, CRLF and the missing final newline stay as shipped.
+  assert.equal(fs.readFileSync(productPath, 'utf8'), shipped.replace(origSum, patchedSum));
+  assert.equal(uninstallWorkbenchHud(dir).changed, true);
+  assert.equal(fs.readFileSync(productPath, 'utf8'), shipped);
+
+  // Restoring an untouched install writes nothing at all.
+  const stamp = fs.statSync(productPath).mtimeMs;
+  assert.deepEqual(uninstallWorkbenchHud(dir), { ok: true, changed: false });
+  assert.equal(fs.statSync(productPath).mtimeMs, stamp);
+
+  // Another tool changed workbench.html without fixing the checksum: adding and removing our line
+  // must not make that change look shipped.
+  fs.writeFileSync(htmlPath, fs.readFileSync(htmlPath, 'utf8').replace('</html>', '<style>/* theme */</style>\r\n</html>'));
+  assert.equal(installWorkbenchHud(dir).ok, true);
+  assert.equal(JSON.parse(fs.readFileSync(productPath, 'utf8')).checksums[key], origSum);
+  assert.equal(checkWorkbenchHud(dir).installed, true, 'a mismatched checksum alone is no reason to rewrite anything');
+  assert.equal(installWorkbenchHud(dir).changed, false);
+  uninstallWorkbenchHud(dir);
+  assert.equal(JSON.parse(fs.readFileSync(productPath, 'utf8')).checksums[key], origSum);
+});
+
+test('product.json is re-serialized with its own indentation when the value cannot be patched in place', t => {
+  const { dir, origSum } = makeTempAppRoot();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const productPath = path.join(dir, 'product.json');
+  // Escaped slashes defeat the in-place replacement; the fallback must still keep two-space indentation.
+  fs.writeFileSync(productPath, '{\n  "nameShort": "Code",\n  "checksums": {\n    "vs\\/code\\/electron-browser\\/workbench\\/workbench.html": "' + origSum + '"\n  }\n}\n');
+  assert.equal(installWorkbenchHud(dir).ok, true);
+  const raw = fs.readFileSync(productPath, 'utf8');
+  assert.match(raw, /^\{\n  "nameShort": "Code",\n  "checksums": \{\n    "vs\/code/);
+  assert.ok(raw.endsWith('}\n'));
+  assert.notEqual(JSON.parse(raw).checksums['vs/code/electron-browser/workbench/workbench.html'], origSum);
+});
+
+test('the vscode:uninstall hook strips the page script from the editor running it and never throws', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-uninstall-hook-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { dir, htmlPath, origHtml, origSum } = makeTempAppRoot();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const installRoot = path.join(root, 'Microsoft VS Code');
+  fs.mkdirSync(path.join(installRoot, 'resources'), { recursive: true });
+  fs.renameSync(dir, path.join(installRoot, 'resources', 'app'));
+  const appRoot = path.join(installRoot, 'resources', 'app');
+  installWorkbenchHud(appRoot);
+  const { runUninstallHook, appRootsFromExecPath } = require('../src/uninstall.cjs');
+
+  const results = runUninstallHook({ execPath: path.join(installRoot, 'Code.exe'), discover: () => assert.fail('the running editor was found') });
+  assert.deepEqual(results.map(r => [r.appRoot, r.ok, r.changed]), [[appRoot, true, true]]);
+  assert.equal(fs.readFileSync(path.join(appRoot, path.relative(dir, htmlPath)), 'utf8'), origHtml);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(appRoot, 'product.json'), 'utf8')).checksums['vs/code/electron-browser/workbench/workbench.html'], origSum);
+
+  // macOS helpers run from inside the app bundle.
+  const bundle = path.join(root, 'Visual Studio Code.app', 'Contents');
+  fs.mkdirSync(path.join(bundle, 'Resources'), { recursive: true });
+  fs.cpSync(appRoot, path.join(bundle, 'Resources', 'app'), { recursive: true });
+  const helper = path.join(bundle, 'Frameworks', 'Code Helper.app', 'Contents', 'MacOS', 'Code Helper');
+  assert.deepEqual(appRootsFromExecPath(helper), [path.join(bundle, 'Resources', 'app')]);
+
+  assert.deepEqual(runUninstallHook({ execPath: path.join(root, 'nowhere', 'node.exe'), discover: () => [] }), []);
+  assert.doesNotThrow(() => runUninstallHook({ execPath: '', discover: () => { throw new Error('boom'); } }));
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(EXTENSION_ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['vscode:uninstall'], 'node ./src/uninstall.cjs');
+  assert.ok(pkg.files.includes('src/*.cjs'));
+  const palette = Object.fromEntries(pkg.contributes.menus.commandPalette.map(m => [m.command, m.when]));
+  assert.equal(palette['jimi.restoreWorkbench'], 'isWindows');
+  assert.equal(palette['jimi.enableWorkbench'], 'isWindows');
+});
+
+test('role assets drop dialogue lines whose telemetry placeholders an editor cannot fill', () => {
+  const payload = buildRoleAssetsPayload(EXTENSION_ROOT, 'gemini');
+  const lines = Object.values(payload.catalog).flat(2);
+  assert.ok(payload.catalog.poke.length >= 3);
+  assert.equal(lines.some(line => /\{[a-zA-Z_]\w*\}/.test(line)), false);
+  const { usableCatalog } = require('../src/workbench-hud.cjs');
+  assert.deepEqual(usableCatalog({ poke: [['a {tokens}'], ['b', 'c']], status: [['{quota_5h}%']] }), { poke: [['b', 'c']] });
 });

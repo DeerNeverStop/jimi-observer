@@ -1,17 +1,13 @@
 'use strict';
 
-// Each viewer remembers only the exhausted windows it actually saw in this chat.
+// Each viewer remembers only the exhausted windows it actually saw. Rate limits
+// belong to the account, so switching chats keeps that evidence.
 // Window length identifies the same limit even when primary/secondary positions change.
 function createQuotaRevivalTracker() {
   const exhausted = new Map();
-  let sessionId;
   return function observe(selected, now = Date.now()) {
-    if (selected?.id !== sessionId) {
-      exhausted.clear();
-      sessionId = selected?.id;
-    }
     const remaining = selected?.quotaRemainingPercent;
-    if (!sessionId || !Number.isFinite(remaining) || remaining < 0 || remaining > 100) return false;
+    if (!selected?.id || !Number.isFinite(remaining) || remaining < 0 || remaining > 100) return false;
 
     let confirmed = false;
     let correctedEarly = false;

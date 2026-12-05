@@ -1,0 +1,76 @@
+name: Windows compatibility
+on:
+  push:
+    branches: [feat/macos, main]
+    paths-ignore: ['**/*.md']
+  pull_request:
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The documented minimum and the newest Node.js 22 release.
+        node: ['22.13.0', '22']
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      # PowerShell passes the globs through unchanged and node --test expands them.
+      - name: Run project tests, including the Windows-only ones
+        run: node --test --test-concurrency=2 tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.node == '22'
+        with:
+          python-version: '3.13'
+      - name: Check that the published dialogue matches the workbook
+        if: matrix.node == '22'
+        run: python -B -X utf8 对白改稿/sync.py --check
+      - name: Install the Python test dependencies
+        if: matrix.node == '22'
+        run: python -m pip install --disable-pip-version-check pytest PySide6
+      - name: Run the Python tests
+        if: matrix.node == '22'
+        run: python -B -X utf8 -m pytest -q 对白改稿/test_sync.py claude-observer/tests/feedback_test.py claude-observer/tests/quota_widget_test.py
+      - name: Package the Windows download
+        if: matrix.node == '22'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # The release version lives only in setup.cjs.
+          $version = [regex]::Match((Get-Content -Raw -LiteralPath setup.cjs), "(?m)^const version = '([0-9A-Za-z.+-]+)';").Groups[1].Value
+          if (-not $version) { throw 'setup.cjs has no release version' }
+          $dist = Join-Path $env:RUNNER_TEMP 'windows-dist'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'windows-unpacked'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $archive = Join-Path $dist "jimi-observer-windows-$version.zip"
+          git archive --format=zip --prefix=jimi-observer/ -o $archive HEAD
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $root = Join-Path $unpacked 'jimi-observer'
+          foreach ($name in '一键安装全部插件.bat', '一键卸载全部插件.bat', '一键同步台词.bat', '对白改稿/三角色台词总表.xlsx') {
+            if (-not (Test-Path -LiteralPath (Join-Path $root $name))) { throw "missing $name" }
+          }
+          # cmd.exe needs CRLF in batch files with labels; .gitattributes provides it.
+          if (-not ([IO.File]::ReadAllText((Join-Path $root '一键同步台词.bat')).Contains("`r`n"))) { throw 'batch files lost CRLF line endings' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          $sums = Join-Path $dist 'SHA256SUMS.txt'
+          Set-Content -LiteralPath $sums -Encoding utf8NoBOM -Value "$hash  $(Split-Path -Leaf $archive)"
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("Commit: $env:GITHUB_SHA", '```', (Get-Content -LiteralPath $sums), '```')
+      - name: Save the packaged archive
+        if: matrix.node == '22'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-dist/
+          if-no-files-found: error
+          retention-days: 7

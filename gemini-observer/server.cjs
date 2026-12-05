@@ -32,7 +32,7 @@ const tools = [{
   _meta: {ui: {visibility: ['app']}}, annotations: {destructiveHint: false},
 }];
 const resourceMeta = {ui: {csp: {connectDomains: [], resourceDomains: []}}};
-const statText = '当前面板无法取得账户额度。请在 Antigravity 的设置 → 模型中查看各模型额度。';
+const statText = '当前面板无法取得账户额度。请在 Antigravity 的 Settings（设置）→ Models（模型）中查看各模型额度。';
 let cachedHtml;
 
 function buildView() {
@@ -59,12 +59,41 @@ function valid(key, value) {
   return typeof value === 'boolean';
 }
 
-function readPrefs(dir) {
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// A lock left by a killed process is taken over once its owner is gone or it is older than staleMs.
+function takeLock(file, staleMs) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      return fd;
+    } catch (e) {
+      if (e.code !== 'EEXIST' || attempt > 1) throw e;
+      let stale;
+      try {
+        const pid = Number(fs.readFileSync(file, 'utf8')), age = Date.now() - fs.statSync(file).mtimeMs;
+        stale = age > staleMs || (Number.isInteger(pid) && pid > 0 ? !alive(pid) : age > 5000);
+      } catch (err) { if (err.code === 'ENOENT') continue; throw err; }
+      if (!stale) throw e;
+      fs.rmSync(file, {force: true});
+    }
+  }
+}
+
+// A damaged preference file falls back to the defaults; saving keeps a copy of it before rebuilding.
+function readPrefs(dir, backup = false) {
+  const file = path.join(dir, 'hud_prefs.json');
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
   try {
-    const prefs = JSON.parse(fs.readFileSync(path.join(dir, 'hud_prefs.json'), 'utf8').replace(/^\uFEFF/, ''));
-    if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) throw Error('偏好格式无效');
-    return prefs;
-  } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
+    const prefs = JSON.parse(text.replace(/^\uFEFF/, ''));
+    if (prefs && typeof prefs === 'object' && !Array.isArray(prefs)) return prefs;
+  } catch { /* Rebuilt below. */ }
+  if (backup) fs.copyFileSync(file, file + '.bak');
+  return {};
 }
 
 function output(prefs) {
@@ -73,13 +102,13 @@ function output(prefs) {
 
 function updatePrefs(dir, patch) {
   const entries = Object.entries(patch);
-  if (!entries.length || entries.some(([key, val]) => !valid(key, val))) throw Error('偏好值无效');
+  if (!entries.length || entries.some(([key, val]) => !valid(key, val))) throw Object.assign(Error('偏好值无效'), {code: 'EINVAL'});
   const file = path.join(dir, 'hud_prefs.json');
   const lock = file + '.lock';
-  const fd = fs.openSync(lock, 'wx');
+  const fd = takeLock(lock, 10000);
   const temp = file + '.' + crypto.randomUUID() + '.tmp';
   try {
-    const prefs = {...readPrefs(dir), ...patch};
+    const prefs = {...readPrefs(dir, true), ...patch};
     fs.writeFileSync(temp, JSON.stringify(prefs, null, 2) + '\n', {mode: 0o600});
     fs.renameSync(temp, file);
     return output(prefs);
@@ -90,11 +119,16 @@ function updatePrefs(dir, patch) {
   }
 }
 
+const prefsError = {EINVAL: '偏好值无效，未保存。', EEXIST: '另一项设置正在保存，请稍后重试。'};
+
 function dispatch(message, dir = __dirname) {
-  if (!message || message.jsonrpc !== '2.0' || !Object.hasOwn(message, 'id')) return null;
-  const {id, method, params = {}} = message;
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return {jsonrpc: '2.0', id: null, error: {code: -32600, message: 'Invalid Request'}};
+  if (!Object.hasOwn(message, 'id')) return null;
+  const {id, method} = message;
+  const params = message.params && typeof message.params === 'object' ? message.params : {};
   const reply = result => ({jsonrpc: '2.0', id, result});
   const fail = (code, message) => ({jsonrpc: '2.0', id, error: {code, message}});
+  if (message.jsonrpc !== '2.0') return fail(-32600, 'Invalid Request');
   switch (method) {
     case 'initialize': {
       const supported = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -113,20 +147,31 @@ function dispatch(message, dir = __dirname) {
       try {
         const prefs = params.name === 'open_companion' ? output(readPrefs(dir)) : updatePrefs(dir, params.arguments || {});
         return reply({content: [{type: 'text', text: params.name === 'open_companion' ? statText : '已保存挂件偏好。'}], structuredContent: {prefs}});
-      } catch {
-        return reply({isError: true, content: [{type: 'text', text: '无法读写挂件偏好，请检查插件目录权限，稍后重试。'}]});
+      } catch (e) {
+        const text = prefsError[e.code] || '无法读写挂件偏好，请检查插件目录权限，稍后重试。';
+        return reply({isError: true, content: [{type: 'text', text}]});
       }
     }
     default: return fail(-32601, 'Method not found');
   }
 }
 
+// Parse failures answer -32700 without an id; failures inside a request keep its id so the host does not wait.
+function handle(line, dir = __dirname, log = text => process.stderr.write(text + '\n')) {
+  if (!line.trim()) return null;
+  let message;
+  try { message = JSON.parse(line); } catch { return {jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}}; }
+  try { return dispatch(message, dir); } catch (e) {
+    log('[jimi-observer-sidecar] ' + (e?.stack || e));
+    if (!Object.hasOwn(message, 'id')) return null;
+    return {jsonrpc: '2.0', id: message.id, error: {code: -32603, message: 'Internal error: ' + (e?.message || e)}};
+  }
+}
+
 if (require.main === module) {
   readline.createInterface({input: process.stdin, crlfDelay: Infinity}).on('line', line => {
-    let reply;
-    try { reply = dispatch(JSON.parse(line)); }
-    catch { reply = {jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Invalid message'}}; }
+    const reply = handle(line);
     if (reply) process.stdout.write(JSON.stringify(reply) + '\n');
   });
 }
-module.exports = {buildView, dispatch, URI, defaults, poseNames, soundNames};
+module.exports = {buildView, dispatch, handle, takeLock, URI, defaults, poseNames, soundNames};

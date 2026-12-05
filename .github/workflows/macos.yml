@@ -3,6 +3,8 @@ on:
   push:
     branches: [feat/macos, main]
     paths-ignore: ['**/*.md']
+  pull_request:
+    paths-ignore: ['**/*.md']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,10 +17,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Build and check the universal native widget
@@ -35,6 +37,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 -B -X utf8 对白改稿/sync.py --check
+          (cd 对白改稿 && python3 -B -X utf8 -m unittest -q test_sync)
           node --test --test-concurrency=2 tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
       - name: Exercise clean installation, registration, health checks and removal
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -44,8 +47,11 @@ jobs:
       - name: Package the macOS download
         if: matrix.runner == 'macos-15'
         run: |
-          mkdir -p "$RUNNER_TEMP/mac-release"
-          archive="$RUNNER_TEMP/jimi-observer-macos-universal-1.5.0.zip"
+          # The release version lives only in setup.cjs.
+          version=$(sed -n "s/^const version = '\([0-9A-Za-z.+-]*\)';.*/\1/p" setup.cjs)
+          test -n "$version"
+          mkdir -p "$RUNNER_TEMP/mac-release" "$RUNNER_TEMP/mac-dist"
+          archive="$RUNNER_TEMP/mac-dist/jimi-observer-macos-universal-$version.zip"
           git archive --format=tar --prefix=jimi-observer/ HEAD | tar -x -C "$RUNNER_TEMP/mac-release" -f -
           mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
           install -m 755 macos/bin/JimiWidget "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin/"
@@ -57,11 +63,14 @@ jobs:
           test -x macos/install.command
           test -x macos/bin/JimiWidget
           node macos/install-smoke.cjs
+          cd "$RUNNER_TEMP/mac-dist"
+          shasum -a 256 "$(basename "$archive")" > SHA256SUMS.txt
+          { echo "Commit: $GITHUB_SHA"; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Save tested archive
         if: matrix.runner == 'macos-15'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos-universal-release
-          path: ${{ runner.temp }}/jimi-observer-macos-universal-1.5.0.zip
+          path: ${{ runner.temp }}/mac-dist/
           if-no-files-found: error
           retention-days: 7

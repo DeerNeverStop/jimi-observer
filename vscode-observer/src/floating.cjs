@@ -7,6 +7,7 @@ const {createHash, randomBytes} = require('node:crypto');
 const {execFile, spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
 
+const UNFILLED_PLACEHOLDER = /\{[a-zA-Z_]\w*\}/;
 const MAC_ROLE_FRAMES = {
   codex: {idle: 'idle.png', shy: 'shy.png', playful: 'playful.png'},
   claude: {idle: 'idle.png', shy: 'shy.png', playful: 'tsundere.png'},
@@ -27,33 +28,22 @@ function launchHost(context) {
   });
 }
 
-function createDomFloating(vscode, context, {onPresentation, onAction, onSelectModel}) {
+function createDomFloating(vscode, context, {onPresentation, onAction, onSelectModel, onUnavailable, domConnectTimeoutMs = 15000}) {
   const {
     checkWorkbenchHud,
-    installWorkbenchHud,
     buildRoleAssetsPayload,
     readSharedPrefs,
     createDomBridgeServer
   } = require('./workbench-hud.cjs');
 
-  const appRoot = vscode.env?.appRoot;
-  const check = checkWorkbenchHud(appRoot);
+  const check = checkWorkbenchHud(vscode.env?.appRoot);
   if (!check.supported) return null;
-  if (!check.installed) {
-    // Never modify signed macOS .app bundles automatically (preserves Apple Silicon seal & Keychain).
-    if (process.platform !== 'win32' || check.signedMacBundle) return null;
-    const res = installWorkbenchHud(appRoot);
-    if (res.ok && res.changed) {
-      vscode.window.showInformationMessage(
-        '基米窗内原生组件已写入 VS Code，重载窗口即可切换为 0 延迟无进程模式。',
-        '立即重载'
-      ).then(choice => {
-        if (choice === '立即重载') {
-          void vscode.commands.executeCommand('workbench.action.reloadWindow');
-        }
-      }, () => {});
-    }
-    // Current renderer booted before injection; fall back for this window until reloaded.
+  const consent = require('./workbench-consent.cjs');
+  // VS Code's own files change only after an explicit opt-in (never on signed macOS bundles), and a
+  // remembered "暂不" wins over a script still on disk (another window wrote it first, or a restore
+  // lacked permission), which is removed again. Either way this window uses the separate widget.
+  if (!check.installed || context.globalState?.get?.(consent.CONSENT_KEY) === 'declined') {
+    void consent.syncWorkbenchHud(vscode, context, check).catch(() => {});
     return null;
   }
 
@@ -62,7 +52,7 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
   let visible = false, disposed = false, generation = 0;
   let role = 'codex', model = '', quota = '选定模型后显示', quotaAction = false;
   let modelGroups = [];
-  let hudVisible = false, lastAnchor, lastFloating;
+  let hudVisible = false, lastAnchor, lastFloating, everConnected = false, connectTimer;
   const sentRoles = new Set();
 
   function present() {
@@ -70,6 +60,15 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
     const connected = Boolean(bridge && bridge.isConnected());
     const anchor = eligible && !connected && anchorId ? anchorId : null;
     const floating = Boolean(eligible && connected && hudVisible);
+    // A window that opened before the page script was written (other windows during the first
+    // enable, or after a VS Code update) never answers. Hand it to the separate widget instead.
+    if (anchor && !everConnected && !connectTimer && onUnavailable) {
+      connectTimer = setTimeout(() => { if (!disposed && !everConnected) onUnavailable(); }, domConnectTimeoutMs);
+      connectTimer.unref?.();
+    } else if (!anchor && connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = undefined;
+    }
     if (anchor !== lastAnchor || floating !== lastFloating) {
       lastAnchor = anchor;
       lastFloating = floating;
@@ -104,6 +103,7 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
 
   bridge = createDomBridgeServer(secret, {
     onConnect() {
+      everConnected = true;
       sentRoles.clear();
       pushState();
       present();
@@ -138,7 +138,8 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
   bridge.listen().then(assignedPort => {
     if (disposed || !assignedPort) return;
     port = assignedPort;
-    anchorId = 'jimi-anchor-' + port.toString(16).padStart(4, '0') + secret;
+    // Distinct from the Windows widget's "jimi-anchor-" ids, which carry no port or secret.
+    anchorId = 'jimi-dom-' + port.toString(16).padStart(4, '0') + secret;
     present();
   }).catch(() => {});
 
@@ -181,6 +182,7 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
     },
     dispose() {
       disposed = true;
+      clearTimeout(connectTimer);
       bridge?.close();
       present();
     }
@@ -201,10 +203,15 @@ function resolveMacEditorBundleIds(vscode) {
   return [...ids];
 }
 
-function ensureMacWidgetBinary(extensionPath) {
-  const home = process.env.JIMI_OBSERVER_HOME || path.join(os.homedir(), 'Library', 'Application Support', 'JimiObserver');
+const macBuildFailures = new Set();
+const MAC_BUILD_FAILED_KEY = 'jimiMacBuildFailed';
+
+function ensureMacWidgetBinary(extensionPath, {
+  globalState, failures = macBuildFailures, home = os.homedir(), run = execFile, exists = fs.existsSync
+} = {}) {
+  const observerHome = process.env.JIMI_OBSERVER_HOME || path.join(home, 'Library', 'Application Support', 'JimiObserver');
   for (const slot of ['panel', 'codex', 'claude']) {
-    const candidate = path.join(home, 'mac-runtime', slot, 'JimiWidget');
+    const candidate = path.join(observerHome, 'mac-runtime', slot, 'JimiWidget');
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       if (fs.readFileSync(candidate).includes('menuOpened')) return Promise.resolve(candidate);
@@ -216,33 +223,50 @@ function ensureMacWidgetBinary(extensionPath) {
   }
   if (!fs.existsSync(swiftSrc)) return Promise.resolve(null);
   const hash = createHash('sha256').update(fs.readFileSync(swiftSrc)).digest('hex').slice(0, 16);
-  const cacheDir = path.join(os.homedir(), 'Library', 'Caches', 'jimi-companion');
+  const cacheDir = path.join(home, 'Library', 'Caches', 'jimi-companion');
   const cachedBin = path.join(cacheDir, 'JimiWidget-' + hash);
   try {
     fs.accessSync(cachedBin, fs.constants.X_OK);
     return Promise.resolve(cachedBin);
   } catch {}
   const arch = {arm64: 'arm64', x64: 'x86_64'}[process.arch];
-  if (!arch || !fs.existsSync('/usr/bin/xcrun')) return Promise.resolve(null);
+  // Try one build per source version: never rerun the compiler (or the tools installer that
+  // the /usr/bin/xcrun shim offers) on every focus change after it has failed once.
+  if (!arch || failures.has(hash) || globalState?.get?.(MAC_BUILD_FAILED_KEY) === hash) return Promise.resolve(null);
+  const fail = remember => {
+    failures.add(hash);
+    if (remember) void Promise.resolve(globalState?.update?.(MAC_BUILD_FAILED_KEY, hash)).catch(() => {});
+    return null;
+  };
   return new Promise(resolve => {
-    try { fs.mkdirSync(cacheDir, {recursive: true, mode: 0o700}); } catch { resolve(null); return; }
-    const tmp = `${cachedBin}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    execFile('/usr/bin/xcrun', [
-      'swiftc', '-swift-version', '5', '-O', '-target', `${arch}-apple-macos14.0`, swiftSrc, '-o', tmp
-    ], {timeout: 90000}, err => {
-      if (err) {
-        fs.rmSync(tmp, {force: true});
-        resolve(null);
-        return;
-      }
-      try {
-        fs.chmodSync(tmp, 0o755);
-        fs.renameSync(tmp, cachedBin);
-        resolve(cachedBin);
-      } catch {
-        fs.rmSync(tmp, {force: true});
-        resolve(fs.existsSync(cachedBin) ? cachedBin : null);
-      }
+    // `xcode-select -p` only prints the developer directory and never offers to install anything.
+    run('/usr/bin/xcode-select', ['-p'], {timeout: 5000}, (selectErr, stdout) => {
+      const devDir = String(stdout || '').trim();
+      const hasSwift = Boolean(devDir) && [
+        path.join(devDir, 'usr', 'bin', 'swiftc'),
+        path.join(devDir, 'Toolchains', 'XcodeDefault.xctoolchain', 'usr', 'bin', 'swiftc')
+      ].some(file => exists(file));
+      // No Command Line Tools: stay on the status bar portrait for this session, without any prompt.
+      if (selectErr || !hasSwift) { resolve(fail(false)); return; }
+      try { fs.mkdirSync(cacheDir, {recursive: true, mode: 0o700}); } catch { resolve(fail(false)); return; }
+      const tmp = `${cachedBin}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      run('/usr/bin/xcrun', [
+        'swiftc', '-swift-version', '5', '-O', '-target', `${arch}-apple-macos14.0`, swiftSrc, '-o', tmp
+      ], {timeout: 90000}, err => {
+        if (err) {
+          fs.rmSync(tmp, {force: true});
+          resolve(fail(true));
+          return;
+        }
+        try {
+          fs.chmodSync(tmp, 0o755);
+          fs.renameSync(tmp, cachedBin);
+          resolve(cachedBin);
+        } catch {
+          fs.rmSync(tmp, {force: true});
+          resolve(fs.existsSync(cachedBin) ? cachedBin : null);
+        }
+      });
     });
   });
 }
@@ -252,7 +276,7 @@ function createMacAppKitFloating(vscode, context, options = {}) {
     onPresentation,
     onAction,
     onSelectModel,
-    resolveBinary = () => ensureMacWidgetBinary(context.extensionPath),
+    resolveBinary = () => ensureMacWidgetBinary(context.extensionPath, {globalState: context.globalState}),
     spawnWidget = bin => spawn(bin, ['--host', 'vscode'], {cwd: os.tmpdir(), stdio: ['pipe', 'pipe', 'ignore']})
   } = options;
   const {readSharedPrefs} = require('./workbench-hud.cjs');
@@ -348,12 +372,24 @@ function createMacAppKitFloating(vscode, context, options = {}) {
     send({type: 'state', enabled: eligible, pose: 'idle', menu: {model, quota, quotaAction}});
   }
 
+  // The editor has no 5h quota, context or token readings to fill the shared lines that quote them.
+  function nextLines(event) {
+    try {
+      for (let left = dialogue.pool(event).length; left > 0; left--) {
+        const lines = dialogue.next(event);
+        if (!lines.some(line => UNFILLED_PLACEHOLDER.test(line))) return lines;
+      }
+    } catch {}
+    dialogue.clearReply();
+    return ['……'];
+  }
+
   function handleTap(msg) {
     if (!dialogue || !visible || !focused || !role) return;
     const prefs = readSharedPrefs();
     const durationMs = Math.max(1000, (prefs.bubbleSeconds || 8) * 1000);
     if (msg.combo) {
-      const lines = dialogue.next('playful');
+      const lines = nextLines('playful');
       send({type: 'say', text: lines[0], pose: 'playful', poseMs: 2200, durationMs});
       return;
     }
@@ -363,7 +399,7 @@ function createMacAppKitFloating(vscode, context, options = {}) {
       return;
     }
     if (msg.source === 'bubble') return;
-    const lines = dialogue.next('poke');
+    const lines = nextLines('poke');
     send({type: 'say', text: lines[0], pose: 'shy', poseMs: 1150, durationMs});
   }
 
@@ -508,19 +544,50 @@ function createMacAppKitFloating(vscode, context, options = {}) {
 
 function createFloating(vscode, context, options = {}) {
   const customLaunch = Object.hasOwn(options, 'launch');
-  if (!customLaunch && vscode.env?.uiKind === vscode.UIKind?.Desktop && vscode.env?.appRoot) {
-    const domFloating = createDomFloating(vscode, context, options);
-    if (domFloating) return domFloating;
+  const desktop = vscode.env?.uiKind === vscode.UIKind?.Desktop;
+  const fallback = () => !customLaunch && process.platform === 'darwin' && desktop
+    ? createMacAppKitFloating(vscode, context, options)
+    : createWindowsFloating(vscode, context, options);
+  if (!(options.dom ?? (!customLaunch && desktop && vscode.env?.appRoot))) return fallback();
+
+  // The in-window mode is optional: whatever goes wrong there (for example a read-only
+  // install), activation continues with the separate widget.
+  const calls = new Map();
+  let impl = null, disposed = false;
+  try {
+    impl = createDomFloating(vscode, context, {...options, onUnavailable() {
+      if (disposed || !impl) return;
+      impl.dispose();
+      impl = fallback();
+      // Replay the latest state in the order it was last set (setRole resets the quota text).
+      for (const [name, args] of calls) impl[name](...args);
+    }});
+  } catch {
+    impl = null;
   }
-  if (!customLaunch && process.platform === 'darwin' && vscode.env?.uiKind === vscode.UIKind?.Desktop) {
-    return createMacAppKitFloating(vscode, context, options);
+  if (!impl) return fallback();
+  const floating = {
+    refreshAnchor: () => impl.refreshAnchor(),
+    dispose() { disposed = true; impl.dispose(); }
+  };
+  for (const name of ['setModelGroups', 'setRole', 'setQuota', 'setVisible']) {
+    floating[name] = (...args) => {
+      calls.delete(name);
+      calls.set(name, args);
+      return impl[name](...args);
+    };
   }
-  const {onPresentation, onAction, launch = launchHost,
+  return floating;
+}
+
+function createWindowsFloating(vscode, context, options) {
+  const {onPresentation, onAction, launch = launchHost, idleMs = 120000,
     supported = process.platform === 'win32' && vscode.env.uiKind === vscode.UIKind.Desktop} = options;
   // Separate same-process editor windows without changing their titles or reading their contents.
-  const itemId = 'jimi-anchor-' + randomBytes(8).toString('hex');
+  // 32 hex digits: never the 16 that the in-window page script reads as a port and secret.
+  const itemId = 'jimi-anchor-' + randomBytes(16).toString('hex');
   const anchorId = context.extension.id + '.' + itemId;
-  let session, retry, attempts = 0, generation = 0;
+  let session, retry, idle, attempts = 0, generation = 0;
   let visible = false, disposed = false, focused = vscode.window.state.focused;
   let role = 'codex', model = '', quota = '选定模型后显示', quotaAction = false, lastAnchor, lastFloating;
 
@@ -647,7 +714,13 @@ function createFloating(vscode, context, options = {}) {
     if (focused === next.focused) return;
     focused = next.focused;
     generation++;
+    clearTimeout(idle);
     if (focused) { attempts = 0; start(); }
+    else {
+      // Each window has its own host process. Release it when the window stays in the background.
+      idle = setTimeout(() => { if (!focused) stop(); }, idleMs);
+      idle.unref?.();
+    }
     probe();
     present();
   });
@@ -685,8 +758,8 @@ function createFloating(vscode, context, options = {}) {
       else if (!session.bound) probe();
       return !!session?.bound;
     },
-    dispose() { disposed = true; focusEvents.dispose(); stop(); }
+    dispose() { disposed = true; clearTimeout(idle); focusEvents.dispose(); stop(); }
   };
 }
 
-module.exports = {createFloating, createMacAppKitFloating};
+module.exports = {createFloating, createMacAppKitFloating, ensureMacWidgetBinary};

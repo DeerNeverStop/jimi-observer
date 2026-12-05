@@ -10,7 +10,8 @@ const template = fs.readFileSync(path.join(__dirname, 'dialogue.template.js'), '
 const catalog = {poke: [['A {name}', 'reply {name}'], ['B']], playful: [['C', 'D']]};
 const api = vm.runInNewContext(template.replace('/*__CATALOG__*/ {}', JSON.stringify(catalog)));
 
-test('the third tap must finish within 1.5 seconds across all three host engines', () => {
+// Only the shared JS template runs here. The C#, Swift and VS Code HUD engines are separate implementations.
+test('the third tap must finish within 1.5 seconds in the shared template engine', () => {
   let time = 0;
   const session = api.createDialogue(() => time);
   function tap(at) {time = at; return session.registerTap();}

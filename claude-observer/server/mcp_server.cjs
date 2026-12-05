@@ -3,10 +3,13 @@
 // Claude Observer MCP Server (JSON-RPC 2.0 over stdio + SEP-1865 MCP Apps + Auto-Managed Mascot Lifecycle)
 // When registered in Claude Desktop's claude_desktop_config.json, Claude Desktop automatically launches
 // this process on startup and terminates it on exit — giving users a zero-manual-launch native experience!
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
-const { ClaudeTelemetryEngine, resolveObserverStateDir } = require('./telemetry.cjs');
+const { ClaudeTelemetryEngine, resolveClaudeDesktopDataDirs, resolveObserverStateDir } = require('./telemetry.cjs');
 
 const { findPythonWithPySide6 } = require('./python_runtime.cjs');
 
@@ -17,10 +20,13 @@ const LOGO_PNG_PATH = path.join(PROJECT_ROOT, 'assets', 'logo.png');
 const STATE_DIR = resolveObserverStateDir();
 const RUNTIME_JSON_PATH = path.join(STATE_DIR, 'runtime.json');
 const MCP_LOG_PATH = path.join(STATE_DIR, 'mcp.log');
+// setup.cjs --stop / --uninstall writes {at}; connections started before that stop relaunching the widget.
+const WIDGET_STOP_PATH = path.join(STATE_DIR, 'widget_stop.json');
 
 const SERVER_NAME = 'claude-observer';
 const SERVER_VERSION = '1.1.0';
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
+const KNOWN_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const APP_URI = 'ui://claude-observer/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 
@@ -33,9 +39,16 @@ function getEngine() {
   return _engine;
 }
 const HOST_PPID = Number(process.ppid) || 0;
+const PROCESS_STARTED_AT = Date.now();
+// Exit code of claude_widget.py when another widget already holds its single-instance mutex.
+const WIDGET_EXIT_ALREADY_RUNNING = 3;
+const WIDGET_RETRY_MS = Math.max(10, Number(process.env.CLAUDE_OBSERVER_WIDGET_RETRY_MS) || 3000);
+const WIDGET_MAX_CRASHES = 5;
 let managedWidgetChild = null;
 let stopMacWidget = null;
+let stopWindowsWidget = null;
 let widgetLaunchAttempted = false;
+let widgetProblem = '';
 let cachedAppHtml = null;
 
 function isPidAlive(pid) {
@@ -71,6 +84,183 @@ function resolvePythonwExe() {
   return findPythonWithPySide6()?.pythonw || '';
 }
 
+function widgetStopRequested() {
+  try {
+    return Number(JSON.parse(fs.readFileSync(WIDGET_STOP_PATH, 'utf8')).at) >= PROCESS_STARTED_AT;
+  } catch {
+    return false;
+  }
+}
+
+function samePath(a, b) {
+  const norm = (p) => {
+    let r = path.resolve(p);
+    try { r = fs.realpathSync(r); } catch {}
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  return norm(a) === norm(b);
+}
+
+// After setup.cjs --uninstall, or a reinstall from another folder, Claude Desktop no longer lists
+// this script. A connection that is still open must not bring the widget back.
+function registeredInClaudeDesktop() {
+  let readable = 0;
+  for (const dir of resolveClaudeDesktopDataDirs()) {
+    let cfg;
+    try {
+      cfg = JSON.parse(fs.readFileSync(path.join(dir, 'claude_desktop_config.json'), 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      continue;
+    }
+    readable++;
+    const servers = cfg && cfg.mcpServers && typeof cfg.mcpServers === 'object' ? Object.values(cfg.mcpServers) : [];
+    if (servers.some((e) => Array.isArray(e?.args) && typeof e.args[0] === 'string' && samePath(e.args[0], __filename))) return true;
+  }
+  return readable === 0;
+}
+
+function describeWidgetFailure(code, signal, stderrTail) {
+  if (/PySide6/.test(stderrTail) && /Error/.test(stderrTail)) return '挂件启动失败：Python 环境里的 PySide6 无法导入';
+  return `挂件意外退出（${signal ? '信号 ' + signal : '代码 ' + code}）`;
+}
+
+// Claude Desktop keeps several MCP connections (chat, agent mode, reloads) that each run this
+// process. A named pipe works as a lease: one connection owns the widget, the others poll and
+// take over when the owner disconnects. Windows releases the pipe even if the owner is killed.
+// The owner restarts a crashed widget with backoff; the widget's own mutex still guarantees
+// that at most one widget is shown.
+function startWindowsWidget() {
+  const leaseName = '\\\\.\\pipe\\jimi-claude-widget-' +
+    crypto.createHash('sha256').update(os.homedir() + '\0' + STATE_DIR).digest('hex').slice(0, 24);
+  let closed = false, lease = null, retry = null, crashes = 0, conflicts = 0;
+
+  function release() {
+    const server = lease;
+    lease = null;
+    if (server) server.close();
+  }
+  function later(ms) {
+    if (closed || retry) return;
+    retry = setTimeout(() => { retry = null; elect(); }, ms);
+    retry.unref();
+  }
+  function elect() {
+    if (closed) return;
+    if (widgetStopRequested()) {
+      appendLog('widget launch skipped: stopped by setup');
+      release();
+      return;
+    }
+    if (lease) { launch(); return; }
+    const server = net.createServer((socket) => socket.destroy());
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        later(WIDGET_RETRY_MS * 4);
+        return;
+      }
+      // Without a usable pipe, fall back to the widget's own single-instance mutex.
+      appendLog(`widget lease unavailable (${err.message}); launching without it`);
+      if (!closed) launch();
+    });
+    server.listen(leaseName, () => {
+      if (closed) { server.close(); return; }
+      lease = server;
+      launch();
+    });
+  }
+  function launch() {
+    if (!registeredInClaudeDesktop()) {
+      appendLog('widget launch skipped: this copy is no longer registered in Claude Desktop');
+      release();
+      return;
+    }
+    if (!fs.existsSync(WIDGET_SCRIPT)) {
+      appendLog(`widget script missing: ${WIDGET_SCRIPT}`);
+      release();
+      return;
+    }
+    const pythonw = resolvePythonwExe();
+    if (!pythonw) {
+      appendLog('pythonw with PySide6 not resolved; skipping auto-launch');
+      widgetProblem = '未找到安装了 PySide6 的 Python，挂件无法启动';
+      release();
+      return;
+    }
+    const widgetArgs = [WIDGET_SCRIPT, '--managed-by-mcp', '--parent-pid', String(process.pid)];
+    if (HOST_PPID > 0) widgetArgs.push('--claude-pid', String(HOST_PPID));
+    const startedAt = Date.now();
+    let child;
+    try {
+      // stderr is kept (last 1.5 KB) so an import error reaches mcp.log instead of vanishing.
+      child = spawn(pythonw, widgetArgs, {
+        cwd: os.tmpdir(),
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, CLAUDE_OBSERVER_NODE_EXE: process.execPath }
+      });
+    } catch (err) {
+      appendLog(`spawn exception: ${err.message}`);
+      afterExit(null, 'spawn', 0, '');
+      return;
+    }
+    managedWidgetChild = child;
+    appendLog(`spawned managed widget child pid=${child.pid} via ${pythonw}`);
+    let stderrTail = '', done = false;
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderrTail = (stderrTail + chunk).slice(-1500); });
+    child.stderr.on('error', () => {});
+    const healthy = setTimeout(() => { if (managedWidgetChild === child) widgetProblem = ''; }, 15000);
+    healthy.unref();
+    const finish = (code, signal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(healthy);
+      if (managedWidgetChild === child) managedWidgetChild = null;
+      const tail = stderrTail.trim().replace(/\s*\r?\n\s*/g, ' | ');
+      appendLog(`managed widget exited code=${code} sig=${signal}${tail ? ` stderr=${tail}` : ''}`);
+      afterExit(code, signal, Date.now() - startedAt, stderrTail);
+    };
+    // 'close' also waits for stderr; the timer covers a grandchild that inherited the pipe.
+    child.on('exit', (code, signal) => setTimeout(() => finish(code, signal), 500).unref());
+    child.on('close', finish);
+    child.on('error', (err) => {
+      appendLog(`managed widget spawn error: ${err.message}`);
+      finish(null, 'error');
+    });
+  }
+  function afterExit(code, signal, ranMs, stderrTail) {
+    if (closed) return;
+    // 0: the widget left by itself because Claude Desktop is gone.
+    if (code === 0 && !signal) return;
+    // Checked now: setup.cjs --uninstall removes the stop file again right after killing the widget.
+    if (widgetStopRequested()) {
+      appendLog('widget stopped by setup; not restarting');
+      release();
+      return;
+    }
+    if (code === WIDGET_EXIT_ALREADY_RUNNING) {
+      later(Math.min(WIDGET_RETRY_MS * 20, WIDGET_RETRY_MS * 2 ** Math.min(conflicts++, 5)));
+      return;
+    }
+    conflicts = 0;
+    crashes = ranMs >= WIDGET_RETRY_MS * 20 ? 1 : crashes + 1;
+    widgetProblem = describeWidgetFailure(code, signal, stderrTail);
+    if (crashes > WIDGET_MAX_CRASHES) {
+      appendLog('managed widget keeps failing; no more restarts on this connection');
+      return;
+    }
+    later(WIDGET_RETRY_MS * 2 ** (crashes - 1));
+  }
+
+  elect();
+  return () => {
+    closed = true;
+    clearTimeout(retry);
+    retry = null;
+    release();
+  };
+}
+
 function ensureManagedWidgetRunning() {
   if (DISABLE_WIDGET || widgetLaunchAttempted) return;
   widgetLaunchAttempted = true;
@@ -79,53 +269,17 @@ function ensureManagedWidgetRunning() {
     stopMacWidget = startMacWidget(getEngine(), PROJECT_ROOT, {log: appendLog});
     return;
   }
-  if (process.platform !== 'win32') return;
-  if (!fs.existsSync(WIDGET_SCRIPT)) {
-    appendLog(`widget script missing: ${WIDGET_SCRIPT}`);
-    return;
-  }
-  const pythonw = resolvePythonwExe();
-  if (!pythonw) {
-    appendLog('pythonw with PySide6 not resolved; skipping auto-launch');
-    return;
-  }
-  try {
-    const widgetArgs = [WIDGET_SCRIPT, '--managed-by-mcp', '--parent-pid', String(process.pid)];
-    if (HOST_PPID > 0) {
-      widgetArgs.push('--claude-pid', String(HOST_PPID));
-    }
-    const child = spawn(
-      pythonw,
-      widgetArgs,
-      {
-        cwd: require('node:os').tmpdir(),
-        stdio: 'ignore',
-        windowsHide: true,
-        env: {
-          ...process.env,
-          CLAUDE_OBSERVER_NODE_EXE: process.execPath
-        }
-      }
-    );
-    managedWidgetChild = child;
-    appendLog(`spawned managed widget child pid=${child.pid} via ${pythonw}`);
-    child.on('exit', (code, sig) => {
-      appendLog(`managed widget exited code=${code} sig=${sig}`);
-      if (managedWidgetChild === child) managedWidgetChild = null;
-    });
-    child.on('error', (err) => {
-      appendLog(`managed widget spawn error: ${err.message}`);
-      if (managedWidgetChild === child) managedWidgetChild = null;
-    });
-  } catch (err) {
-    appendLog(`spawn exception: ${err.message}`);
-  }
+  if (process.platform === 'win32') stopWindowsWidget = startWindowsWidget();
 }
 
 function stopManagedWidget() {
   if (stopMacWidget) {
     stopMacWidget();
     stopMacWidget = null;
+  }
+  if (stopWindowsWidget) {
+    stopWindowsWidget();
+    stopWindowsWidget = null;
   }
   const child = managedWidgetChild;
   managedWidgetChild = null;
@@ -204,7 +358,7 @@ const TOOLS = [
     name: 'claude_observer_daily_tokens',
     title: 'Claude 每日 Token 热力图',
     description:
-      '查询最近 N 天（默认 14 天，最多 126 天 / 18 周热力图周期）的每日 Token 消耗、缓存命中率、连续活跃天数与按模型分布统计。',
+      '查询最近 N 天（默认 126 天，即 18 周热力图周期；最多 180 天）的每日 Token 消耗、缓存命中率、连续活跃天数与按模型分布统计。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -212,7 +366,7 @@ const TOOLS = [
           type: 'integer',
           minimum: 1,
           maximum: 180,
-          description: '要统计的最近天数（默认 14，支持 7 / 14 / 30 / 126）。'
+          description: '要统计的最近天数（默认 126，常用 7 / 14 / 30 / 126，最多 180）。'
         }
       },
       additionalProperties: false
@@ -292,6 +446,9 @@ function handleToolCall(name, args = {}) {
     lines.push(
       `- **今日累计**：${fmtTokens(t.totalTokens)} tokens（缓存命中 ${t.cacheHitPct || 0}%，${t.conversations || 0} 个会话 / ${t.rounds || 0} 轮${t.topModel ? `，主力模型 ${t.topModel}` : ''}）`
     );
+    if (widgetProblem) {
+      lines.push(`- **桌面挂件**：${widgetProblem}。可在插件目录运行 \`node setup.cjs --doctor\` 检查，日志见 ${MCP_LOG_PATH}`);
+    }
 
     if (c) {
       lines.push('');
@@ -429,7 +586,8 @@ function handleRpcMessage(msg) {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: clientProto,
+          // Echo a version this server was built against; otherwise offer the newest one it knows.
+          protocolVersion: KNOWN_PROTOCOL_VERSIONS.includes(clientProto) ? clientProto : KNOWN_PROTOCOL_VERSIONS[0],
           capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
         }

@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const {spawnSync} = require('node:child_process');
@@ -11,6 +12,12 @@ const root = __dirname;
 const launcher = path.join(home,'overview.cjs');
 const marker = path.join(home,'active.json');
 const key = path.join(home,'instance.key');
+const lockFile = path.join(home,'setup.lock');
+const releaseName = /^\d+\.\d+\.\d+-[0-9a-f]{16}$/;
+const releaseReceipt = '.files.json';
+const labels = {gemini:'Antigravity 基米小屋', claude:'Claude Desktop', codex:'Codex'};
+// Files that older releases shipped and later manifests no longer list.
+const legacyFiles = ['index.html','style.css','ui.js','gemini.webp','claude.png','codex.png','engines/claude.cjs'];
 const claudeRuntime = [
   'setup.cjs','LICENSE','LICENSES/antigravity-observer-MIT.txt','ASSET-NOTICES.md','skills/claude-observer/SKILL.md','assets/logo.png',
   ...['idle','think','strict','shy','proud','tsundere','tired','dizzy','dead','revived'].map(n => 'assets/frames/' + n + '.png'),
@@ -39,15 +46,47 @@ function atomic(file, data) {
 function registered() {
   if (!fs.existsSync(marker)) return null;
   const value = JSON.parse(fs.readFileSync(marker,'utf8'));
-  if (value.product !== 'jimi-observer' || !/^\d+\.\d+\.\d+-[0-9a-f]{16}$/.test(value.release)) throw new Error('目标目录已有其他安装记录：' + home);
+  if (value.product !== 'jimi-observer' || !releaseName.test(value.release)) throw new Error('目标目录已有其他安装记录：' + home);
   return value;
 }
 function run(script,args = [], quiet = false) {
   const proc = spawnSync(process.execPath,[script,...args],{cwd:path.dirname(script),encoding:'utf8',stdio:quiet?'pipe':'inherit',windowsHide:true,
     env:{...process.env,JIMI_OBSERVER_HOME:home},maxBuffer:8*1024*1024});
   if (proc.error) throw proc.error;
-  if (proc.status !== 0) throw new Error(path.basename(path.dirname(script)) + ' 执行失败 (' + proc.status + ')' + (quiet ? ' ' + proc.stderr.trim() : ''));
+  if (proc.status !== 0) throw new Error(path.basename(path.dirname(script)) + ' 没有完成（退出码 ' + proc.status + '）' + (quiet ? '：' + proc.stderr.trim() : '，原因见上方输出'));
   return proc.stdout?.trim();
+}
+const safeName = name => typeof name === 'string' && /^[\w.-]+(?:\/[\w.-]+)*$/.test(name) && !name.split('/').some(part => part === '.' || part === '..');
+// Files held open by a running widget are reported instead of aborting, so the removal can be repeated later.
+function discard(file, left, tries = 1) {
+  for (let attempt = 1; ; attempt++) {
+    try {fs.rmSync(file,{force:true}); return;}
+    catch (e) {
+      if (!['EPERM','EBUSY','EACCES'].includes(e.code)) throw e;
+      if (attempt >= tries) {left.push(file); return;}
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250);
+    }
+  }
+}
+function removeRelease(base, left) {
+  let listed = [];
+  try {listed = JSON.parse(fs.readFileSync(path.join(base,releaseReceipt),'utf8'));} catch { /* Releases before 1.5 have no receipt. */ }
+  const names = new Set([...Object.keys(files), ...legacyFiles, ...(Array.isArray(listed) ? listed.filter(safeName) : [])]);
+  if (/^1\.[01]\./.test(path.basename(base))) for (const sound of ['boing','nya','duck']) names.add('claude/assets/sounds/' + sound + '.wav');
+  const pending = left.length;
+  for (const file of names) discard(path.join(base,file),left);
+  const cache = path.join(base,'claude','widget','__pycache__');
+  if (fs.existsSync(cache)) for (const entry of fs.readdirSync(cache)) {
+    if (/^(?:claude_widget|dialogue_client|win32_tracker|feedback|speech_bubble)\.cpython-\d+\.pyc$/.test(entry)) discard(path.join(cache,entry),left);
+  }
+  removeEmpty(cache);
+  if (left.length === pending) discard(path.join(base,releaseReceipt),left);
+  const dirs = new Set();
+  for (const file of names) {
+    for (let dir = path.dirname(file); dir !== '.'; dir = path.dirname(dir)) dirs.add(dir);
+  }
+  for (const subdir of [...dirs].sort((a,b) => b.length-a.length)) removeEmpty(path.join(base,subdir));
+  removeEmpty(base);
 }
 function installCore() {
   const old = registered();
@@ -58,18 +97,21 @@ function installCore() {
     const dest = path.join(dir,file), bytes = source(src);
     if (!fs.existsSync(dest) || !fs.readFileSync(dest).equals(bytes)) atomic(dest,bytes);
   }
+  const listed = JSON.stringify(Object.keys(files)), receiptFile = path.join(dir,releaseReceipt);
+  if (!fs.existsSync(receiptFile) || fs.readFileSync(receiptFile,'utf8') !== listed) atomic(receiptFile,listed);
   if (!fs.existsSync(key)) fs.writeFileSync(key,crypto.randomBytes(24).toString('hex'),{mode:0o600,flag:'wx'});
   if (!/^[a-f0-9]{48}$/.test(fs.readFileSync(key,'utf8').trim())) throw new Error('instance.key 格式异常。');
-  if (old && old.release !== release && fs.existsSync(launcher)) run(launcher,['--stop'],true);
+  const changed = old && old.release !== release;
+  if (changed && fs.existsSync(launcher)) {
+    try {run(launcher,['--stop'],true);} catch { /* A panel that cannot be reached is not running. */ }
+  }
+  // Hosts started before this install keep using the previous release until they restart.
+  const previous = changed ? (old.version === '1.0.0' ? null : old.release) : old?.previous;
   atomic(launcher,source('hub/launcher.cjs'));
-  atomic(marker,JSON.stringify({product:'jimi-observer',version,release},null,2));
-  if (old && old.release !== release && old.version === '1.0.0') {
-    const legacy = path.join(home,'releases',old.release);
-    for (const file of ['index.html','style.css','ui.js','gemini.webp','claude.png','codex.png','overview.cjs','providers.cjs','engines/codex.cjs','engines/claude.cjs']) {
-      fs.rmSync(path.join(legacy,file),{force:true});
-    }
-    removeEmpty(path.join(legacy,'engines'));
-    removeEmpty(legacy);
+  atomic(marker,JSON.stringify({product:'jimi-observer',version,release,...(previous && releaseName.test(previous) ? {previous} : {})},null,2));
+  const releases = path.join(home,'releases');
+  for (const name of fs.readdirSync(releases)) {
+    if (releaseName.test(name) && name !== release && name !== previous) removeRelease(path.join(releases,name),[]);
   }
   console.log('基米观察台 ' + version + ' 已安装至 ' + home);
 }
@@ -87,55 +129,46 @@ async function checkCore() {
   }
   console.log('共享观察台通过：'+view.native+' 面板、三个宿主的状态接口和安装文件均已校验。');
 }
+// Leftovers are cleaned even without an install record, and the record goes last so a failed removal can be repeated.
 function removeCore() {
-  const record = registered();
-  if (!record) return;
-  if (fs.existsSync(launcher)) run(launcher,['--stop'],true);
+  const record = registered(), left = [];
+  if (record && fs.existsSync(launcher)) {
+    try {run(launcher,['--stop'],true);} catch { /* A damaged or stopped panel must not block removal. */ }
+  }
   const releases = path.join(home,'releases');
   if (fs.existsSync(releases)) for (const dir of fs.readdirSync(releases)) {
-    if (!/^\d+\.\d+\.\d+-[0-9a-f]{16}$/.test(dir)) continue;
-    for (const file of Object.keys(files)) fs.rmSync(path.join(releases,dir,file),{force:true});
-    const base = path.join(releases,dir);
-    // Earlier releases shipped a separate telemetry-only Claude adapter.
-    fs.rmSync(path.join(base,'engines','claude.cjs'),{force:true});
-    if (/^1\.[01]\./.test(dir)) for (const sound of ['boing','nya','duck']) {
-      fs.rmSync(path.join(base,'claude','assets','sounds',sound + '.wav'),{force:true});
-    }
-    const cache = path.join(base,'claude','widget','__pycache__');
-    if (fs.existsSync(cache)) for (const entry of fs.readdirSync(cache)) {
-      if (/^(?:claude_widget|dialogue_client|win32_tracker|feedback|speech_bubble)\.cpython-\d+\.pyc$/.test(entry)) fs.rmSync(path.join(cache,entry));
-    }
-    removeEmpty(cache);
-    const dirs = new Set();
-    for (const file of Object.keys(files)) {
-      for (let dir = path.dirname(file); dir !== '.'; dir = path.dirname(dir)) dirs.add(dir);
-    }
-    for (const subdir of [...dirs].sort((a,b) => b.length-a.length)) removeEmpty(path.join(base,subdir));
-    removeEmpty(base);
+    if (releaseName.test(dir)) removeRelease(path.join(releases,dir),left);
   }
-  for (const f of [marker,key,launcher]) fs.rmSync(f,{force:true});
+  removeEmpty(releases);
   if (!mac) {
     const nativeCache = path.join(home,'native-cache');
     if (fs.existsSync(nativeCache)) {
       for (const entry of fs.readdirSync(nativeCache)) {
-        if (/^(?:PanelHost|WidgetCore|VSCodeWindow)-\d+-[0-9a-f]{16}\.dll(?:\..*\.tmp\.dll)?$/.test(entry)) {
-          fs.rmSync(path.join(nativeCache,entry),{force:true});
-        }
+        // The stopped panel releases its PanelHost library a moment after --stop returns.
+        if (/^(?:PanelHost|WidgetCore|VSCodeWindow)-\d+-[0-9a-f]{16}\.dll(?:\..*\.tmp\.dll)?$/.test(entry)) discard(path.join(nativeCache,entry),left,entry.startsWith('PanelHost-') ? 12 : 1);
       }
       removeEmpty(nativeCache);
     }
   }
-  removeEmpty(releases);
   if (mac) require('./macos/runtime.cjs').removeRuntime('panel');
+  discard(path.join(home,'panel.log'),left);
+  if (fs.existsSync(launcher) && (record || fs.readFileSync(launcher).equals(source('hub/launcher.cjs')))) discard(launcher,left);
+  if (fs.existsSync(key) && (record || /^[a-f0-9]{48}$/.test(fs.readFileSync(key,'utf8').trim()))) discard(key,left);
+  if (record) discard(marker,left);
+  if (left.length) {
+    console.log('提示：有 ' + left.length + ' 个文件正被占用，暂时没有删除（多半是 VS Code 或 Antigravity 里的挂件还开着）：' + left.slice(0,3).join('、'));
+    console.log('关闭它们后重新运行卸载即可清理。');
+  }
   console.log('共享程序已卸载，个人数据保留。');
 }
-function removeEmpty(dir) {try {fs.rmdirSync(dir);} catch(e) {if (!['ENOENT','ENOTEMPTY','EEXIST'].includes(e.code)) throw e;}}
+function removeEmpty(dir) {try {fs.rmdirSync(dir);} catch(e) {if (!['ENOENT','ENOTEMPTY','EEXIST','EPERM','EBUSY'].includes(e.code)) throw e;}}
 function verifyAdapter(host, nativeSetup) {
   if (host === 'codex') return; // Its native installer and doctor verify the official plugin cache.
   const state = JSON.parse(run(nativeSetup,['--check'],true));
   if (host === 'gemini') {
     if (state.pluginId === 'jimi-observer-sidecar' && state.pluginInstalled && state.healthy) return;
-    throw new Error('Gemini 官方侧栏未完成安装。');
+    throw new Error('基米小屋没有通过检查：' + (!state.pluginInstalled ? '插件未安装' : state.different?.length ?
+      state.different.slice(0,3).join('、') + ' 缺失或与安装包不一致' : state.launch?.error || '启动检查失败') + '。');
   }
   const normalize = file => mac ? path.resolve(file) : path.resolve(file).toLowerCase();
   const expected = normalize(path.join(path.dirname(nativeSetup),'server','mcp_server.cjs'));
@@ -144,69 +177,165 @@ function verifyAdapter(host, nativeSetup) {
     const config = JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
     const entry = config.mcpServers?.['claude-observer'];
     return entry?.args?.some(arg => typeof arg === 'string' && normalize(arg) === expected)
-      && typeof entry.command === 'string' && normalize(entry.command) === normalize(process.execPath);
+      && typeof entry.command === 'string' && normalize(entry.command) === normalize(mac ? require('./macos/runtime.cjs').stableNodePath() : process.execPath);
   })) throw new Error('Claude Desktop 没有登记当前安装版本。');
 }
-function shortcut(action) {
+const shortcutErrors = {
+  3:'开始菜单里已有同名的「基米观察台」快捷方式，它不是本程序创建的，已保留原样。',
+  4:'开始菜单里没有「基米观察台」快捷方式，重新运行一键安装即可创建。',
+  5:'开始菜单的「基米观察台」快捷方式是旧版本，重新运行一键安装即可更新。'
+};
+// The shortcut opens the panel of an installed desktop host; --launch hands off to a hidden process at once.
+function shortcut(action, host = 'codex', folder = '') {
   if (process.platform !== 'win32') return;
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
   const program = [
     "$ErrorActionPreference='Stop'",
     "$ProgressPreference='SilentlyContinue'",
-    "$folder=[Environment]::GetFolderPath('Programs')",
+    "$folder=if ($env:JIMI_LINK_FOLDER) {$env:JIMI_LINK_FOLDER} else {[Environment]::GetFolderPath('Programs')}",
     "$file=Join-Path $folder '基米观察台.lnk'",
-    "$argsForLink=([char]34).ToString()+$env:JIMI_LAUNCHER+([char]34).ToString()+' --open codex'",
+    "$prefix=([char]34).ToString()+$env:JIMI_LAUNCHER+([char]34).ToString()+' '",
+    "$argsForLink=$prefix+'--launch '+$env:JIMI_LINK_HOST",
     "$exists=Test-Path -LiteralPath $file",
     "$link=(New-Object -ComObject WScript.Shell).CreateShortcut($file)",
-    "$owned=$exists -and ($link.Arguments -ceq $argsForLink)",
-    "if ($env:JIMI_LINK_ACTION -eq 'install') { if ($exists -and !$owned) {throw '开始菜单同名快捷方式已被占用'}; $link.TargetPath=$env:JIMI_NODE; $link.Arguments=$argsForLink; $link.WorkingDirectory=(Split-Path -Parent $env:JIMI_LAUNCHER); $link.Description='打开基米观察台'; $link.WindowStyle=7; $link.Save() }",
-    "if ($env:JIMI_LINK_ACTION -eq '--doctor' -and (!$owned -or $link.TargetPath -ne $env:JIMI_NODE)) {throw '开始菜单快捷方式需要更新'}",
+    "$owned=$exists -and $link.Arguments.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)",
+    "if ($env:JIMI_LINK_ACTION -eq 'install') { if ($exists -and !$owned) {exit 3}; $link.TargetPath=$env:JIMI_NODE; $link.Arguments=$argsForLink; $link.WorkingDirectory=(Split-Path -Parent $env:JIMI_LAUNCHER); $link.Description='打开基米观察台'; $link.WindowStyle=7; $link.Save() }",
+    "if ($env:JIMI_LINK_ACTION -eq '--doctor') { if (!$owned) {exit 4}; if ($link.TargetPath -ne $env:JIMI_NODE -or $link.Arguments -notmatch ' --launch (codex|claude)$') {exit 5} }",
     "if ($env:JIMI_LINK_ACTION -eq '--uninstall' -and $owned) {Remove-Item -LiteralPath $file}"
   ].join('\n');
   const proc = spawnSync(ps,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(program,'utf16le').toString('base64')],
-    {stdio:'inherit',windowsHide:true,env:{...process.env,JIMI_LINK_ACTION:action,JIMI_LAUNCHER:launcher,JIMI_NODE:process.execPath}});
-  if (proc.error || proc.status !== 0) throw new Error('无法管理开始菜单的基米观察台快捷方式。');
+    {stdio:'pipe',windowsHide:true,timeout:60000,env:{...process.env,JIMI_LINK_ACTION:action,JIMI_LINK_HOST:host,JIMI_LINK_FOLDER:folder,JIMI_LAUNCHER:launcher,JIMI_NODE:process.execPath}});
+  if (proc.error || proc.status !== 0) throw new Error(shortcutErrors[proc.status] || '无法管理开始菜单的「基米观察台」快捷方式（PowerShell 不可用或被系统策略禁止）。');
 }
-function lock() {
-  const file = path.join(home,'setup.lock');
-  try {fs.writeFileSync(file,String(process.pid),{flag:'wx'});}
+function alive(pid) {
+  try {process.kill(pid,0); return true;} catch (e) {return e.code === 'EPERM';}
+}
+// PIDs are reused, so a lock older than any real run is stale even if its PID now belongs to another process.
+function lock(maxAge = 10*60*1000) {
+  try {fs.writeFileSync(lockFile,String(process.pid),{flag:'wx'});}
   catch(e) {
     if (e.code !== 'EEXIST') throw e;
-    const pid = Number(fs.readFileSync(file,'utf8'));
-    if (Number.isInteger(pid) && pid > 0) {
-      try {process.kill(pid,0);} catch(err) {
-        if (err.code === 'ESRCH') {fs.unlinkSync(file); return lock();}
-      }
-    }
-    throw new Error('另一个安装程序正在运行。');
+    let stale = true;
+    try {
+      const pid = Number(fs.readFileSync(lockFile,'utf8')), age = Date.now() - fs.statSync(lockFile).mtimeMs;
+      stale = age > maxAge || (Number.isInteger(pid) && pid > 0 ? !alive(pid) : age > 5000);
+    } catch (err) {if (err.code !== 'ENOENT') throw err;}
+    if (stale) {fs.rmSync(lockFile,{force:true}); return lock(maxAge);}
+    throw new Error('另一个安装程序正在运行。如果确定没有，请删除 ' + lockFile + ' 后重试。');
   }
-  return () => fs.rmSync(file,{force:true});
+  return () => fs.rmSync(lockFile,{force:true});
 }
-async function main() {
-  const args = process.argv.slice(2), action = args[0] || 'install';
+function checkNode(current = process.versions.node) {
+  const [major, minor] = current.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) {
+    throw new Error('当前 Node.js 版本是 ' + current + '，需要 22.13 或更新版本。请从 https://nodejs.org 下载安装 LTS 版，然后重新运行。');
+  }
+}
+function checkPackage() {
+  const missing = [...Object.values(files),'hub/launcher.cjs',...hosts.map(host => host + '-observer/setup.cjs')].find(file => !fs.existsSync(path.join(root,file)));
+  if (missing) throw new Error('安装包不完整，缺少 ' + missing + '。请重新下载发布包，完整解压后再运行。');
+}
+const codexHome = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(),'.codex'));
+// Returns why a host is skipped, or null when it should be processed. Removal only skips hosts with nothing to remove.
+function absent(host, action) {
+  if (host === 'gemini') return action === '--uninstall' || require('./gemini-observer/setup.cjs').detectHost() ? null : '未检测到 Antigravity';
+  if (host === 'claude') {
+    return action === '--uninstall' || require('./claude-observer/server/telemetry.cjs').resolveClaudeDesktopDataDirs().length ? null : '未检测到 Claude Desktop';
+  }
+  const dir = codexHome();
+  if (action !== '--uninstall') return fs.existsSync(dir) ? null : '未检测到 Codex';
+  let config = '';
+  try {config = fs.readFileSync(path.join(dir,'config.toml'),'utf8');} catch { /* Never configured. */ }
+  const footprint = ['plugins/cache/jimi-observers','jimi-observer-marketplace'].some(name => fs.existsSync(path.join(dir,name))) || config.includes('jimi-observers');
+  return footprint ? null : '没有找到 Codex 端的安装记录';
+}
+const installHints = {gemini:'安装并打开一次 Antigravity 后重新运行即可。', claude:'安装并打开一次 Claude Desktop 后重新运行即可。',
+  codex:'需要时安装 Codex 并登录一次，再重新运行即可。'};
+function adapter(host, action) {
+  let nativeSetup = path.join(root,host + '-observer','setup.cjs');
+  const record = !mac && host === 'claude' && registered();
+  if (record) {
+    const installed = path.join(home,'releases',record.release,'claude','setup.cjs');
+    if (fs.existsSync(installed)) nativeSetup = installed;
+  }
+  run(nativeSetup, action === 'install' ? [] : [action]);
+  if (action !== '--uninstall') verifyAdapter(host,nativeSetup);
+}
+// Claude Desktop on Windows starts its MCP server from the shared release folder.
+function coreUsers() {
+  const inside = arg => {
+    const rel = path.relative(home,path.resolve(arg));
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  };
+  return require('./claude-observer/server/telemetry.cjs').resolveClaudeDesktopDataDirs().map(dir => path.join(dir,'claude_desktop_config.json')).filter(file => {
+    try {
+      const entry = JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')).mcpServers?.['claude-observer'];
+      return Array.isArray(entry?.args) && entry.args.some(arg => typeof arg === 'string' && inside(arg));
+    } catch {return false;}
+  });
+}
+async function main(args = process.argv.slice(2), deps = {}) {
+  const io = {installCore, checkCore, removeCore, shortcut, absent, adapter, coreUsers, log:console.log, ...deps};
+  const action = args[0] || 'install';
   if (args.length > 1 || !['install','--doctor','--uninstall'].includes(action)) throw new Error('用法：node setup.cjs [--doctor | --uninstall]');
+  checkNode();
+  if (action !== '--uninstall') checkPackage();
   fs.mkdirSync(home,{recursive:true});
   const unlock = lock();
   try {
-    if (action === 'install') {installCore(); shortcut(action);}
-    const errors = [];
-    for (const host of hosts) {
-      console.log('\n[' + host + ']');
-      try {
-        let nativeSetup = path.join(root,host + '-observer','setup.cjs');
-        if (!mac && host === 'claude' && registered()) {
-          const installed = path.join(home,'releases',registered().release,'claude','setup.cjs');
-          if (fs.existsSync(installed)) nativeSetup = installed;
-        }
-        run(nativeSetup, action === 'install' ? [] : [action]);
-        if (action !== '--uninstall') verifyAdapter(host,nativeSetup);
-      }
-      catch(e) {errors.push(e.message);}
+    const skipped = Object.fromEntries(hosts.map(host => [host,io.absent(host,action)]));
+    const none = hosts.every(host => skipped[host]);
+    if (action === '--doctor' && none) {
+      throw new Error('没有检测到 Claude Desktop、Codex 或 Antigravity。请先安装并打开一次要使用的软件，再重新运行。');
     }
-    if (action === '--uninstall') {if (!errors.length) {shortcut(action); removeCore();}}
-    else {try {await checkCore(); shortcut('--doctor');} catch (e) {errors.push(e.message);}}
-    if (errors.length) throw new Error(errors.join('\n'));
+    // Only a desktop host needs the native panel check and the Start menu entry; the Antigravity side panel is self-contained.
+    const desktop = !skipped.claude || !skipped.codex;
+    const results = {}, failed = [], notes = [];
+    if (action === 'install') {
+      // The VS Code extension opens the shared panel and reads usage through it as well, so the core is installed without a desktop host too.
+      try {io.installCore();}
+      catch (e) {
+        if (desktop) throw e;
+        (none ? failed : notes).push('共享观察台没有装好（VS Code 扩展的总览和额度显示会用到它）：' + e.message);
+      }
+    }
+    for (const host of hosts) {
+      io.log('\n[' + host + ']');
+      if (skipped[host]) {
+        io.log(skipped[host] + '，已跳过。' + (action === 'install' ? installHints[host] : ''));
+        results[host] = '已跳过（' + skipped[host] + '）';
+        continue;
+      }
+      try {io.adapter(host,action); results[host] = {install:'已安装','--doctor':'体检通过','--uninstall':'已卸载'}[action];}
+      catch (e) {io.log(e.message); results[host] = '失败'; failed.push(labels[host] + '：' + e.message);}
+    }
+    const ok = hosts.filter(host => !skipped[host] && results[host] !== '失败');
+    if (action === 'install') {
+      // Only a desktop host has a usage panel worth a Start menu entry.
+      const linkHost = ['codex','claude'].find(host => ok.includes(host));
+      try {if (linkHost) io.shortcut('install',linkHost);} catch (e) {notes.push(e.message);}
+    }
+    if (action !== '--uninstall') {
+      if (desktop) try {await io.checkCore();} catch (e) {failed.push('共享观察台：' + e.message);}
+      if (action === '--doctor' && desktop) {
+        try {io.shortcut('--doctor');} catch (e) {notes.push(e.message);}
+      }
+    } else {
+      try {io.shortcut('--uninstall');} catch (e) {notes.push(e.message);}
+      // A host that failed to uninstall must not lose the files it still starts from; the others never block removal.
+      const users = io.coreUsers();
+      if (users.length) failed.push('共享观察台：Claude Desktop 仍在使用它（' + users.join('、') + '），已保留。处理好 Claude 端的问题后重新运行卸载即可。');
+      else try {io.removeCore();} catch (e) {failed.push('共享观察台：' + e.message);}
+    }
+    io.log('\n—— ' + {install:'安装','--doctor':'体检','--uninstall':'卸载'}[action] + '结果 ——');
+    for (const host of hosts) io.log('  ' + labels[host] + '：' + results[host]);
+    for (const note of notes) io.log('提示：' + note);
+    if (failed.length) throw new Error('以下项目没有完成：\n' + failed.map(line => '  - ' + line).join('\n'));
+    const apps = {gemini:'Antigravity', claude:'Claude Desktop', codex:'Codex'};
+    io.log(action === 'install' ? (none ? '没有检测到 Claude Desktop、Codex 或 Antigravity，这次只安装了共享观察台（VS Code 扩展的总览和额度显示会用到它）。' +
+      '装好要用的软件并打开一次后，重新运行即可接入。' : '安装完成。请重新打开正在运行的 ' + ok.map(host => apps[host]).join('、') + '，让改动生效。') :
+      action === '--doctor' ? '体检通过。' : '卸载完成，个人设置和数据已保留。');
   } finally {unlock();}
 }
 if (require.main === module) main().catch(e => {console.error(e.message); process.exitCode = 1;});
-module.exports = {installCore, checkCore, removeCore, files};
+module.exports = {installCore, checkCore, removeCore, files, main, lock, checkNode, shortcut, absent, coreUsers};

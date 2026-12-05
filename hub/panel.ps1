@@ -167,7 +167,7 @@ function Process-PanelTick {
                 [void]$window.Activate()
                 Send-Panel @{op='shown';id=$msg.id}
             } elseif ($msg.id -eq $state.Id -and $msg.seq -eq $state.Seq -and $window.IsVisible) {
-                if ($msg.kind -eq 'data') {$empty = if ($msg.info.host -eq 'gemini') {'请在 Antigravity 的 Settings → Models 查看额度'} else {'尚无有效额度样本'}; Paint-Snapshot $msg.info $empty}
+                if ($msg.kind -eq 'data') {$empty = if ($msg.info.host -eq 'gemini') {'请在 Antigravity 的 Settings（设置）→ Models（模型）查看额度'} else {'尚无有效额度样本'}; Paint-Snapshot $msg.info $empty}
                 elseif ($msg.kind -eq 'failed') {Paint-Snapshot $null '暂时无法读取，点刷新重试'}
                 Place-Panel
             }

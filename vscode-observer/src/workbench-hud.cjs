@@ -244,27 +244,35 @@ const HUD_CLIENT_SOURCE = `(function () {
   function boot() {
     injectStyles();
     document.body.appendChild(root);
-    const observer = new MutationObserver(() => {
-      if (domTimer) return;
+    observer = new MutationObserver(records => {
+      // The companion's own sprite, bubble and menu updates must never wake it up again.
+      if (domTimer || records.every(record => root.contains(record.target))) return;
       domTimer = setTimeout(() => {
         domTimer = null;
-        if (!connected) scanAnchorAndConnect();
         syncVisibility();
       }, 35);
     });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['id', 'class', 'style']
-    });
-    // Self-healing poll ensures WebSocket reconnects even if Extension Host restarts or anchor renders asynchronously
-    setInterval(() => {
-      if (!connected) scanAnchorAndConnect();
-      else if (toastOverlaps) syncVisibility();
-    }, 800);
-    scanAnchorAndConnect();
+    wakeScan();
     syncVisibility();
+  }
+
+  // Follow workbench changes (notifications, status bar) only while a character is on screen.
+  // Disconnected or hidden, the page stays idle apart from a slow search for the editor's anchor.
+  function setObserving(on) {
+    if (!observer || on === observing) return;
+    observing = on;
+    if (on) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['id', 'class', 'style']
+      });
+    } else {
+      observer.disconnect();
+      clearTimeout(domTimer);
+      domTimer = null;
+    }
   }
 
   const root = el('div', 'is-hidden');
@@ -326,10 +334,14 @@ const HUD_CLIENT_SOURCE = `(function () {
   root.appendChild(stage);
 
   let domTimer = null;
-  let reconnectTimeout = null;
+  let observer = null;
+  let observing = false;
+  let toastTimer = null;
+  let scanTimer = null;
+  let fastScanUntil = 0;
+  const anchorFailures = new Map();
   let ws = null;
   let connected = false;
-  let currentAnchor = '';
   let state = {
     generation: 0,
     visible: false,
@@ -412,10 +424,12 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
   }
 
+  // toggle(name, force) writes the attribute only when it changes; add/remove always write
+  // and would feed every idle "close" back into the MutationObserver.
   function closeBubble() {
     clearTimeout(bubbleTimer);
-    bubble.classList.add('is-hidden');
-    bubble.classList.remove('jm-bubble-pop');
+    bubble.classList.toggle('is-hidden', true);
+    bubble.classList.toggle('jm-bubble-pop', false);
     topic = '';
     dialogue.clearReply();
   }
@@ -439,14 +453,14 @@ const HUD_CLIENT_SOURCE = `(function () {
   }
 
   function closeCascade() {
-    cascade.classList.add('is-hidden');
-    btnPick.classList.remove('is-open');
+    cascade.classList.toggle('is-hidden', true);
+    btnPick.classList.toggle('is-open', false);
   }
 
   function closeMenu() {
     closeCascade();
-    menu.classList.add('is-hidden');
-    root.classList.remove('menu-open');
+    menu.classList.toggle('is-hidden', true);
+    root.classList.toggle('menu-open', false);
   }
 
   function renderCascadeModels(group) {
@@ -541,10 +555,10 @@ const HUD_CLIENT_SOURCE = `(function () {
   }
 
   function resetInteraction() {
-    hit.classList.remove('is-pressed');
+    hit.classList.toggle('is-pressed', false);
     pressState = null;
     dialogue.resetTaps();
-    particles.replaceChildren();
+    if (particles.firstChild) particles.replaceChildren();
     closeBubble();
     setTempPose('idle', 0);
     setMotion('', 0);
@@ -583,7 +597,7 @@ const HUD_CLIENT_SOURCE = `(function () {
     } else {
       inset = 0;
     }
-    root.style.bottom = inset + 'px';
+    if (root.style.bottom !== inset + 'px') root.style.bottom = inset + 'px';
   }
 
   function checkToastOverlap() {
@@ -610,17 +624,26 @@ const HUD_CLIENT_SOURCE = `(function () {
   }
 
   function syncVisibility() {
-    syncStatusBarInset();
-    checkToastOverlap();
     const yielding = shiftHeld || Date.now() < yieldUntil;
     const logicalReady = connected && state.visible && Boolean(state.role) && roleAssets.has(state.role);
+    if (logicalReady) {
+      syncStatusBarInset();
+      checkToastOverlap();
+    } else {
+      toastOverlaps = false;
+    }
     root.classList.toggle('is-hidden', !logicalReady);
     root.classList.toggle('is-yielding', logicalReady && yielding);
     root.classList.toggle('is-toast-dim', logicalReady && !yielding && toastOverlaps && menu.classList.contains('is-hidden'));
     root.classList.toggle('is-collapsed', collapsed);
     root.classList.toggle('no-motion', !fullMotionEnabled());
     root.classList.toggle('is-unfocused', !document.hasFocus());
-    root.style.setProperty('--jm-bscale', String(soundPrefs.bubbleScale || 1));
+    const bubbleScale = String(soundPrefs.bubbleScale || 1);
+    if (root.style.getPropertyValue('--jm-bscale') !== bubbleScale) root.style.setProperty('--jm-bscale', bubbleScale);
+    setObserving(connected && state.visible && Boolean(state.role));
+    clearTimeout(toastTimer);
+    // A fading notification does not always change an attribute; re-check while it overlaps.
+    if (logicalReady && toastOverlaps) toastTimer = setTimeout(syncVisibility, 800);
 
     if (!logicalReady || yielding) {
       closeMenu();
@@ -819,7 +842,7 @@ const HUD_CLIENT_SOURCE = `(function () {
   }, true);
 
   window.addEventListener('focus', () => {
-    if (!connected) scanAnchorAndConnect();
+    if (!connected) wakeScan();
     syncVisibility();
   });
   window.addEventListener('blur', () => {
@@ -838,95 +861,115 @@ const HUD_CLIENT_SOURCE = `(function () {
     syncVisibility();
   });
 
-  function scheduleReconnect() {
-    clearTimeout(reconnectTimeout);
-    reconnectTimeout = setTimeout(() => {
-      if (!connected) scanAnchorAndConnect();
-    }, 350);
+  function scheduleScan(delay) {
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      scanAnchorAndConnect();
+    }, delay);
   }
 
-  // Observe VS Code workbench DOM for statusbar anchor handshake & toast notifications
+  // Look quickly for a while after boot, focus or a lost connection, then settle into a slow poll.
+  function wakeScan() {
+    fastScanUntil = Date.now() + 30000;
+    scanAnchorAndConnect();
+  }
+
+  // The editor publishes "<extension>.jimi-dom-<port:4 hex><secret:12 hex>" as a status bar item id.
+  // The separate Windows widget uses a different prefix, so the two can never be mistaken for each other.
   function scanAnchorAndConnect() {
-    if (connected) return;
-    const node = document.querySelector('[id*=".jimi-anchor-"]');
-    if (!node || !node.id) return;
-    const m = node.id.match(/\\.jimi-anchor-([0-9a-f]{4})([0-9a-f]{12})$/i);
-    if (!m) return;
+    if (connected || ws) return;
+    const idle = () => scheduleScan(Date.now() < fastScanUntil ? 800 : 5000);
+    const bar = document.querySelector('.monaco-workbench .part.statusbar');
+    const node = (bar || document).querySelector('[id*=".jimi-dom-"]');
+    const m = node && node.id ? node.id.match(/\\.jimi-dom-([0-9a-f]{4})([0-9a-f]{12})$/) : null;
+    const port = m ? parseInt(m[1], 16) : 0;
+    if (!m || port < 1024) { idle(); return; }
     const anchorKey = m[0];
-    if (anchorKey === currentAnchor && ws && ws.readyState <= WebSocket.OPEN) return;
-    currentAnchor = anchorKey;
-    const port = parseInt(m[1], 16);
-    const secret = m[2].toLowerCase();
-    if (!port || port < 1024) return;
+    const failed = anchorFailures.get(anchorKey);
+    if (failed && failed.count >= 6) { idle(); return; }
+    if (failed && Date.now() < failed.until) { scheduleScan(failed.until - Date.now()); return; }
+    const refused = () => {
+      // Back off on an anchor that keeps refusing, and give up on it after a few tries.
+      const count = (anchorFailures.get(anchorKey)?.count || 0) + 1;
+      if (anchorFailures.size > 32) anchorFailures.clear();
+      const delay = Math.min(30000, 1000 * Math.pow(2, count - 1));
+      anchorFailures.set(anchorKey, { count, until: Date.now() + delay });
+      scheduleScan(count >= 6 ? 5000 : delay);
+    };
+    let socket;
     try {
-      const socket = new WebSocket('ws://127.0.0.1:' + port + '/' + secret);
-      ws = socket;
-      socket.addEventListener('open', () => {
-        if (ws !== socket) return;
-        connected = true;
-        sendEvent({ type: 'hello' });
-      });
-      socket.addEventListener('message', ev => {
-        if (ws !== socket || typeof ev.data !== 'string') return;
-        let msg;
-        try { msg = JSON.parse(ev.data); } catch { return; }
-        if (!msg || typeof msg !== 'object') return;
-        if (msg.type === 'assets' && msg.role) {
-          roleAssets.set(msg.role, { frames: msg.frames || {}, catalog: msg.catalog || {} });
-          if (msg.sounds) {
-            rawSounds.clear();
-            for (const [k, v] of Object.entries(msg.sounds)) {
-              if (v) rawSounds.set(k, v);
-            }
-          }
-          if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
-          if (state.role === msg.role) {
-            dialogue = createDialogueEngine(msg.catalog);
-            updateSpriteSrc();
-          }
-          syncVisibility();
-        } else if (msg.type === 'state') {
-          const prevRole = state.role;
-          state = {
-            generation: typeof msg.generation === 'number' ? msg.generation : state.generation,
-            visible: Boolean(msg.visible),
-            role: msg.role || '',
-            model: msg.model || '',
-            quota: msg.quota || '',
-            quotaAction: Boolean(msg.quotaAction),
-            modelGroups: Array.isArray(msg.modelGroups) ? msg.modelGroups : state.modelGroups
-          };
-          if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
-          if (prevRole !== state.role) {
-            closeMenu();
-            resetInteraction();
-            const cached = roleAssets.get(state.role);
-            dialogue = createDialogueEngine(cached ? cached.catalog : null);
-            pose = 'idle';
-            updateSpriteSrc();
-          }
-          syncMenuDetails();
-          syncVisibility();
-        } else if (msg.type === 'modelGroups' && Array.isArray(msg.groups)) {
-          state.modelGroups = msg.groups;
-          syncMenuDetails();
-        }
-      });
-      const onDisconnect = () => {
-        if (ws !== socket) return;
-        connected = false;
-        ws = null;
-        currentAnchor = '';
-        lastReportedVis = null;
-        closeMenu();
-        root.classList.add('is-hidden');
-        scheduleReconnect();
-      };
-      socket.addEventListener('close', onDisconnect);
-      socket.addEventListener('error', onDisconnect);
+      socket = new WebSocket('ws://127.0.0.1:' + port + '/' + m[2]);
     } catch {
-      scheduleReconnect();
+      refused();
+      return;
     }
+    ws = socket;
+    socket.addEventListener('open', () => {
+      if (ws !== socket) return;
+      connected = true;
+      anchorFailures.delete(anchorKey);
+      sendEvent({ type: 'hello' });
+    });
+    socket.addEventListener('message', ev => {
+      if (ws !== socket || typeof ev.data !== 'string') return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'assets' && msg.role) {
+        roleAssets.set(msg.role, { frames: msg.frames || {}, catalog: msg.catalog || {} });
+        if (msg.sounds) {
+          rawSounds.clear();
+          for (const [k, v] of Object.entries(msg.sounds)) {
+            if (v) rawSounds.set(k, v);
+          }
+        }
+        if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
+        if (state.role === msg.role) {
+          dialogue = createDialogueEngine(msg.catalog);
+          updateSpriteSrc();
+        }
+        syncVisibility();
+      } else if (msg.type === 'state') {
+        const prevRole = state.role;
+        state = {
+          generation: typeof msg.generation === 'number' ? msg.generation : state.generation,
+          visible: Boolean(msg.visible),
+          role: msg.role || '',
+          model: msg.model || '',
+          quota: msg.quota || '',
+          quotaAction: Boolean(msg.quotaAction),
+          modelGroups: Array.isArray(msg.modelGroups) ? msg.modelGroups : state.modelGroups
+        };
+        if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
+        if (prevRole !== state.role) {
+          closeMenu();
+          resetInteraction();
+          const cached = roleAssets.get(state.role);
+          dialogue = createDialogueEngine(cached ? cached.catalog : null);
+          pose = 'idle';
+          updateSpriteSrc();
+        }
+        syncMenuDetails();
+        syncVisibility();
+      } else if (msg.type === 'modelGroups' && Array.isArray(msg.groups)) {
+        state.modelGroups = msg.groups;
+        syncMenuDetails();
+      }
+    });
+    const onDisconnect = () => {
+      if (ws !== socket) return;
+      ws = null;
+      if (!connected) { refused(); return; }
+      connected = false;
+      lastReportedVis = null;
+      closeMenu();
+      syncVisibility();
+      fastScanUntil = Date.now() + 30000;
+      scheduleScan(350);
+    };
+    socket.addEventListener('close', onDisconnect);
+    socket.addEventListener('error', onDisconnect);
   }
 
   if (document.body) boot();
@@ -955,30 +998,70 @@ function isSignedMacAppBundle(appRoot) {
   return fs.existsSync(sig);
 }
 
+// fs.access(W_OK) ignores Windows ACLs and calls Program Files writable. Opening for
+// writing (without truncating or touching the content) gets the real answer.
+function canOpenForWriting(...files) {
+  try {
+    for (const file of files) fs.closeSync(fs.openSync(file, 'r+'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function probeDirectories(...dirs) {
+  for (const dir of new Set(dirs)) {
+    const probe = path.join(dir, `.jimi-probe.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    fs.writeFileSync(probe, '');
+    fs.rmSync(probe, { force: true });
+  }
+}
+
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+// Follow only our own edit of workbench.html. A checksum that already disagreed (another
+// tool changed the page) is left alone, so VS Code can still report that change.
+function followChecksum(target, beforeHtml, afterHtml) {
+  const raw = fs.readFileSync(target.productPath, 'utf8');
+  const product = JSON.parse(raw);
+  const before = computeVscodeChecksum(Buffer.from(beforeHtml, 'utf8'));
+  const after = computeVscodeChecksum(Buffer.from(afterHtml, 'utf8'));
+  if (!product.checksums || product.checksums[target.checksumKey] !== before || before === after) return false;
+  // Replace just the value so the rest of product.json stays byte-for-byte as shipped.
+  const exact = new RegExp(`("${escapeRegExp(target.checksumKey)}"\\s*:\\s*")${escapeRegExp(before)}"`);
+  let next = exact.test(raw) ? raw.replace(exact, (_m, head) => `${head}${after}"`) : null;
+  if (next === null) {
+    product.checksums[target.checksumKey] = after;
+    const indent = /^([ \t]+)"/m.exec(raw)?.[1] || '\t';
+    const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+    next = JSON.stringify(product, null, indent).replace(/\n/g, eol) + (/\n$/.test(raw) ? eol : '');
+  }
+  writeAtomic(target.productPath, next);
+  return true;
+}
+
+const failureReason = error => ['EPERM', 'EACCES', 'EROFS', 'EBUSY'].includes(error?.code) ? 'readonly' : 'error';
+
 function checkWorkbenchHud(appRoot) {
   const target = findWorkbenchTargets(appRoot);
   if (!target) return { supported: false, installed: false };
   try {
     const htmlBytes = fs.readFileSync(target.htmlPath);
     const html = htmlBytes.toString('utf8');
-    const hudCurrent = fs.existsSync(target.hudPath) &&
-      fs.readFileSync(target.hudPath, 'utf8') === HUD_CLIENT_SOURCE;
+    const hudPresent = fs.existsSync(target.hudPath);
+    const hudCurrent = hudPresent && fs.readFileSync(target.hudPath, 'utf8') === HUD_CLIENT_SOURCE;
     const htmlPatched = html.includes(HUD_BEGIN) && html.includes(HUD_FILENAME);
     const product = JSON.parse(fs.readFileSync(target.productPath, 'utf8'));
     const expectedSum = computeVscodeChecksum(htmlBytes);
     const checksumAligned = !product.checksums || product.checksums[target.checksumKey] === expectedSum;
     const signedMacBundle = isSignedMacAppBundle(appRoot);
-    let writable = false;
-    try {
-      fs.accessSync(target.htmlPath, fs.constants.W_OK);
-      fs.accessSync(target.productPath, fs.constants.W_OK);
-      writable = true;
-    } catch {}
     return {
       supported: true,
-      writable,
+      writable: canOpenForWriting(target.htmlPath, target.productPath),
       signedMacBundle,
-      installed: hudCurrent && htmlPatched && checksumAligned,
+      // The checksum is informational: whether it matches is VS Code's business, not a reason to rewrite it.
+      installed: hudCurrent && htmlPatched,
+      hudPresent,
       hudCurrent,
       htmlPatched,
       checksumAligned,
@@ -997,39 +1080,50 @@ function installWorkbenchHud(appRoot, { allowSignedMacBundle = false } = {}) {
   if (!status.writable) return { ok: false, reason: 'readonly' };
 
   const { target } = status;
-  writeAtomic(target.hudPath, HUD_CLIENT_SOURCE);
-  const origHtml = fs.readFileSync(target.htmlPath, 'utf8');
-  const nextHtml = injectMarkup(origHtml);
-  const nextHtmlBytes = Buffer.from(nextHtml, 'utf8');
-  writeAtomic(target.htmlPath, nextHtmlBytes);
-
-  const productRaw = fs.readFileSync(target.productPath, 'utf8');
-  const product = JSON.parse(productRaw);
-  if (product.checksums && Object.hasOwn(product.checksums, target.checksumKey)) {
-    product.checksums[target.checksumKey] = computeVscodeChecksum(nextHtmlBytes);
-    const indent = /^\s+"/.exec(productRaw)?.[0]?.replace(/"$/, '') || '\t';
-    writeAtomic(target.productPath, JSON.stringify(product, null, indent) + '\n');
+  let restoreHtml = null, createdHud = false;
+  try {
+    probeDirectories(path.dirname(target.htmlPath), path.dirname(target.productPath));
+    const origHtml = fs.readFileSync(target.htmlPath, 'utf8');
+    const nextHtml = injectMarkup(origHtml);
+    if (!status.hudCurrent) {
+      writeAtomic(target.hudPath, HUD_CLIENT_SOURCE);
+      createdHud = !status.hudPresent;
+    }
+    if (nextHtml !== origHtml) {
+      restoreHtml = origHtml;
+      writeAtomic(target.htmlPath, Buffer.from(nextHtml, 'utf8'));
+      followChecksum(target, origHtml, nextHtml);
+    }
+    return { ok: true, changed: true, target };
+  } catch (error) {
+    // Leave VS Code as found: a patched page whose checksum was not updated reads as a corrupt install.
+    try { if (restoreHtml !== null) writeAtomic(target.htmlPath, Buffer.from(restoreHtml, 'utf8')); } catch {}
+    try { if (createdHud) fs.rmSync(target.hudPath, { force: true }); } catch {}
+    return { ok: false, reason: failureReason(error), message: error?.message || '' };
   }
-  return { ok: true, changed: true, target };
 }
 
 function uninstallWorkbenchHud(appRoot) {
   const target = findWorkbenchTargets(appRoot);
   if (!target) return { ok: false, reason: 'unsupported' };
-  const origHtml = fs.readFileSync(target.htmlPath, 'utf8');
-  const nextHtml = stripMarkup(origHtml);
-  const nextHtmlBytes = Buffer.from(nextHtml, 'utf8');
-  if (nextHtml !== origHtml) writeAtomic(target.htmlPath, nextHtmlBytes);
-  fs.rmSync(target.hudPath, { force: true });
-
-  const productRaw = fs.readFileSync(target.productPath, 'utf8');
-  const product = JSON.parse(productRaw);
-  if (product.checksums && Object.hasOwn(product.checksums, target.checksumKey)) {
-    product.checksums[target.checksumKey] = computeVscodeChecksum(nextHtmlBytes);
-    const indent = /^\s+"/.exec(productRaw)?.[0]?.replace(/"$/, '') || '\t';
-    writeAtomic(target.productPath, JSON.stringify(product, null, indent) + '\n');
+  try {
+    const origHtml = fs.readFileSync(target.htmlPath, 'utf8');
+    const nextHtml = stripMarkup(origHtml);
+    const hudPresent = fs.existsSync(target.hudPath);
+    if (nextHtml !== origHtml) {
+      writeAtomic(target.htmlPath, Buffer.from(nextHtml, 'utf8'));
+      try {
+        followChecksum(target, origHtml, nextHtml);
+      } catch (error) {
+        try { writeAtomic(target.htmlPath, Buffer.from(origHtml, 'utf8')); } catch {}
+        throw error;
+      }
+    }
+    if (hudPresent) fs.rmSync(target.hudPath, { force: true });
+    return { ok: true, changed: hudPresent || nextHtml !== origHtml };
+  } catch (error) {
+    return { ok: false, reason: failureReason(error), message: error?.message || '' };
   }
-  return { ok: true };
 }
 
 function parseDialogueCatalog(dialogueFilePath) {
@@ -1041,6 +1135,20 @@ function parseDialogueCatalog(dialogueFilePath) {
   } catch {
     return {};
   }
+}
+
+// Some shared lines quote desktop telemetry ({quota_5h}, {ctx_pct}, {tokens}) that an editor
+// window never has. Drop those groups instead of showing their raw placeholders.
+const UNFILLED_PLACEHOLDER = /\{[a-zA-Z_]\w*\}/;
+function usableCatalog(catalog) {
+  const usable = {};
+  for (const [event, groups] of Object.entries(catalog || {})) {
+    if (!Array.isArray(groups)) continue;
+    const kept = groups.filter(group => Array.isArray(group) && group.length &&
+      group.every(line => typeof line === 'string' && !UNFILLED_PLACEHOLDER.test(line)));
+    if (kept.length) usable[event] = kept;
+  }
+  return usable;
 }
 
 function readSharedPrefs() {
@@ -1080,7 +1188,7 @@ function buildRoleAssetsPayload(extensionPath, role) {
       frames[slot] = 'data:image/png;base64,' + fs.readFileSync(file).toString('base64');
     }
   }
-  const catalog = parseDialogueCatalog(path.join(charDir, 'dialogue.js'));
+  const catalog = usableCatalog(parseDialogueCatalog(path.join(charDir, 'dialogue.js')));
   const prefs = readSharedPrefs();
   let soundDir = path.join(extensionPath, 'native', 'assets', 'sounds');
   if (!fs.existsSync(soundDir)) {
@@ -1237,11 +1345,13 @@ module.exports = {
   HUD_FILENAME,
   HUD_BEGIN,
   HUD_END,
+  HUD_CLIENT_SOURCE,
   computeVscodeChecksum,
   findWorkbenchTargets,
   checkWorkbenchHud,
   installWorkbenchHud,
   uninstallWorkbenchHud,
+  usableCatalog,
   buildRoleAssetsPayload,
   readSharedPrefs,
   createDomBridgeServer

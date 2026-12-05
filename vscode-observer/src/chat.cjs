@@ -17,10 +17,19 @@ function personaForModel(model) {
   return null;
 }
 
-function selectionQuestion(selections) {
-  const body = selections.length === 1 ? selections[0] :
-    selections.map((text, i) => '选区 ' + (i + 1) + '\n' + text).join('\n\n');
-  return '帮我看看\n\n' + body;
+// The file name, line span and language let the model read the code in context.
+function selectionQuestion({selections, file = '', languageId = '', lines = []}) {
+  const span = i => lines[i] ? '第 ' + (lines[i][0] === lines[i][1] ? lines[i][0] : lines[i].join('-')) + ' 行' : '';
+  const code = text => {
+    if (!languageId) return text;
+    const fence = '`'.repeat(Math.max(3, ...(text.match(/`{3,}/g) || []).map(run => run.length + 1)));
+    return fence + languageId + '\n' + text + (text.endsWith('\n') ? '' : '\n') + fence;
+  };
+  const single = selections.length === 1;
+  const about = [file, single ? span(0) : '', languageId].filter(Boolean).join(' · ');
+  const body = single ? code(selections[0]) :
+    selections.map((text, i) => ['选区 ' + (i + 1), span(i)].filter(Boolean).join(' · ') + '\n' + code(text)).join('\n\n');
+  return '帮我看看\n\n' + (about ? (file ? '文件：' : '语言：') + about + '\n\n' : '') + body;
 }
 
 function sameModel(model, saved) {
@@ -137,7 +146,23 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
       error,
       messages: messages.map(({role, text, notSent}) => notSent ? {role, text, notSent} : {role, text})
     };
+    if (active?.answer) active.sent = active.answer.text.length;
     Promise.resolve(panel.webview.postMessage(state)).catch(() => {});
+  }
+
+  // While streaming, post only what the current answer gained, not the whole
+  // conversation with its selection. The page asks for a full state if it lost track.
+  function publishDelta() {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    const run = active, answer = run?.answer;
+    if (closed || !answer) return;
+    if (run.sent === undefined) { publish(); return; }
+    if (answer.text.length === run.sent) return;
+    const from = run.sent;
+    run.sent = answer.text.length;
+    const delta = {type: 'append', index: messages.indexOf(answer), from, text: answer.text.slice(from)};
+    Promise.resolve(panel.webview.postMessage(delta)).catch(() => {});
   }
 
   function stop() {
@@ -210,7 +235,7 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
           messages.push(run.answer);
         }
         run.answer.text += chunk;
-        if (!refreshTimer) refreshTimer = setTimeout(publish, 45);
+        if (!refreshTimer) refreshTimer = setTimeout(publishDelta, 45);
       }
       if (active === run && !run.answer) throw new Error('模型没有返回文本。');
     } catch (failure) {
@@ -228,6 +253,7 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
       publish();
       void refreshGroups();
     }
+    if (message?.type === 'resync') publish();
     if (message?.type === 'stop') stop();
     if (message?.type === 'send') void send(message.text);
     if (message?.type === 'selectModel' && typeof message.key === 'string') {
@@ -484,7 +510,7 @@ function createChat(vscode, {
     restoreSavedModel,
     ask(snapshot) {
       if (disposed || !snapshot?.selections?.length) return Promise.resolve();
-      const question = selectionQuestion(snapshot.selections);
+      const question = selectionQuestion(snapshot);
       if (openings.has(question)) return openings.get(question);
       // Only serialize choosing a model and opening a tab. Independent tabs can
       // stream at the same time, and repeated clicks cannot duplicate a pending launch.

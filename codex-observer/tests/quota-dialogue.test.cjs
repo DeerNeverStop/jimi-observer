@@ -57,7 +57,8 @@ function quotaSamples(t) {
     empty: read(idA, window(25, 300), window(100, 10080)),
     expired: read(idA, window(100, 300, -60)),
     missingReset: read(idA, {used_percent: 100, window_minutes: 300}),
-    invalid: read(idA, window(101, 300), window(-5, 10080)),
+    invalid: read(idA, window('101', 300), window(null, 10080)),
+    overshoot: read(idA, window(100.4, 300), window(-5, 10080)),
     afterReset: read(idA, window(100, 300, -60), window(5, 10080)),
   };
   // Advance only the timestamp passed to the observer. Run the new records
@@ -78,8 +79,9 @@ function quotaSamples(t) {
 
 test('chooses the tightest live Codex quota window and preserves strict boundaries and unknowns', t => {
   const data = quotaSamples(t);
+  // Overshooting a limit clamps to exhausted; non-numeric values stay unknown.
   const expected = {unknown: null, normal: 80, edge: 20, low: 19, otherLow: 19, empty: 0,
-    expired: null, missingReset: null, invalid: null, afterReset: 95};
+    expired: null, missingReset: null, invalid: null, overshoot: 0, afterReset: 95};
   for (const [key, percent] of Object.entries(expected)) assert.equal(data[key].quotaRemainingPercent, percent, key);
   assert.ok(Math.abs(data.fraction.quotaRemainingPercent - 19.9) < 1e-8);
   assert.notEqual(data.low.sessionId, data.otherLow.sessionId);

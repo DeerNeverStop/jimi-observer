@@ -16,7 +16,7 @@ node setup.cjs --doctor
 node setup.cjs --uninstall
 ```
 
-安装器使用当前用户的 `~/.gemini/config/plugins/jimi-observer-sidecar`，也支持 `ANTIGRAVITY_CONFIG_DIR`。首次安装后若「＋」菜单没有刷新，重新打开 Antigravity。已有的个人设置保存在本插件目录的 `hud_prefs.json`。卸载会保留个人设置。用 `--home <临时目录>` 可以在独立的用户目录中验证安装。
+安装器使用当前用户的 `~/.gemini/config/plugins/jimi-observer-sidecar`，也支持 `ANTIGRAVITY_CONFIG_DIR`。首次安装后若「＋」菜单没有刷新，重新打开 Antigravity。体检除了比对文件，还会像 Antigravity 一样启动一次侧栏服务，并提示是否检测到 Antigravity。已有的个人设置保存在本插件目录的 `hud_prefs.json`；文件损坏时侧栏改用默认设置，下次保存前会把旧文件留作 `hud_prefs.json.bak`。卸载会保留个人设置，并列出留下的文件。用 `--home <临时目录>` 可以在独立的用户目录中验证安装。
 
 插件通过官方 MCP Apps 的 `aux_pane` 入口和标准输入输出来展示交互页面。图片、音效和对白都随插件打包，可以离线播放。支持纯文本的 MCP 客户端会返回额度入口说明。[接口文档](https://antigravity.google/docs/mcp-apps/) · [模型额度设置](https://antigravity.google/docs/settings)
 

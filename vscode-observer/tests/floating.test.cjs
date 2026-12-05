@@ -39,7 +39,8 @@ function fixture(t, {focused = true, supported = true} = {}) {
 function handshake(f, host) {
   host.emitMessage({type: 'ready'});
   const state = host.sent.at(-1);
-  assert.match(state.anchorId, /^jimi-observer\.jimi-companion\.jimi-anchor-[a-f\d]{16}$/);
+  // 32 hex digits: the in-window page script only reads "jimi-dom-" ids, and older copies only 16 digits.
+  assert.match(state.anchorId, /^jimi-observer\.jimi-companion\.jimi-anchor-[a-f\d]{32}$/);
   host.emitMessage({type: 'challenge', generation: state.generation, token: 'abcd'});
   assert.deepEqual(host.sent.at(-1), {type: 'confirm', generation: state.generation, token: 'abcd'});
   host.emitMessage({type: 'bound', generation: state.generation});
@@ -194,4 +195,140 @@ test('hiding, shutdown, unsupported desktops and host failures preserve the ordi
   unsupported.overlay.setVisible(true);
   assert.equal(unsupported.hosts.length, 0);
   assert.deepEqual(unsupported.ui.at(-1), {anchor: null, floating: false});
+});
+
+test('a window that stays in the background releases its widget host and relaunches on focus', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const f = fixture(t);
+  f.overlay.setVisible(true);
+  const first = f.hosts[0];
+  handshake(f, first);
+  f.focus(false);
+  t.mock.timers.tick(60000);
+  f.focus(true);
+  f.focus(false);
+  t.mock.timers.tick(119000);
+  assert.equal(first.stdin.writableEnded, false, 'short trips to another window keep the host');
+  t.mock.timers.tick(2000);
+  assert.equal(first.stdin.writableEnded, true);
+  assert.deepEqual(f.ui.at(-1), {anchor: null, floating: false});
+  first.kill();
+  assert.equal(f.hosts.length, 1, 'a released host is not restarted in the background');
+  f.focus(true);
+  assert.equal(f.hosts.length, 2);
+  handshake(f, f.hosts[1]);
+});
+
+test('an in-window page that never answers hands the window to the separate widget with the latest state', async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const {installWorkbenchHud, computeVscodeChecksum} = require('../src/workbench-hud.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-dom-timeout-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const wbDir = path.join(dir, 'out', 'vs', 'code', 'electron-browser', 'workbench');
+  fs.mkdirSync(wbDir, {recursive: true});
+  fs.writeFileSync(path.join(wbDir, 'workbench.html'), '<html>\n</html>\n');
+  fs.writeFileSync(path.join(dir, 'product.json'), JSON.stringify({checksums: {
+    'vs/code/electron-browser/workbench/workbench.html': computeVscodeChecksum(Buffer.from('<html>\n</html>\n'))
+  }}));
+  installWorkbenchHud(dir);
+
+  const ui = [], hosts = [];
+  const vscode = {
+    UIKind: {Desktop: 1}, env: {uiKind: 1, appRoot: dir},
+    window: {state: {focused: true}, onDidChangeWindowState: () => ({dispose() {}})}
+  };
+  const launch = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.sent = [];
+    child.emitMessage = event => child.stdout.write(JSON.stringify(event) + '\n');
+    child.stdin.on('data', value => child.sent.push(JSON.parse(value.toString())));
+    child.kill = () => { child.exitCode = 0; child.emit('close', 0); };
+    hosts.push(child);
+    return child;
+  };
+  const overlay = createFloating(vscode, {extensionPath: path.join(__dirname, '..'), extension: {id: 'jimi-observer.jimi-companion'}}, {
+    dom: true, launch, supported: true, domConnectTimeoutMs: 60, onPresentation: value => ui.push(value), onAction() {}
+  });
+  t.after(() => { overlay.dispose(); for (const host of hosts) host.kill(); });
+  overlay.setQuota('旧额度');
+  overlay.setRole('claude', 'Claude fixture', '读取中…');
+  overlay.setQuota('剩余 40%', true);
+  overlay.setVisible(true);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.match(ui.at(-1).anchor, /^jimi-dom-[0-9a-f]{16}$/);
+  assert.equal(hosts.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(hosts.length, 1, 'the separate widget took over');
+  hosts[0].emitMessage({type: 'ready'});
+  await new Promise(resolve => setImmediate(resolve));
+  const state = hosts[0].sent.at(-1);
+  assert.equal(state.role, 'claude');
+  assert.equal(state.model, 'Claude fixture');
+  assert.equal(state.quota, '剩余 40%');
+  assert.equal(state.quotaAction, true);
+  assert.match(state.anchorId, /\.jimi-anchor-[0-9a-f]{32}$/);
+});
+
+test('macOS tries the Swift build once, and never through xcrun when no developer tools exist', async t => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const {ensureMacWidgetBinary} = require('../src/floating.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-mac-build-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const previousHome = process.env.JIMI_OBSERVER_HOME;
+  process.env.JIMI_OBSERVER_HOME = path.join(root, 'observer');
+  t.after(() => { if (previousHome === undefined) delete process.env.JIMI_OBSERVER_HOME; else process.env.JIMI_OBSERVER_HOME = previousHome; });
+  const extension = path.join(root, 'ext');
+  fs.mkdirSync(path.join(extension, 'native', 'macos'), {recursive: true});
+  fs.writeFileSync(path.join(extension, 'native', 'macos', 'Companion.swift'), '// fixture ' + Math.random());
+  const calls = [];
+  const values = new Map();
+  const globalState = {get: key => values.get(key), update: async (key, value) => { values.set(key, value); }};
+  let developerDir = '', compileError = new Error('swiftc failed');
+  const run = (file, args, options, callback) => {
+    calls.push(file);
+    if (file.endsWith('xcode-select')) callback(developerDir ? null : new Error('no developer directory'), developerDir + '\n');
+    else callback(compileError);
+  };
+  const exists = file => Boolean(developerDir) && path.normalize(file).startsWith(path.normalize(developerDir));
+  const opts = () => ({globalState, failures: new Set(), home: path.join(root, 'home'), run, exists});
+
+  assert.equal(await ensureMacWidgetBinary(extension, opts()), null);
+  assert.deepEqual(calls, ['/usr/bin/xcode-select'], 'no Command Line Tools: xcrun is never touched');
+
+  developerDir = '/Library/Developer/CommandLineTools';
+  const session = opts();
+  assert.equal(await ensureMacWidgetBinary(extension, session), null);
+  assert.deepEqual(calls.slice(1), ['/usr/bin/xcode-select', '/usr/bin/xcrun']);
+  assert.equal(await ensureMacWidgetBinary(extension, session), null);
+  assert.equal(await ensureMacWidgetBinary(extension, opts()), null, 'a failed build is remembered across sessions');
+  assert.equal(calls.length, 3);
+});
+
+test('macOS taps skip dialogue lines whose telemetry placeholders the editor cannot fill', async t => {
+  const path = require('node:path');
+  const {createInterface} = require('node:readline');
+  const {createMacAppKitFloating} = require('../src/floating.cjs');
+  const proc = Object.assign(new EventEmitter(), {stdin: new PassThrough(), stdout: new PassThrough(), exitCode: null, signalCode: null,
+    kill() { this.exitCode = 0; this.emit('close', 0); }});
+  const said = [];
+  createInterface({input: proc.stdin}).on('line', line => { const msg = JSON.parse(line); if (msg.type === 'say') said.push(msg.text); });
+  const floating = createMacAppKitFloating({
+    UIKind: {Desktop: 1}, env: {uiKind: 1, appRoot: ''},
+    workspace: {getConfiguration: () => ({get: (_k, fallback) => fallback})},
+    window: {state: {focused: true}, onDidChangeWindowState: () => ({dispose() {}})}
+  }, {extensionPath: path.join(__dirname, '..'), extension: {id: 'jimi-observer.jimi-companion'}}, {
+    onPresentation() {}, onAction() {}, resolveBinary: async () => '/mock/JimiWidget', spawnWidget: () => proc
+  });
+  t.after(() => floating.dispose());
+  floating.setRole('gemini', 'Gemini fixture', '未提供');
+  floating.setVisible(true);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  proc.stdout.write(JSON.stringify({type: 'ready'}) + '\n');
+  for (let i = 0; i < 24; i++) proc.stdout.write(JSON.stringify({type: 'tap', combo: false, source: 'pet'}) + '\n');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(said.length, 24);
+  assert.ok(new Set(said).size >= 5);
+  for (const text of said) assert.doesNotMatch(text, /\{[a-zA-Z_]\w*\}/);
 });

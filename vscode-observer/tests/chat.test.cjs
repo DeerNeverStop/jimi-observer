@@ -219,3 +219,34 @@ test('stop and tab close cancel only their own request and stale chunks cannot e
   await tick();
   assert.ok(!JSON.stringify(panel.states).includes('迟到'));
 });
+
+test('the question names the file, lines and language and fences code safely', async () => {
+  const m = model('gemini'), f = fixture([m], 'local/gemini');
+  await f.chat.ask({selections: ['const a = 1;'], file: 'src/a.ts', languageId: 'typescript', lines: [[3, 3]]});
+  assert.equal(m.calls[0].messages[0].text, '帮我看看\n\n文件：src/a.ts · 第 3 行 · typescript\n\n```typescript\nconst a = 1;\n```');
+  await f.chat.ask({selections: ['x', 'has ```inner``` fence\n'], file: 'docs/a.md', languageId: 'markdown', lines: [[1, 2], [5, 5]]});
+  assert.equal(m.calls[1].messages[0].text,
+    '帮我看看\n\n文件：docs/a.md · markdown\n\n选区 1 · 第 1-2 行\n```markdown\nx\n```\n\n选区 2 · 第 5 行\n````markdown\nhas ```inner``` fence\n````');
+});
+
+test('streaming posts only what the answer gained and the page can ask for a full state again', async () => {
+  const m = model('claude'), f = fixture([m], 'local/claude');
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  m.sendRequest = async () => ({text: (async function* () {
+    yield 'A'; await wait(90);
+    yield 'B'; yield 'C'; await wait(90);
+    yield 'D';
+  })()});
+  const selection = 'S'.repeat(5000);
+  await f.chat.ask({selections: [selection]});
+  const panel = f.panels[0];
+  const appends = panel.states.filter(s => s.type === 'append');
+  assert.deepEqual(appends.map(a => [a.index, a.from, a.text]), [[1, 1, 'BC']]);
+  const full = panel.states.filter(s => s.type === 'state' && s.messages.length === 2);
+  assert.equal(full.length, 2, 'while answering, full states only for the first chunk and the end');
+  assert.equal(full.at(-1).messages[1].text, 'ABCD');
+  assert.equal(full.at(-1).busy, false);
+  panel.send({type: 'resync'});
+  assert.equal(panel.states.at(-1).type, 'state');
+  assert.equal(panel.states.at(-1).messages[1].text, 'ABCD');
+});

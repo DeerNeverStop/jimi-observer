@@ -90,6 +90,7 @@ function installFixture(t) {
       cp[method] = function(command,args,...opts) {
         const name = path.basename(command).toLowerCase();
         const type = command === process.execPath && args.includes('--serve') ? 'controller' :
+          command === process.execPath && args.includes('--open') ? 'launcher' :
           name === 'powershell.exe' && args.includes(path.join(__dirname,'panel.ps1')) ? 'wpf' : 'unexpected-program';
         audit(type,name);
         if (type === 'unexpected-program') throw new Error('Unexpected external program: ' + name);
@@ -187,6 +188,46 @@ test('concurrent opens share a native panel and preserve Gemini and Codex conver
     assert.ok(events.some(e => e.type === 'ipc'));
     assert.equal(events.filter(e => e.type === 'wpf').length,1);
     assert.ok(events.every(e => ['ipc','wpf','controller'].includes(e.type)));
+});
+
+async function waitFor(check, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 50))) {
+    const value = check();
+    if (value) return value;
+  }
+  return check();
+}
+
+test('a panel that fails at runtime leaves its error in panel.log and the failure names the log',
+  {skip:process.platform !== 'win32'}, async t => {
+    const {dir,cli} = installFixture(t);
+    fs.writeFileSync(path.join(dir,'panel.ps1'), `[Console]::Error.WriteLine('XAML parse failed: fixture'); exit 3`);
+    const log = path.join(dir,'panel.log');
+    await assert.rejects(cli('--open','codex'), e => e.stderr.includes(log));
+    const text = await waitFor(() => fs.existsSync(log) && /XAML parse failed: fixture/.test(fs.readFileSync(log,'utf8')) && fs.readFileSync(log,'utf8'));
+    assert.match(text,/XAML parse failed: fixture/);
+    assert.match(text,/代码 3/);
+});
+
+test('--launch hands the Start menu request to a hidden process and returns at once',
+  {skip:process.platform !== 'win32'}, async t => {
+    const {dir,cli,log} = installFixture(t);
+    fs.writeFileSync(path.join(dir,'panel.ps1'), `
+      while ($null -ne ($line=[Console]::ReadLine())) {
+        $msg=$line|ConvertFrom-Json
+        if ($msg.kind -eq 'close') {return}
+        if ($msg.kind -eq 'show') {
+          [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'shown.jsonl'),(@{host=$msg.host}|ConvertTo-Json -Compress)+[Environment]::NewLine)
+          [Console]::WriteLine((@{op='shown';id=$msg.id}|ConvertTo-Json -Compress))
+        }
+      }
+    `);
+    const started = Date.now();
+    assert.equal((await cli('--launch','claude')).stdout.trim(),'');
+    assert.ok(Date.now() - started < 5000);
+    assert.deepEqual(await waitFor(() => log('shown.jsonl').length && log('shown.jsonl')),[{host:'claude'}]);
+    assert.deepEqual([...new Set(log('events.jsonl').map(e => e.type))].sort(),['controller','ipc','launcher','wpf']);
+    await assert.rejects(cli('--launch','someone'));
 });
 
 test('a delayed refresh can only query the host of the current right click',

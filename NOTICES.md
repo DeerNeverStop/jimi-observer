@@ -16,4 +16,6 @@
 
 公开版的 Gemini 面板通过官方 MCP Apps 接口运行。Google 的 Antigravity 附加条款第 6 条区分受支持的扩展机制和修改客户端运行时。这里提供插件代码和插件素材，宿主软件由用户从各厂商处取得。[Google 条款](https://antigravity.google/terms) · [MCP Apps 文档](https://antigravity.google/docs/mcp-apps/)
 
+VS Code 扩展的 Windows 窗内模式则会修改客户端安装文件：用户在首次启动的提示中选择「启用」后，扩展才会改写 VS Code 安装目录中的 `workbench.html`，并更新 `product.json` 中对应的校验值。VS Code 更新换回原文件后，扩展会为已同意的用户自动重新写入。选择「暂不」时只使用独立浮层，不改动这些文件。随时可用命令「基米：还原 VS Code 原始窗口文件」恢复，卸载扩展时也会自动还原。macOS 版和其他平台不修改 VS Code 的文件。
+
 Claude、Codex、GPT、Gemini、Antigravity 和 Visual Studio Code 等名称用于说明兼容的软件，相关商标归各自权利人所有。本项目由社区独立维护。

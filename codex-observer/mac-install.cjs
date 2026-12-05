@@ -39,7 +39,10 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const owner = 'jimi-observer-macos-marketplace-v1\n';
 const marketFile = '.agents/plugins/marketplace.json';
 
-function createMacMarket(home, repository, files, executable = process.execPath) {
+// A managed copy of the local marketplace under CODEX_HOME, so the
+// registration survives moving or deleting the extracted download. macOS pins
+// Node in .mcp.json for Dock-launched clients; pass null to keep "node".
+function createMacMarket(home, repository, files, executable = require('../macos/runtime.cjs').stableNodePath()) {
   const root = path.join(home, 'jimi-observer-marketplace');
   const plugin = path.join(repository, 'codex-observer');
   const marker = path.join(root,'.jimi-owner');
@@ -80,7 +83,7 @@ function createMacMarket(home, repository, files, executable = process.execPath)
 
   function payload(name) {
     const bytes = fs.readFileSync(path.join(plugin,name));
-    if (name !== '.mcp.json') return bytes;
+    if (name !== '.mcp.json' || !executable) return bytes;
     const config = JSON.parse(bytes);
     config.mcpServers['codex-observer'].command = executable;
     return Buffer.from(JSON.stringify(config,null,2)+'\n');
@@ -161,7 +164,9 @@ function createMacMarket(home, repository, files, executable = process.execPath)
       if (sha(raw) !== item.name) continue;
       const {hashes,market} = JSON.parse(raw);
       const parents = new Set();
-      for (const name of files) {
+      // An older release may have shipped files this one no longer lists.
+      for (const name of Object.keys(hashes || {})) {
+        if (path.isAbsolute(name) || name.split(/[\\/]/).includes('..')) continue;
         const file = path.join(dir,'codex-observer',name);
         if (regularPath(file) && fs.existsSync(file) && fs.lstatSync(file).isFile() && sha(fs.readFileSync(file)) === hashes[name]) fs.unlinkSync(file);
         for (let d = path.dirname(file); d !== dir; d = path.dirname(d)) parents.add(d);

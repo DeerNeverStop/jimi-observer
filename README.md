@@ -1,6 +1,6 @@
 # 基米观察台 · Jimi Observer
 
-给 Claude Desktop、Codex 和 Google Antigravity 配一个会接话的编程搭档。Claude 大小姐和 GPT 白龙娘在 Windows 和 macOS 上跟随各自的宿主窗口；基米猫娘住在 Antigravity 的 MCP Apps 侧栏里。另有一个可以单独安装的 VS Code 状态栏扩展。
+给 Claude Desktop、Codex 和 Google Antigravity 配一个会接话的编程搭档。Claude 大小姐和 GPT 白龙娘在 Windows 和 macOS 上跟随各自的宿主窗口；基米猫娘住在 Antigravity 的 MCP Apps 侧栏里。另有一个可以单独安装的 VS Code 扩展，在编辑器右下角放一个角色挂件。它在 Windows 上有一个可选的窗内模式，会改写 VS Code 的安装文件，只有你同意后才会启用，详见下文。
 
 ![Claude 与基米的日常、低额度、耗尽和复活立绘](./docs/Claude与Gemini额度差分.png)
 
@@ -10,9 +10,11 @@
 
 | 平台 | 下载与启动 |
 | --- | --- |
-| macOS 14 或更高，Apple Silicon 或 Intel | 下载 `jimi-observer-macos-universal-1.5.0.zip`。在解压出的 `jimi-observer` 目录运行 `node setup.cjs`，也可双击 `macos/install.command`。原生挂件已编译进发布包。 |
-| Windows | 下载 `jimi-observer-windows-1.5.0.zip`，双击 `一键安装全部插件.bat`。 |
-| VS Code 桌面版 1.135 或更高 | 下载同一 Release 的 `jimi-companion-0.2.0.vsix`，在扩展菜单中选择「从 VSIX 安装…」。 |
+| macOS 14 或更高，Apple Silicon 或 Intel | 下载文件名含 `macos-universal` 的 ZIP。在终端进入解压出的 `jimi-observer` 目录，运行 `node setup.cjs`。原生挂件已编译进发布包。也可以双击 `macos/install.command`，但 macOS 可能先拦截一次，见下方说明。 |
+| Windows | 下载文件名含 `windows` 的 ZIP，双击 `一键安装全部插件.bat`。 |
+| VS Code 桌面版 1.135 或更高 | 下载同一 Release 里以 `jimi-companion` 开头的 `.vsix` 文件，在扩展菜单中选择「从 VSIX 安装…」。 |
+
+Release 页面的文件名带有版本号，以页面上实际列出的为准。
 
 两种桌面平台都需要 Node.js 22.13 或更新版本。整合安装会依次配置三个宿主，安装后重新打开正在使用的宿主。也可以只装自己用的那一端。
 
@@ -24,11 +26,15 @@
 
 安装后运行 `node setup.cjs --doctor` 做体检，`node setup.cjs --uninstall` 卸载。单装某一端时，给该端的安装命令追加同样的参数。macOS 的共享运行文件位于 `~/Library/Application Support/JimiObserver`。如果从 Git 源码安装，编译原生组件还需要 Apple Command Line Tools。[macOS 使用与构建说明](./macos/README.md)
 
+**macOS 拦截了 install.command 怎么办**　安装脚本没有 Apple 公证。双击后如果提示「无法验证开发者」或「Apple 无法检查其是否包含恶意软件」，先关闭提示，不要选「移到废纸篓」。macOS 15 或更高版本到「系统设置 → 隐私与安全性」，在页面底部点「仍要打开」并确认。macOS 14 可以按住 Control 点按 `install.command`，选「打开」后再点「打开」。也可以在终端输入 `xattr -dr com.apple.quarantine `（末尾留一个空格），把解压出的 `jimi-observer` 文件夹拖进终端窗口后回车，去掉下载标记再双击。最省事的还是直接在终端运行 `node setup.cjs`，这样不会被拦截。
+
+**VS Code 扩展会改动什么**　扩展默认不改动 VS Code 本身：Windows 和 macOS 上使用独立浮层挂件，其他平台使用状态栏头像。Windows 上首次启动时会询问是否启用窗内模式，可以选「启用」或「暂不」。选择启用后，扩展会改写 VS Code 安装目录中的工作台页面 `workbench.html`，并同步更新 `product.json` 里的校验值，让角色直接画在编辑器窗口里。VS Code 更新会换回原文件，之后扩展会按你之前的选择自动重新写入。随时可以按 F1 运行「基米：还原 VS Code 原始窗口文件」恢复原样，卸载扩展时也会自动还原。macOS 版不会修改 VS Code 的文件。[VS Code 使用说明](./vscode-observer/README.md)
+
 ## 怎么玩
 
-- **Claude、Codex**　单击听首句，8 秒内再点听接话。1.5 秒内三连戳有专属反应；中键可收起，右键查看当前宿主的用量。各自的有效额度降到 20% 以下时头晕，归零时倒下，见过同一额度窗口恢复后复活。
+- **Claude、Codex**　单击听首句，8 秒内再点听接话。1.5 秒内三连戳有专属反应；中键可收起，右键查看当前宿主的用量，Mac 上按住 Control 单击也可以。各自的有效额度降到 20% 以下时头晕，归零时倒下，见过同一额度窗口恢复后复活。
 - **Gemini**　在 Antigravity 的侧栏选择「＋ → 插件 → 基米小屋」，也可以让助手「打开基米小屋」。公开版通过官方 MCP Apps 面板加载。模型余额请到 Antigravity 的 **Settings → Models** 查看。侧栏没有实时账户余额，额度差分可供预览。[Gemini 使用说明](./gemini-observer/README.md)
-- **VS Code**　窗口右下角常驻角色挂件（支持 0 延迟窗内原生 DOM 模式与独立浮层回退）：左键听对白与三连戳，右键查看当前模型与额度，或选中代码点「帮我看看」在编辑器旁打开专用对话页。[VS Code 使用说明](./vscode-observer/README.md)
+- **VS Code**　窗口右下角常驻角色挂件：左键听对白与三连戳，右键查看当前模型与额度，或选中代码点「帮我看看」在编辑器旁打开专用对话页。默认是独立浮层；Windows 上同意启用窗内模式后，角色改为画在编辑器窗口里。[VS Code 使用说明](./vscode-observer/README.md)
 
 [听点击和三连音效](./docs/Gemini点击与三连试听.wav) · [Claude 使用说明](./claude-observer/README.md) · [Codex 使用说明](./codex-observer/README.md)
 

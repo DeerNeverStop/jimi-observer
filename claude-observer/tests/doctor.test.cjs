@@ -33,6 +33,30 @@ test('closing MCP stdin flushes large resource replies and the status response b
   assert.equal(responses[12].result.structuredContent.view,'status');
 });
 
+test('initialize answers with a protocol version this server knows and tools describe their defaults', {timeout:15000}, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'claude-mcp-proto-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const ask = async version => {
+    const child = spawn(process.execPath,[path.join(__dirname,'..','server','mcp_server.cjs'),'--no-widget'],{
+      env:{...process.env,CLAUDE_OBSERVER_DATA_DIR:dir,CLAUDE_DESKTOP_DATA_DIR:dir,CLAUDE_CONFIG_DIR:dir}, stdio:['pipe','pipe','pipe'], windowsHide:true
+    });
+    let text = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { text += chunk; });
+    const closed = once(child,'close');
+    child.stdin.end([{id:1,method:'initialize',params:{protocolVersion:version}},{id:2,method:'tools/list'}]
+      .map(m=>JSON.stringify({jsonrpc:'2.0',...m})).join('\n')+'\n');
+    await closed;
+    return text.trim().split('\n').map(line=>JSON.parse(line));
+  };
+  for (const version of ['2024-11-05','2025-06-18','2025-11-25']) assert.equal((await ask(version))[0].result.protocolVersion,version);
+  const [init, list] = await ask('2099-01-01');
+  assert.equal(init.result.protocolVersion,'2025-11-25');
+  const daily = list.result.tools.find(tool=>tool.name==='claude_observer_daily_tokens');
+  assert.match(daily.description,/默认 126 天/);
+  assert.match(daily.inputSchema.properties.days.description,/默认 126/);
+});
+
 test('a doctor probe neither replaces nor removes the active widget endpoint', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-doctor-endpoint-'));
   const prior = process.env.CLAUDE_OBSERVER_DATA_DIR;

@@ -18,7 +18,7 @@ test('Darwin installer keeps other MCPs, works without Qt and removes only its o
     "Object.defineProperty(process, 'platform', {value:'darwin'});",
     "const fs=require('node:fs');",
     "const call=op=>role=>{if(role!=='claude') throw Error('incorrect role');fs.appendFileSync("+JSON.stringify(calls)+",op+'\\n');};",
-    "require.cache["+JSON.stringify(runtimePath)+"]={exports:{installRuntime:call('install'),checkRuntime:call('check'),removeRuntime:call('remove')}};",
+    "require.cache["+JSON.stringify(runtimePath)+"]={exports:{installRuntime:call('install'),checkRuntime:call('check'),removeRuntime:call('remove'),stableNodePath:()=>process.execPath}};",
     "require.cache["+JSON.stringify(path.join(src,'server','python_runtime.cjs'))+"]={exports:{findPythonWithPySide6(){throw Error('macOS requested Python')}}};"
   ].join('\n'));
   const env = {...process.env, CLAUDE_OBSERVER_NO_WIDGET:'1'};
@@ -50,15 +50,27 @@ test('Darwin installer keeps other MCPs, works without Qt and removes only its o
   assert.match(doctor.stdout,/\[PASS\] macos_companion/);
   const skill=path.join(env.CLAUDE_CONFIG_DIR,'skills','claude-observer','SKILL.md');
   assert.equal(fs.existsSync(skill),true);
-  config.mcpServers['claude-observer'].args=['/different/source/server.cjs'];
-  fs.writeFileSync(file,JSON.stringify(config));
-  assert.equal(run('--uninstall').status,0);
-  assert.equal(fs.existsSync(skill),true);
-  config.mcpServers['claude-observer'].args=[path.join(src,'server','mcp_server.cjs')];
-  fs.writeFileSync(file,JSON.stringify(config));
+  const ours=config.mcpServers['claude-observer'];
+  const older='/older/extraction/claude-observer/server/mcp_server.cjs';
+  // Another program's registration, and this product's registration for another JimiObserver home, stay.
+  for (const kept of [{command:'other-observer',args:['/different/source/server.cjs']},
+    {...ours,args:[older],env:{...ours.env,JIMI_OBSERVER_HOME:path.join(dir,'other-home')}}]) {
+    fs.writeFileSync(file,JSON.stringify({...config,mcpServers:{other,'claude-observer':kept}}));
+    const result=run('--uninstall');
+    assert.equal(result.status,0,result.stderr);
+    assert.match(result.stdout,/已保留其他来源/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)).mcpServers['claude-observer'],kept);
+    assert.equal(fs.existsSync(skill),true);
+  }
+  // Uninstalling from a newer folder also removes the registration an older extraction folder made,
+  // the shared runtime and the derived caches; personal settings remain.
+  const state=env.CLAUDE_OBSERVER_DATA_DIR;
+  for (const name of ['index_cache.json','mcp.log','widget_prefs.json']) fs.writeFileSync(path.join(state,name),'{}');
+  fs.writeFileSync(file,JSON.stringify({...config,mcpServers:{other,'claude-observer':{...ours,args:[older]}}}));
   assert.equal(run('--uninstall').status,0);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)).mcpServers,{other});
   assert.equal(fs.existsSync(skill),false);
+  assert.deepEqual(fs.readdirSync(state),['widget_prefs.json']);
   assert.deepEqual(fs.readFileSync(calls,'utf8').trim().split(/\r?\n/),['install','check','remove']);
 });
 

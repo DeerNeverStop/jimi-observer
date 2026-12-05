@@ -1,14 +1,23 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const INDEX_CACHE_VERSION = 2;
+const INDEX_CACHE_VERSION = 3; // v3: usage counted once per API response, across files
 const DEFAULT_CONTEXT_WINDOW = 200000;
 const LONG_CONTEXT_WINDOW = 1000000;
 const MAX_SYNC_COLD_BYTES = 18 * 1024 * 1024; // Keep cold start < 150ms even on 33GB corpora
+const BACKFILL_SLICE_BYTES = 8 * 1024 * 1024; // Per background tick, so huge logs never block the HTTP listener
 const MAX_LINE_JSON_PARSE = 2 * 1024 * 1024;
+// A turn only ends with an assistant end_turn; until then silence means a long generation or a running tool.
+const MODEL_REPLY_GRACE_MS = 3 * 60 * 1000;
+const RUNNING_TOOL_GRACE_MS = 10 * 60 * 1000;
+const INTERACTIVE_TOOL_RE = /^(AskUserQuestion|ExitPlanMode|EnterPlanMode)$/i;
+// Built-in tools that never show a permission prompt, whatever the permission mode.
+const NO_PROMPT_TOOL_RE = /^(Agent|Task|TaskOutput|TaskStop|TaskCreate|TaskGet|TaskList|TaskUpdate|BashOutput|KillShell|KillBash|Read|Glob|Grep|LS|NotebookRead|TodoRead|TodoWrite|ToolSearch|ListMcpResourcesTool|ReadMcpResourceTool|SendMessage|Monitor|LSP)$/i;
+const EDIT_TOOL_RE = /^(Edit|MultiEdit|Write|NotebookEdit)$/i;
 
 function safeStat(p) {
   try {
@@ -194,6 +203,56 @@ function classifyToolWaitKind(toolName) {
   return { kind: 'permission', label: `${toolName} 操作待确认` };
 }
 
+// A pending tool_use is written before the tool runs, so only calls the session would actually
+// stop and ask about may be reported as waiting. auto lets the classifier allow/deny without asking.
+function mayAwaitApproval(toolName, mode, autoApproved) {
+  const name = String(toolName || '');
+  if (NO_PROMPT_TOOL_RE.test(name) || autoApproved?.[name]) return false;
+  if (mode === 'bypassPermissions' || mode === 'dontAsk' || mode === 'auto') return false;
+  return !(mode === 'acceptEdits' && EDIT_TOOL_RE.test(name));
+}
+
+// Claude Code writes one API response as several lines (thinking/text/tool_use) repeating the same
+// usage, and resumed/forked sessions copy earlier responses into the new file. Key each response once;
+// the usage numbers are part of the key so a proxy that reuses message ids cannot merge real requests.
+function usageKey(obj, msg, inp, cc, cr, out) {
+  const id = typeof msg.id === 'string' ? msg.id : '';
+  const req = typeof obj.requestId === 'string' ? obj.requestId : '';
+  if (!id && !req) return '';
+  return shortKey(`${id}|${req}|${inp},${cc},${cr},${out}`);
+}
+
+function shortKey(raw) {
+  return crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 12);
+}
+
+// row: [dayKey] for a user prompt, or [dayKey, model, input, cacheCreate, cacheRead, output] for a response.
+function addDailyUsage(entry, dayKey, model, inp, cc, cr, out) {
+  if (!dayKey) return;
+  const d = (entry.dailyUsage[dayKey] ||= {
+    input: 0,
+    cacheCreate: 0,
+    cacheRead: 0,
+    output: 0,
+    total: 0,
+    rounds: 0,
+    steps: 0,
+    models: {}
+  });
+  if (model === undefined) {
+    d.rounds += 1;
+    return;
+  }
+  const total = inp + cc + cr + out;
+  d.input += inp;
+  d.cacheCreate += cc;
+  d.cacheRead += cr;
+  d.output += out;
+  d.total += total;
+  d.steps += 1;
+  d.models[model] = (d.models[model] || 0) + total;
+}
+
 // Fast raw line filter: skips ~85% of bytes (data-flow-records, api-request-blob, queue-operation, etc.) before JSON.parse
 function isInterestingJsonlLine(line) {
   if (!line || line.length < 20 || line.charCodeAt(0) !== 123) return false;
@@ -251,6 +310,7 @@ class ClaudeTelemetryEngine {
     this.desktopByCliId = new Map();
 
     this.fileCache = new Map(); // filePath -> parsed entry
+    this.usageOwners = new Map(); // usage key -> filePath whose dailyUsage counts that response
     this.backfillQueue = []; // older main files hydrated incrementally without blocking
     this.backfillTimer = null;
 
@@ -274,11 +334,52 @@ class ClaudeTelemetryEngine {
       return;
     }
     for (const [fp, entry] of Object.entries(raw.files)) {
-      if (entry && typeof entry === 'object' && entry.id) {
-        this.fileCache.set(fp, entry);
+      if (!entry || typeof entry !== 'object' || !entry.id) continue;
+      const keys = Object.keys(entry.usageIds || {});
+      if (keys.some((k) => this.usageOwners.has(k))) continue; // inconsistent cache: re-parse this file
+      for (const k of keys) this.usageOwners.set(k, fp);
+      this.fileCache.set(fp, entry);
+    }
+    this._adoptOrphanUsage();
+    this._rebuildHotFiles();
+  }
+
+  // Daily/heatmap totals count a response or prompt in one file only; a session's own totals keep its copies.
+  _countDaily(entry, key, row, claims) {
+    const owner = key ? this.usageOwners.get(key) : '';
+    if (owner && owner !== entry.filePath && this.fileCache.has(owner)) {
+      entry.sharedUsage[key] = row;
+      return;
+    }
+    if (key) {
+      entry.usageIds[key] = 1;
+      if (claims) claims.push(key);
+    }
+    addDailyUsage(entry, ...row);
+  }
+
+  _releaseUsage(filePath, usageIds, keep = null) {
+    let released = false;
+    for (const key of Object.keys(usageIds || {})) {
+      if (keep?.[key] || this.usageOwners.get(key) !== filePath) continue;
+      this.usageOwners.delete(key);
+      released = true;
+    }
+    return released;
+  }
+
+  // A response skipped as a copy is counted by its holder once the owning file vanishes or no longer has it.
+  _adoptOrphanUsage() {
+    for (const entry of this.fileCache.values()) {
+      for (const [key, row] of Object.entries(entry.sharedUsage || {})) {
+        const owner = this.usageOwners.get(key);
+        if (owner && owner !== entry.filePath && this.fileCache.has(owner)) continue;
+        delete entry.sharedUsage[key];
+        entry.usageIds[key] = 1;
+        this.usageOwners.set(key, entry.filePath);
+        addDailyUsage(entry, ...row);
       }
     }
-    this._rebuildHotFiles();
   }
 
   _rebuildHotFiles() {
@@ -562,12 +663,18 @@ class ClaudeTelemetryEngine {
       cwd: '',
       firstUserPrompt: '',
       model: '',
+      permissionMode: '',
+      hydrating: false,
       lastStopReason: '',
       lastEventType: '',
       lastUserAtMs: 0,
       lastAssistantAtMs: 0,
       lastApiReqAtMs: 0,
+      turnEndedAtMs: 0,
       pendingToolCalls: {},
+      autoApprovedTools: {},
+      usageIds: {}, // keys of this file's unique responses/prompts that it counts in dailyUsage
+      sharedUsage: {}, // key -> daily row (see addDailyUsage) of a copy counted by another file
       recentUserPrompts: [],
       modifiedFiles: [],
       recentCommands: [],
@@ -605,7 +712,7 @@ class ClaudeTelemetryEngine {
     };
   }
 
-  _processJsonlLine(entry, line) {
+  _processJsonlLine(entry, line, claims = null) {
     if (!isInterestingJsonlLine(line)) return;
 
     // Fast path for huge user tool_result lines (> 64KB): clear pending tools & count bytes without full parse overhead
@@ -661,7 +768,9 @@ class ClaudeTelemetryEngine {
     const role = msg.role || type;
 
     if (role === 'user' && type === 'user') {
+      if (typeof obj.permissionMode === 'string' && obj.permissionMode) entry.permissionMode = obj.permissionMode;
       const content = msg.content;
+      const decision = obj.permissionDecision;
       let hasToolResult = false;
       let hasRealUserText = false;
       let textJoined = '';
@@ -675,7 +784,13 @@ class ClaudeTelemetryEngine {
           if (!block || typeof block !== 'object') continue;
           if (block.type === 'tool_result') {
             hasToolResult = true;
-            if (block.tool_use_id && entry.pendingToolCalls[block.tool_use_id]) {
+            const pending = block.tool_use_id && entry.pendingToolCalls[block.tool_use_id];
+            if (pending) {
+              // An MCP tool or WebSearch allowed by a saved rule runs unprompted from then on.
+              if (decision?.decision === 'accept' && decision.source === 'config' && decision.reasonType === 'rule' &&
+                  /^(mcp__|WebSearch$)/.test(pending.name)) {
+                (entry.autoApprovedTools ||= {})[pending.name] = 1;
+              }
               delete entry.pendingToolCalls[block.tool_use_id];
             }
             const resLen =
@@ -693,29 +808,30 @@ class ClaudeTelemetryEngine {
         }
       }
 
-      entry.lastUserAtMs = validTs;
-      entry.lastEventType = hasToolResult && !hasRealUserText ? 'tool_result' : 'user';
+      const lead = textJoined.trimStart();
+      const interrupted = lead.startsWith('[Request interrupted by user');
+      // Local slash commands (/model, /cost…) and their output get no model reply.
+      const localCommand = /^<(command-name|local-command-[a-z-]+)>/i.test(lead);
+      // Text Claude Code adds on the user's behalf: skills, hooks, peer/task notifications, compaction summaries.
+      const injected = obj.isMeta === true || obj.isCompactSummary === true || obj.promptSource === 'system' ||
+        /^(task-notification|peer)$/.test(obj.origin?.kind || '') || /^<task-notification>/i.test(lead);
 
-      if (hasRealUserText) {
+      entry.lastUserAtMs = validTs;
+      if (interrupted) entry.pendingToolCalls = {};
+      entry.lastEventType = interrupted ? 'interrupted' : localCommand ? 'local-command'
+        : hasToolResult && !hasRealUserText ? 'tool_result' : 'user';
+
+      if (hasRealUserText && !interrupted && !localCommand && !injected) {
         const snippet = summarizeText(textJoined, 120);
         if (snippet) {
           entry.rounds += 1;
           if (!entry.firstUserPrompt) entry.firstUserPrompt = snippet;
           entry.recentUserPrompts.push(snippet);
           if (entry.recentUserPrompts.length > 8) entry.recentUserPrompts.shift();
-          const dayKey = formatLocalDateKey(validTs);
-          if (dayKey) {
-            const d = (entry.dailyUsage[dayKey] ||= {
-              input: 0,
-              cacheCreate: 0,
-              cacheRead: 0,
-              output: 0,
-              total: 0,
-              rounds: 0,
-              steps: 0,
-              models: {}
-            });
-            d.rounds += 1;
+          // Resumed sessions copy earlier prompts with their uuid.
+          const key = typeof obj.uuid === 'string' && obj.uuid ? shortKey(`prompt|${obj.uuid}`) : '';
+          if (!key || !(entry.usageIds[key] || entry.sharedUsage[key])) {
+            this._countDaily(entry, key, [formatLocalDateKey(validTs)], claims);
           }
         }
       }
@@ -729,6 +845,7 @@ class ClaudeTelemetryEngine {
       }
       if (typeof msg.stop_reason === 'string') {
         entry.lastStopReason = msg.stop_reason;
+        if (msg.stop_reason === 'end_turn') entry.turnEndedAtMs = validTs;
       }
 
       const content = Array.isArray(msg.content) ? msg.content : [];
@@ -780,8 +897,10 @@ class ClaudeTelemetryEngine {
         const out = Math.max(0, Number(u.output_tokens) || 0);
         const think = Math.max(0, Number(u.output_tokens_details?.thinking_tokens) || 0);
         const stepTotal = inp + cc + cr + out;
+        const key = stepTotal > 0 ? usageKey(obj, msg, inp, cc, cr, out) : '';
+        const repeat = Boolean(key && (entry.usageIds[key] || entry.sharedUsage[key]));
 
-        if (stepTotal > 0) {
+        if (stepTotal > 0 && !repeat) {
           entry.steps += 1;
           entry.latestInputTokens = inp;
           entry.latestCacheCreationTokens = cc;
@@ -809,27 +928,7 @@ class ClaudeTelemetryEngine {
             }
           }
 
-          const dayKey = formatLocalDateKey(validTs);
-          if (dayKey) {
-            const d = (entry.dailyUsage[dayKey] ||= {
-              input: 0,
-              cacheCreate: 0,
-              cacheRead: 0,
-              output: 0,
-              total: 0,
-              rounds: 0,
-              steps: 0,
-              models: {}
-            });
-            d.input += inp;
-            d.cacheCreate += cc;
-            d.cacheRead += cr;
-            d.output += out;
-            d.total += stepTotal;
-            d.steps += 1;
-            const mKey = entry.model || 'unknown';
-            d.models[mKey] = (d.models[mKey] || 0) + stepTotal;
-          }
+          this._countDaily(entry, key, [formatLocalDateKey(validTs), entry.model || 'unknown', inp, cc, cr, out], claims);
         }
       }
 
@@ -841,14 +940,16 @@ class ClaudeTelemetryEngine {
     }
   }
 
-  _updateFileIncremental(filePath, projectDirName, st) {
-    let entry = this.fileCache.get(filePath);
-    if (entry && entry.size === st.size && entry.mtimeMs === st.mtimeMs) {
+  // maxBytes > 0 reads one slice and leaves the entry `hydrating` until a later call reaches the end.
+  _updateFileIncremental(filePath, projectDirName, st, maxBytes = 0) {
+    const prev = this.fileCache.get(filePath);
+    if (prev && !prev.hydrating && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
       return { changed: false, bytesRead: 0 };
     }
-    if (!entry || st.size < entry.offset) {
-      entry = this._createEmptyEntry(filePath, projectDirName);
-    }
+    const reset = !prev || st.size < prev.offset;
+    // Parse a copy and commit only after the read succeeds, so an I/O error mid-file cannot count lines twice.
+    const entry = reset ? this._createEmptyEntry(filePath, projectDirName) : structuredClone(prev);
+    const claims = [];
 
     let fd = null;
     let totalRead = 0;
@@ -856,10 +957,14 @@ class ClaudeTelemetryEngine {
       fd = fs.openSync(filePath, 'r');
       const CHUNK_SIZE = 512 * 1024;
       const buf = Buffer.allocUnsafe(CHUNK_SIZE);
-      let pos = entry.offset;
+      const start = entry.offset;
+      const stopAt = maxBytes > 0 ? start + maxBytes : Infinity;
+      let pos = start;
       let carry = '';
 
       while (pos < st.size) {
+        // Stop at a line boundary past the cap; a single line longer than the cap still completes.
+        if (pos >= stopAt && pos - Buffer.byteLength(carry, 'utf8') > start) break;
         const toRead = Math.min(CHUNK_SIZE, st.size - pos);
         const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
         if (bytesRead <= 0) break;
@@ -870,19 +975,20 @@ class ClaudeTelemetryEngine {
         carry = lines.pop() || '';
         for (const rawLine of lines) {
           const line = rawLine.trim();
-          if (line) this._processJsonlLine(entry, line);
+          if (line) this._processJsonlLine(entry, line, claims);
         }
       }
 
+      const atEnd = pos >= st.size;
       const tailTrim = carry.trim();
       let consumedOffset = pos - Buffer.byteLength(carry, 'utf8');
-      if (tailTrim) {
+      if (tailTrim && atEnd) {
         if (!isInterestingJsonlLine(tailTrim)) {
           consumedOffset = pos;
         } else {
           try {
             JSON.parse(tailTrim);
-            this._processJsonlLine(entry, tailTrim);
+            this._processJsonlLine(entry, tailTrim, claims);
             consumedOffset = pos;
           } catch {
             // Partial write in progress; retry on next poll
@@ -893,9 +999,13 @@ class ClaudeTelemetryEngine {
       entry.offset = consumedOffset;
       entry.size = st.size;
       entry.mtimeMs = st.mtimeMs;
+      entry.hydrating = !atEnd;
       if (!entry.lastEventAtMs) entry.lastEventAtMs = st.mtimeMs;
       if (!entry.createdAtMs) entry.createdAtMs = st.birthtimeMs || st.mtimeMs;
+      const released = reset && prev ? this._releaseUsage(filePath, prev.usageIds, entry.usageIds) : false;
+      for (const key of claims) this.usageOwners.set(key, filePath);
       this.fileCache.set(filePath, entry);
+      if (released) this._adoptOrphanUsage();
       return { changed: true, bytesRead: totalRead };
     } catch {
       return { changed: false, bytesRead: totalRead };
@@ -910,17 +1020,15 @@ class ClaudeTelemetryEngine {
     if (this.backfillTimer || this.backfillQueue.length === 0) return;
     this.backfillTimer = setTimeout(() => {
       this.backfillTimer = null;
-      const item = this.backfillQueue.shift();
-      if (item) {
-        const st = safeStat(item.fp);
-        if (st) {
-          const res = this._updateFileIncremental(item.fp, item.projectDirName, st);
-          if (res.changed) {
-            this.stateVersion += 1;
-            this.dailyCache = { key: '', data: null };
-            this._scheduleSaveIndexCache();
-          }
-        }
+      const item = this.backfillQueue[0];
+      const st = item ? safeStat(item.fp) : null;
+      const res = st ? this._updateFileIncremental(item.fp, item.projectDirName, st, BACKFILL_SLICE_BYTES) : null;
+      // A huge log stays at the head of the queue and is read one slice per tick.
+      if (!res?.changed || !this.fileCache.get(item.fp)?.hydrating) this.backfillQueue.shift();
+      if (res?.changed) {
+        this.stateVersion += 1;
+        this.dailyCache = { key: '', data: null };
+        this._scheduleSaveIndexCache();
       }
       if (this.backfillQueue.length > 0) {
         this._scheduleBackfill();
@@ -986,7 +1094,7 @@ class ClaudeTelemetryEngine {
         if (!fullFileScan && !dirChanged && cached && !this.hotFiles.has(fp)) continue;
         const st = safeStat(fp);
         if (!st || st.size === 0) continue;
-        const needsRead = !cached || cached.size !== st.size || cached.mtimeMs !== st.mtimeMs;
+        const needsRead = !cached || cached.hydrating || cached.size !== st.size || cached.mtimeMs !== st.mtimeMs;
         if (needsRead) {
           this.hotFiles.add(fp);
           const deltaBytes = cached && st.size >= cached.offset ? st.size - cached.offset : st.size;
@@ -1009,8 +1117,9 @@ class ClaudeTelemetryEngine {
 
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
-      // Always synchronously parse top 3 hottest conversations (or within sync byte budget)
-      if (i < 3 || syncBytes + c.deltaBytes <= syncBudget) {
+      // Stay within the byte budget so a cold start never blocks the HTTP listener on a huge log; the
+      // background slices hydrate the rest hottest-first. Callers without backfill need the top 3 now.
+      if ((options.noBackfill && i < 3) || syncBytes + c.deltaBytes <= syncBudget) {
         const res = this._updateFileIncremental(c.fp, c.projectDirName, c.st);
         syncBytes += res.bytesRead;
         if (res.changed) changed = true;
@@ -1025,13 +1134,16 @@ class ClaudeTelemetryEngine {
     }
 
     if (seen) {
-      for (const fp of this.fileCache.keys()) {
+      let released = false;
+      for (const [fp, entry] of this.fileCache) {
         if (!seen.has(fp)) {
           this.fileCache.delete(fp);
           this.hotFiles.delete(fp);
+          released = this._releaseUsage(fp, entry.usageIds) || released;
           changed = true;
         }
       }
+      if (released) this._adoptOrphanUsage();
       this._rebuildHotFiles();
     }
 
@@ -1084,11 +1196,12 @@ class ClaudeTelemetryEngine {
         convId: entry.id,
         title
       };
-    } else if (pendingList.length > 0 && ageMs < 10 * 60 * 1000) {
-      const topTool = pendingList[pendingList.length - 1];
-      const waitMs = now - (topTool.tsMs || lastActivityAt);
-      const isInteractiveTool = /^(AskUserQuestion|ExitPlanMode|EnterPlanMode)$/i.test(topTool.name || '');
-      if (isInteractiveTool || waitMs >= 5000) {
+    } else if (!entry.hydrating && pendingList.length > 0 && ageMs < RUNNING_TOOL_GRACE_MS) {
+      // The JSONL has no live prompt marker: report only tools the current mode would stop and ask about.
+      const mode = desktopMeta?.permissionMode || entry.permissionMode || '';
+      const topTool = pendingList.findLast((t) => INTERACTIVE_TOOL_RE.test(t.name || '') ||
+        (now - (t.tsMs || lastActivityAt) >= 5000 && mayAwaitApproval(t.name, mode, entry.autoApprovedTools)));
+      if (topTool) {
         const cls = classifyToolWaitKind(topTool.name);
         waitState = {
           kind: cls.kind,
@@ -1104,7 +1217,8 @@ class ClaudeTelemetryEngine {
 
     const isThinking =
       !waitState &&
-      ageMs < 15000 &&
+      !entry.hydrating &&
+      ageMs < (pendingList.length ? RUNNING_TOOL_GRACE_MS : MODEL_REPLY_GRACE_MS) &&
       (entry.lastEventType === 'user' ||
         entry.lastEventType === 'api-request' ||
         entry.lastEventType === 'tool_result' ||
@@ -1145,6 +1259,7 @@ class ClaudeTelemetryEngine {
       toolCallCount: entry.toolCallCount,
       tokPerSec,
       isThinking,
+      turnEndedAt: entry.turnEndedAtMs || 0,
       waitState,
       isArchived: Boolean(desktopMeta?.isArchived),
       lastFocusedAt: desktopMeta?.lastFocusedAt || 0,
@@ -1353,18 +1468,56 @@ class ClaudeTelemetryEngine {
     return payload;
   }
 
-  getContextBreakdown(convId) {
+  // Read a log to its end now and commit it like a background slice would.
+  _readToEnd(fp, projectDirName, st = safeStat(fp)) {
+    if (!st || !st.size || !this._updateFileIncremental(fp, projectDirName, st).changed) return;
+    if (!this.fileCache.get(fp)?.hydrating) this.backfillQueue = this.backfillQueue.filter((q) => q.fp !== fp);
+    this.stateVersion += 1;
+    this.dailyCache = { key: '', data: null };
+    this._scheduleSaveIndexCache();
+  }
+
+  // Handoff and breakdown are one-off user requests about a whole session, and the live session is often the
+  // log too big for the cold sync budget: read the chosen log to its end now instead of waiting for backfill.
+  _requestTarget(convId) {
     this.refreshIndex(false);
-    let target = null;
-    for (const entry of this.fileCache.values()) {
-      if (convId && entry.id === convId) {
-        target = entry;
-        break;
+    // Without convId: the newest fully read session; a part-read one only if nothing else is (e.g. reads keep failing).
+    const pick = () => {
+      let best = null;
+      for (const e of this.fileCache.values()) {
+        if (convId) {
+          if (e.id === convId) return e;
+        } else if (!best || (best.hydrating && !e.hydrating) ||
+            (!e.hydrating === !best.hydrating && e.lastEventAtMs > best.lastEventAtMs)) {
+          best = e;
+        }
       }
-      if (!convId && (!target || entry.lastEventAtMs > target.lastEventAtMs)) {
-        target = entry;
+      return best;
+    };
+    let target = pick();
+    if (convId && !target) {
+      const q = this.backfillQueue.find((x) => path.basename(x.fp, '.jsonl') === convId);
+      if (q) this._readToEnd(q.fp, q.projectDirName);
+      target = pick();
+    } else if (!convId) {
+      // Unread or part-read logs rank by file mtime; finish the newest ones that could beat the best parsed session.
+      const unread = new Map(this.backfillQueue.map((q) => [q.fp, q.projectDirName]));
+      for (const e of this.fileCache.values()) if (e.hydrating) unread.set(e.filePath, e.projectDirName);
+      const ranked = [...unread].map(([fp, dir]) => ({ fp, dir, st: safeStat(fp) })).filter((x) => x.st)
+        .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+      for (const x of ranked.slice(0, 3)) {
+        if (target && !target.hydrating && x.st.mtimeMs <= target.lastEventAtMs) break;
+        this._readToEnd(x.fp, x.dir, x.st);
+        target = pick();
       }
     }
+    if (!target) return null;
+    this._readToEnd(target.filePath, target.projectDirName); // lines appended since the last (throttled) scan
+    return this.fileCache.get(target.filePath) || target;
+  }
+
+  getContextBreakdown(convId) {
+    const target = this._requestTarget(convId);
     if (!target) {
       return { ok: false, error: '未找到匹配的 Claude 会话记录' };
     }
@@ -1415,17 +1568,7 @@ class ClaudeTelemetryEngine {
   }
 
   buildHandoffSummary(convId) {
-    this.refreshIndex(false);
-    let target = null;
-    for (const entry of this.fileCache.values()) {
-      if (convId && entry.id === convId) {
-        target = entry;
-        break;
-      }
-      if (!convId && (!target || entry.lastEventAtMs > target.lastEventAtMs)) {
-        target = entry;
-      }
-    }
+    const target = this._requestTarget(convId);
     if (!target) {
       return { ok: false, error: '暂无可生成交接提示词的 Claude 会话' };
     }

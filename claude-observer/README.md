@@ -14,7 +14,9 @@
 
 ## 安装与检查
 
-Windows 需要 Node.js、Claude Desktop，以及已安装 PySide6 的 Python 3。可用 `python -m pip install PySide6` 安装图形依赖。若有多个环境，设置 `CLAUDE_OBSERVER_PYTHON` 指向目标 `python.exe`。
+Windows 需要 Node.js、Claude Desktop，以及已安装 PySide6 的 Python 3。可用 `python -m pip install PySide6` 安装图形依赖；缺少时安装器会停下，并给出针对本机 Python 的完整安装命令。若有多个环境，设置 `CLAUDE_OBSERVER_PYTHON` 指向目标 `python.exe`。安装前请至少打开过一次 Claude Desktop，否则安装器会提示找不到配置目录。如果 `claude_desktop_config.json` 不是有效的 JSON，安装器会停止并指出文件位置，不会改动它。
+
+Windows 挂件意外退出时，Claude Desktop 的连接会自动把她重新拉起，连续失败几次后停止，原因记录在本地数据目录的 `mcp.log`，向 Claude 查询实时状态时也会提示。`node setup.cjs --stop` 可暂时关闭挂件，下次打开 Claude Desktop 时恢复。
 
 macOS 14 或更新版本需要 Node.js 和 Claude Desktop。打开一次 Claude Desktop 后再安装。通用 macOS 发布包内含 Apple Silicon 和 Intel 原生挂件。从源代码安装时，还需要 Xcode Command Line Tools 提供的 Swift 编译器。macOS 端使用 AppKit 来跟随宿主窗口。
 
@@ -27,12 +29,24 @@ node setup.cjs
 node setup.cjs --doctor
 ```
 
-用 `node setup.cjs --uninstall` 可移除本目录登记的 MCP、随附技能与 macOS 原生运行时。开发时可用 Node 命令运行跨平台测试，Python 命令用于 Windows 的 Qt 挂件。
+用 `node setup.cjs --uninstall` 可移除本产品登记的 MCP（包括旧解压目录登记的条目，其他程序的同名条目会保留）、随附技能、macOS 原生运行时，以及下文列出的缓存和日志。开发时可用 Node 命令运行跨平台测试，Python 命令用于 Windows 的 Qt 挂件。
 
 ```powershell
 node --test tests/*.test.cjs
 python -B -m unittest discover -s tests -p "*_test.py"
 ```
+
+## 本地数据与隐私
+
+统计只读取本机文件：Claude Code 的会话日志（`~/.claude/projects`，或 `CLAUDE_CONFIG_DIR` 指定的目录），以及 Claude Desktop 数据目录中的额度采样和配置。观察台不向任何网络服务发送数据。挂件和浏览器版观察台通过只监听 `127.0.0.1` 的本地服务读取数据，接口需要随机令牌，其他网页和主机名的请求会被拒绝。
+
+本地数据目录在 Windows 上是 `%LOCALAPPDATA%\claude-observer`，在 macOS 上是 `~/Library/Application Support/ClaudeObserver`，可用 `CLAUDE_OBSERVER_DATA_DIR` 改到别处：
+
+- `index_cache.json`：会话索引缓存，除计数外还含每个会话最近几条提问、执行过的命令、修改过的文件和最新回复的截断片段，用于快速统计和生成交接摘要。
+- `widget_prefs.json`：挂件大小、音效和个人语录等设置。
+- `mcp.log`、`widget_diag.json`、`runtime.json`、`server_info.json`：运行日志、窗口诊断、Python 路径，以及本地服务的端口和令牌。
+
+首次安装时，Claude Desktop 原有配置会备份为同目录的 `claude_desktop_config.json.claude-observer.bak`。卸载会删除缓存、日志和运行记录，保留 `widget_prefs.json` 和这份配置备份。需要彻底清除时，卸载后手动删除本地数据目录和备份文件。Claude Desktop 仍在运行时，旧连接可能再次写入缓存，请先完全退出 Claude Desktop 再卸载。
 
 ## 署名与许可
 
