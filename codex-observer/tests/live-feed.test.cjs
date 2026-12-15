@@ -63,19 +63,26 @@ test('folder events bring resumed cold threads into the summary before periodic 
     return {id,file};
   });
   const telemetry=createTelemetry({home,threadId:'',refreshMs:60000});
-  let changed;
+  const cold=files[0];
+  let changed,events=0;
   const notification = new Promise(resolve=>{changed=resolve;});
-  const stop=telemetry.watch(changed);
+  const stop=telemetry.watch(()=>{
+    // FSEvents may first deliver an unrelated file from the initial batch.
+    // Only real notifications can trigger a read, well before the 60 s rescan.
+    events++;
+    const summary=telemetry.snapshot({recent:true,summaryOnly:true});
+    if (summary.selected?.id===cold.id) changed(summary);
+  });
   assert.equal(typeof stop,'function');
   t.after(stop);
   assert.equal(telemetry.snapshot().selected.id,files.at(-1).id);
-  const cold=files[0];
   fs.appendFileSync(cold.file,line('event_msg',{type:'task_started',turn_id:'test'}));
-  let timeout;
+  let timeout,summary;
   try {
-    await Promise.race([notification,new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('No file event')),5000);})]);
+    summary=await Promise.race([notification,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('Cold thread not selected after '+events+' file events')),5000);
+    })]);
   } finally {clearTimeout(timeout);}
-  const summary=telemetry.snapshot({recent:true,summaryOnly:true});
   assert.equal(summary.selected.id,cold.id);
   assert.equal(summary.selected.status,'working');
   assert.deepEqual(summary.sessions,[]);

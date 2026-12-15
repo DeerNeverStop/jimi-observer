@@ -12,7 +12,7 @@ function windowsFiles() {
   const {runtimeFiles} = require('../codex-observer/setup.cjs');
   const gemini = require('../gemini-observer/setup.cjs');
   return [...new Set([
-    ...Object.values(files), 'setup.cjs', 'hub/launcher.cjs', '.agents/plugins/marketplace.json',
+    ...Object.values(files), 'setup.cjs', 'hub/launcher.cjs', 'hub/Shortcut.cs', '.agents/plugins/marketplace.json',
     '一键安装全部插件.bat', '一键卸载全部插件.bat', '一键健康体检.bat', '一键同步台词.bat',
     '对白改稿/sync.py', '对白改稿/dialogue.template.js', '对白改稿/三角色台词总表.xlsx', '对白改稿/总表.md',
     'README.md', 'docs/Claude与Gemini额度差分.png', 'docs/Gemini点击与三连试听.wav',

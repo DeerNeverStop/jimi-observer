@@ -4,6 +4,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
+const {once} = require('node:events');
 const path = require('node:path');
 const {setTimeout: pause} = require('node:timers/promises');
 const {buildView,defaults} = require('../server.cjs');
@@ -12,6 +14,14 @@ const {browser,launch} = require('../../tests/chromium.cjs');
 test('Chromium renders both skins, all poses, centered dialogue, audio, real pointer/keyboard, and a host settings round trip',
   {skip:!browser,timeout:30000},async t => {
     const {call,evaluate,until} = await launch(t);
+    // A loopback origin exposes AudioContext's silent sink even on a runner
+    // without an output device. The iframe still decodes and plays real samples.
+    const host = http.createServer((req,res)=>res.end('<!doctype html><body id="host">'));
+    host.listen(0,'127.0.0.1');
+    t.after(()=>host.close());
+    await once(host,'listening');
+    await call('Page.navigate',{url:'http://127.0.0.1:'+host.address().port+'/'});
+    await until(()=>evaluate("document.body?.id==='host'"),'host page');
     await call('Emulation.setDeviceMetricsOverride',{width:340,height:410,deviceScaleFactor:1,mobile:false});
     // Exercise sandbox-safe local media with network, images, and media URLs all blocked.
     const html=buildView().replace('<title>', '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'"><title>');
@@ -29,15 +39,27 @@ test('Chromium renders both skins, all poses, centered dialogue, audio, real poi
     await until(()=>evaluate("events.includes('ui/notifications/initialized')"),'host handshake');
     await until(()=>ui("return $('pet')?.querySelector('canvas').getContext('2d').getImageData(0,0,360,360).data.some(n=>n>150);"),'sprite drawn');
     assert.equal(await ui("return $('line').textContent;"),'当当，基米登场~');
-    await ui("const p=w.AudioBufferSourceNode.prototype, original=p.start; p.start=function(...args){parent.played++;return original.apply(this,args)};");
+    await ui(`w.AudioContext=class extends w.AudioContext {
+      constructor(){ super({sinkId:{type:'none'}}); w.ctx=this; }
+    };
+    const p=w.AudioBufferSourceNode.prototype, original=p.start;
+    p.start=function(...args){
+      const value=original.apply(this,args);
+      if (this.buffer?.length && this.context.state==='running') window.played++;
+      return value;
+    };`);
     async function pointer(id,hold=30) {
       const [x,y]=await ui("const r=$("+JSON.stringify(id)+").getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2];");
       await call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',clickCount:1});
-      await pause(hold);
+      if (hold==='first sound') {
+        try { await until(()=>evaluate('played>0'),'first press playback'); }
+        catch (error) { t.diagnostic(await ui("return 'audio state '+w.ctx?.state+', sink '+w.ctx?.sinkId?.type;")); throw error; }
+      } else await pause(hold);
       await call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',clickCount:1});
     }
-    await pointer('pet',100);
+    await pointer('pet','first sound');
     assert.equal(await ui("return $('pet').dataset.pose;"),'xd');
+    await until(()=>evaluate('played>=2'),'first release playback');
     await pointer('pet');await pointer('pet');
     assert.equal(await ui("return $('pet').dataset.pose;"),'grin');
     await until(()=>evaluate('played>=3'),'Web Audio source playback');
@@ -75,6 +97,7 @@ test('Chromium renders both skins, all poses, centered dialogue, audio, real poi
     const beforeHide = await ui("return w.closedFrames;");
     await evaluate("document.querySelector('iframe').style.display='none'");
     await until(() => ui("return d.documentElement.classList.contains('paused') && w.closedFrames > "+beforeHide+";"), 'release frames while offscreen');
+    await until(() => ui("return w.ctx.state==='closed';"),'close audio when hidden');
     await evaluate("document.querySelector('iframe').style.display='block'");
     await until(() => ui("return !d.documentElement.classList.contains('paused');"),'resume when visible');
     if (process.env.JIMI_CAPTURE) {

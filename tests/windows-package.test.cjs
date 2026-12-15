@@ -28,7 +28,7 @@ test('Windows bundle includes runtime dependencies, notices and editable dialogu
       }
     }
   }
-  for (const name of ['hub/launcher.cjs','codex-observer/server/protocol.cjs','claude-observer/server/python_runtime.cjs',
+  for (const name of ['hub/launcher.cjs','hub/Shortcut.cs','codex-observer/server/protocol.cjs','claude-observer/server/python_runtime.cjs',
       'gemini-observer/mcp_config.json','gemini-observer/LICENSE','对白改稿/三角色台词总表.xlsx','一键健康体检.bat']) {
     assert.ok(names.includes(name), name);
   }

@@ -238,20 +238,22 @@ function shortcut(action, host = 'codex', folder = '') {
   const program = [
     "$ErrorActionPreference='Stop'",
     "$ProgressPreference='SilentlyContinue'",
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+    "try {",
+    "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:JIMI_LINK_SOURCE))",
     "$folder=if ($env:JIMI_LINK_FOLDER) {$env:JIMI_LINK_FOLDER} else {[Environment]::GetFolderPath('Programs')}",
     "$file=Join-Path $folder '基米观察台.lnk'",
-    "$prefix=([char]34).ToString()+$env:JIMI_LAUNCHER+([char]34).ToString()+' '",
-    "$argsForLink=$prefix+'--launch '+$env:JIMI_LINK_HOST",
-    "$exists=Test-Path -LiteralPath $file",
-    "$link=(New-Object -ComObject WScript.Shell).CreateShortcut($file)",
-    "$owned=$exists -and $link.Arguments.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)",
-    "if ($env:JIMI_LINK_ACTION -eq 'install') { if ($exists -and !$owned) {exit 3}; $link.TargetPath=$env:JIMI_NODE; $link.Arguments=$argsForLink; $link.WorkingDirectory=(Split-Path -Parent $env:JIMI_LAUNCHER); $link.Description='打开基米观察台'; $link.WindowStyle=7; $link.Save() }",
-    "if ($env:JIMI_LINK_ACTION -eq '--doctor') { if (!$owned) {exit 4}; if ($link.TargetPath -ne $env:JIMI_NODE -or $link.Arguments -notmatch ' --launch (codex|claude)$') {exit 5} }",
-    "if ($env:JIMI_LINK_ACTION -eq '--uninstall' -and $owned) {Remove-Item -LiteralPath $file}"
+    "exit [JimiSetup.Shortcut]::Update($file,$env:JIMI_LINK_ACTION,$env:JIMI_NODE,$env:JIMI_LAUNCHER,$env:JIMI_LINK_HOST,'打开基米观察台')",
+    "} catch { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }"
   ].join('\n');
-  const proc = spawnSync(ps,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(program,'utf16le').toString('base64')],
-    {stdio:'pipe',windowsHide:true,timeout:60000,env:{...process.env,JIMI_LINK_ACTION:action,JIMI_LINK_HOST:host,JIMI_LINK_FOLDER:folder,JIMI_LAUNCHER:launcher,JIMI_NODE:process.execPath}});
-  if (proc.error || proc.status !== 0) throw new Error(shortcutErrors[proc.status] || '无法管理开始菜单的「基米观察台」快捷方式（PowerShell 不可用或被系统策略禁止）。');
+  const proc = spawnSync(ps,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(program,'utf16le').toString('base64')],
+    {stdio:'pipe',encoding:'utf8',windowsHide:true,timeout:60000,env:{...process.env,
+      JIMI_LINK_SOURCE:path.join(root,'hub','Shortcut.cs'),JIMI_LINK_ACTION:action,JIMI_LINK_HOST:host,
+      JIMI_LINK_FOLDER:folder,JIMI_LAUNCHER:launcher,JIMI_NODE:process.execPath}});
+  if (proc.error || proc.status !== 0) {
+    const reason = proc.error?.message || proc.stderr?.trim().slice(0,300) || 'PowerShell 不可用或被系统策略禁止';
+    throw new Error(shortcutErrors[proc.status] || '无法管理开始菜单的「基米观察台」快捷方式（' + reason + '）。');
+  }
 }
 function alive(pid) {
   try {process.kill(pid,0); return true;} catch (e) {return e.code === 'EPERM';}

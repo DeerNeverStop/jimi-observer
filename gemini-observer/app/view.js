@@ -94,31 +94,25 @@ function nextLine(event) {
   return dialogue.next('poke', {replace:true, extra:safe})[0];
 }
 
-function buffer(key) {
-  if (!audioBuffers.has(key)) audioBuffers.set(key, audio.decodeAudioData(bytes(art.sounds[key]).buffer));
-  return audioBuffers.get(key);
-}
-function startAudio() {
+async function note(key, generation, timing) {
   if (paused || !prefs.soundEnabled || !window.AudioContext) return;
-  if (!audio) audio = new AudioContext();
-  if (audio.state !== 'running') void audio.resume().catch(() => {});
-}
-function note(key, generation, timing) {
-  if (!audio || !prefs.soundEnabled) return;
-  void buffer(key).then(decoded => {
-    if (generation !== interaction || paused || !prefs.soundEnabled || audio?.state !== 'running') return;
-    const src = audio.createBufferSource(), gain = audio.createGain();
+  try {
+    const ctx = audio ??= new AudioContext();
+    // Request playback inside the input event. A cached sound can decode before
+    // the output device has finished resuming, especially after an idle period.
+    if (!audioBuffers.has(key)) audioBuffers.set(key, ctx.decodeAudioData(bytes(art.sounds[key]).buffer));
+    const [decoded] = await Promise.all([audioBuffers.get(key), ctx.state === 'running' || ctx.resume()]);
+    if (ctx !== audio || generation !== interaction || paused || !prefs.soundEnabled || ctx.state !== 'running') return;
+    if (timing === 'press' && held === null) return;
+    const src = ctx.createBufferSource(), gain = ctx.createGain();
     src.buffer = decoded;
     gain.gain.value = prefs.volume;
-    src.connect(gain).connect(audio.destination);
-    const start = timing === 'release' ? Math.max(audio.currentTime,pressEnd - .028) :
-      audio.currentTime + (timing === 'combo' ? .02 : 0);
-    if (timing === 'press') {
-      if (held === null) return;
-      pressEnd = start + decoded.duration;
-    }
+    src.connect(gain).connect(ctx.destination);
+    const start = timing === 'release' ? Math.max(ctx.currentTime,pressEnd - .028) :
+      ctx.currentTime + (timing === 'combo' ? .02 : 0);
+    if (timing === 'press') pressEnd = start + decoded.duration;
     src.start(start);
-  }).catch(() => {});
+  } catch { /* Some hosts disable Web Audio. Pointer feedback still works. */ }
 }
 function press(id) {
   if (held !== null) return;
@@ -126,8 +120,7 @@ function press(id) {
   pressEnd = 0;
   interaction++;
   pet.classList.add('pressed');
-  startAudio();
-  note(prefs.soundSet + '_press', interaction,'press');
+  void note(prefs.soundSet + '_press', interaction,'press');
 }
 function clearPress() {
   held = null;
@@ -145,8 +138,7 @@ function tap() {
   const reply = !combo && dialogue.takeReply();
   show(reply || nextLine(combo ? 'playful' : 'poke'));
   setPose(combo ? 'grin' : 'xd',combo ? 2200 : 400);
-  startAudio();
-  note(combo ? 'combo_chime' : prefs.soundSet + '_release',interaction,combo ? 'combo' : 'release');
+  void note(combo ? 'combo_chime' : prefs.soundSet + '_release',interaction,combo ? 'combo' : 'release');
 }
 pet.addEventListener('pointerdown', e => {
   if (e.button !== 0 || !e.isPrimary || held !== null) return;
@@ -195,8 +187,7 @@ el('preview').addEventListener('change', e => {
   setPose(pose);
   show(nextLine(openEvent[pose]));
   if (pose === 'wait' && prefs.reviewAlertSound) {
-    startAudio();
-    note('review_alert',++interaction,'release');
+    void note('review_alert',++interaction,'release');
   }
 });
 

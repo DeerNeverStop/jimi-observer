@@ -161,24 +161,37 @@ test('only a Claude Desktop registration inside the shared folder keeps the core
 
 test('the Start menu shortcut is created for the chosen host, checked, protected and removed',
   {skip:process.platform !== 'win32'}, t => {
-    const folder = fs.mkdtempSync(path.join(sandbox,'programs '));
+    const folder = fs.mkdtempSync(path.join(sandbox,'开始菜单 🐾 '));
     const file = path.join(folder,'基米观察台.lnk');
     const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
-    const link = (script) => spawnSync(ps,['-NoProfile','-NonInteractive','-Command',script],
-      {encoding:'utf8',windowsHide:true,env:{...process.env,LINK_FILE:file,LINK_ARGS:'"' + path.join(home,'overview.cjs') + '" --open codex'}});
-    const read = () => link("$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK_FILE); [Console]::Out.Write($l.Arguments)").stdout;
+    // Inspect the real link through a second API. WSH needs an ASCII filename
+    // on Windows installations whose ANSI code page cannot represent Chinese.
+    const probe = path.join(sandbox,'probe.lnk');
+    const link = (script, write=false) => {
+      if (fs.existsSync(file)) fs.copyFileSync(file,probe);
+      else if (write) fs.rmSync(probe,{force:true});
+      else assert.fail('Missing localized shortcut');
+      const program = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "+
+        "$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK_FILE); "+script;
+      const proc=spawnSync(ps,['-NoProfile','-NonInteractive','-Command',program],
+        {encoding:'utf8',windowsHide:true,env:{...process.env,LINK_FILE:probe,LINK_ARGS:'"' + path.join(home,'overview.cjs') + '" --open codex'}});
+      assert.equal(proc.status,0,proc.stderr);
+      if (write) fs.copyFileSync(probe,file);
+      return proc.stdout;
+    };
+    const read = () => link("[Console]::Out.Write($l.Arguments)");
     setup.shortcut('install','claude',folder);
     assert.equal(read(),'"' + path.join(home,'overview.cjs') + '" --launch claude');
     assert.doesNotThrow(() => setup.shortcut('--doctor','codex',folder));
     // A shortcut from an earlier version still belongs to this product and is upgraded.
-    link("$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK_FILE); $l.Arguments=$env:LINK_ARGS; $l.Save()");
+    link("$l.Arguments=$env:LINK_ARGS; $l.Save()",true);
     assert.throws(() => setup.shortcut('--doctor','codex',folder),/旧版本/);
     setup.shortcut('install','codex',folder);
     assert.match(read(),/--launch codex$/);
     setup.shortcut('--uninstall','codex',folder);
     assert.equal(fs.existsSync(file),false);
     assert.throws(() => setup.shortcut('--doctor','codex',folder),/没有「基米观察台」快捷方式/);
-    link("$l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK_FILE); $l.TargetPath=$env:ComSpec; $l.Arguments='/c echo other'; $l.Save()");
+    link("$l.TargetPath=$env:ComSpec; $l.Arguments='/c echo other'; $l.Save()",true);
     assert.throws(() => setup.shortcut('install','codex',folder),/不是本程序创建的/);
     setup.shortcut('--uninstall','codex',folder);
     assert.equal(read(),'/c echo other');
