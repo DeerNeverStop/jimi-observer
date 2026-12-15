@@ -5,8 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const net = require('node:net');
-const crypto = require('node:crypto');
+const {connectHud} = require('./hud-client.cjs');
 
 const {
   HUD_FILENAME,
@@ -48,99 +47,6 @@ function makeTempAppRoot() {
   };
   fs.writeFileSync(path.join(dir, 'product.json'), JSON.stringify(product, null, '\t') + '\n', 'utf8');
   return { dir, wbDir, htmlPath, origHtml, origSum };
-}
-
-function encodeClientWsFrame(text) {
-  const payload = Buffer.from(text, 'utf8');
-  const mask = crypto.randomBytes(4);
-  const header = payload.length < 126
-    ? Buffer.from([0x81, 0x80 | payload.length])
-    : Buffer.from([0x81, 0x80 | 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
-  const masked = Buffer.allocUnsafe(payload.length);
-  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
-  return Buffer.concat([header, mask, masked]);
-}
-
-function connectWsClient(port, reqPath) {
-  return new Promise((resolve, reject) => {
-    const key = crypto.randomBytes(16).toString('base64');
-    const socket = net.connect(port, '127.0.0.1');
-    const messages = [];
-    const waiters = [];
-    let upgraded = false;
-    let buf = Buffer.alloc(0);
-
-    function pushMsg(obj) {
-      if (waiters.length) waiters.shift()(obj);
-      else messages.push(obj);
-    }
-
-    function drainFrames() {
-      while (buf.length >= 2) {
-        const opcode = buf[0] & 0x0f;
-        let len = buf[1] & 0x7f;
-        let offset = 2;
-        if (len === 126) {
-          if (buf.length < 4) return;
-          len = buf.readUInt16BE(2);
-          offset = 4;
-        } else if (len === 127) {
-          if (buf.length < 10) return;
-          len = Number(buf.readBigUInt64BE(2));
-          offset = 10;
-        }
-        if (buf.length < offset + len) return;
-        const body = buf.subarray(offset, offset + len);
-        buf = buf.subarray(offset + len);
-        if (opcode === 0x1) {
-          pushMsg(JSON.parse(body.toString('utf8')));
-        }
-      }
-    }
-
-    socket.once('error', reject);
-    socket.on('connect', () => {
-      socket.write(
-        `GET /${reqPath} HTTP/1.1\r\n` +
-        `Host: 127.0.0.1:${port}\r\n` +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        `Sec-WebSocket-Key: ${key}\r\n` +
-        'Sec-WebSocket-Version: 13\r\n\r\n'
-      );
-    });
-    socket.on('data', chunk => {
-      buf = Buffer.concat([buf, chunk]);
-      if (!upgraded) {
-        const sep = buf.indexOf('\r\n\r\n');
-        if (sep === -1) return;
-        const head = buf.subarray(0, sep).toString('utf8');
-        buf = buf.subarray(sep + 4);
-        if (!head.startsWith('HTTP/1.1 101')) {
-          reject(new Error('Unexpected upgrade header: ' + head));
-          socket.destroy();
-          return;
-        }
-        upgraded = true;
-        resolve({
-          send(obj) {
-            socket.write(encodeClientWsFrame(JSON.stringify(obj)));
-          },
-          nextMessage(timeoutMs = 2000) {
-            if (messages.length) return Promise.resolve(messages.shift());
-            return new Promise((res, rej) => {
-              const t = setTimeout(() => rej(new Error('Timed out waiting for WS message')), timeoutMs);
-              waiters.push(msg => { clearTimeout(t); res(msg); });
-            });
-          },
-          close() {
-            socket.destroy();
-          }
-        });
-      }
-      drainFrames();
-    });
-  });
 }
 
 test('workbench HUD installer aligns product.json checksums and restores byte-for-byte on uninstall', t => {
@@ -198,15 +104,16 @@ test('role asset payload packs frames, dialogue catalogs, and wav sounds for all
   }
 });
 
-test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar anchor without spawning powershell', async t => {
+test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar anchor without spawning powershell', {timeout:10000}, async t => {
   const { dir } = makeTempAppRoot();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   installWorkbenchHud(dir);
 
   const presentations = [];
   const actions = [];
-  let waitAnchorResolve;
-  const waitAnchor = new Promise(r => { waitAnchorResolve = r; });
+  const anchor = Promise.withResolvers();
+  const shown = Promise.withResolvers();
+  const actionsReceived = Promise.withResolvers();
 
   const vscode = {
     UIKind: { Desktop: 1, Web: 2 },
@@ -225,14 +132,12 @@ test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar an
   const floating = createFloating(vscode, context, {
     onPresentation(p) {
       presentations.push(p);
-      if (p.anchor && waitAnchorResolve) {
-        const fn = waitAnchorResolve;
-        waitAnchorResolve = null;
-        fn(p.anchor);
-      }
+      if (p.anchor) anchor.resolve(p.anchor);
+      if (p.floating) shown.resolve();
     },
     onAction(act) {
       actions.push(act);
+      if (actions.length === 3) actionsReceived.resolve();
     }
   });
   t.after(() => floating.dispose());
@@ -240,15 +145,7 @@ test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar an
   floating.setRole('claude', 'Claude Sonnet 4.5', '剩余 80%');
   floating.setVisible(true);
 
-  const anchor = await waitAnchor;
-  assert.match(anchor, /^jimi-dom-[0-9a-f]{16}$/);
-  const hex = anchor.slice('jimi-dom-'.length);
-  const port = parseInt(hex.slice(0, 4), 16);
-  const secret = hex.slice(4);
-
-  const client = await connectWsClient(port, secret);
-  t.after(() => client.close());
-
+  const client = await connectHud(t, await anchor.promise);
   const msg1 = await client.nextMessage();
   const msg2 = await client.nextMessage();
   assert.equal(msg1.type, 'assets');
@@ -263,7 +160,7 @@ test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar an
   assert.equal(presentations.at(-1).floating, false);
 
   client.send({ type: 'visibility', visible: true, generation: msg2.generation });
-  await new Promise(r => setTimeout(r, 25));
+  await shown.promise;
   assert.equal(presentations.at(-1).floating, true);
 
   floating.setQuota('点击授权读取', true);
@@ -274,7 +171,7 @@ test('in-window DOM floating bridge handshakes via its own jimi-dom statusbar an
   client.send({ type: 'menuOpened', generation: msg2.generation });
   client.send({ type: 'askSelection', generation: msg2.generation });
   client.send({ type: 'quotaDetails', generation: msg2.generation });
-  await new Promise(r => setTimeout(r, 25));
+  await actionsReceived.promise;
   assert.deepEqual(actions, ['menuOpened', 'askSelection', 'quotaDetails']);
 });
 

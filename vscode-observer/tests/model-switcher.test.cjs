@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const net = require('node:net');
+const {connectHud} = require('./hud-client.cjs');
 const crypto = require('node:crypto');
 const {compileFunction} = require('node:vm');
 
@@ -341,7 +341,7 @@ test('Auto or unmapped native model keeps companion character on duty instead of
   assert.notEqual(floatingRoles.at(-1).role, null);
 });
 
-test('DOM bridge forwards modelGroups and dispatches selectModel directly from HUD window menu', async t => {
+test('DOM bridge forwards modelGroups and dispatches selectModel directly from HUD window menu', {timeout:10000}, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-dom-models-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const wbDir = path.join(dir, 'out', 'vs', 'code', 'electron-browser', 'workbench');
@@ -353,8 +353,8 @@ test('DOM bridge forwards modelGroups and dispatches selectModel directly from H
   }), 'utf8');
   installWorkbenchHud(dir);
 
-  let anchorResolve;
-  const anchorPromise = new Promise(r => { anchorResolve = r; });
+  const anchor = Promise.withResolvers();
+  const selection = Promise.withResolvers();
   const selectedKeys = [];
 
   const floating = createFloating(
@@ -365,48 +365,25 @@ test('DOM bridge forwards modelGroups and dispatches selectModel directly from H
     },
     {extensionPath: EXTENSION_ROOT, extension: {id: 'jimi-observer.jimi-companion'}},
     {
-      onPresentation(p) { if (p.anchor && anchorResolve) { anchorResolve(p.anchor); anchorResolve = null; } },
+      onPresentation(p) { if (p.anchor) anchor.resolve(p.anchor); },
       onAction() {},
-      onSelectModel: key => selectedKeys.push(key)
+      onSelectModel(key) { selectedKeys.push(key); selection.resolve(); }
     }
   );
   t.after(() => floating.dispose());
 
-  floating.setModelGroups([{id: 'chatgpt', label: 'ChatGPT', models: [{key: 'codex/gpt-6.2-astra', label: 'GPT-6.2-Astra'}]}]);
+  const groups = [{id: 'chatgpt', label: 'ChatGPT', models: [{key: 'codex/gpt-6.2-astra', label: 'GPT-6.2-Astra'}]}];
+  floating.setModelGroups(groups);
   floating.setRole('codex', 'GPT-6.2-Astra', '每周剩余 73%');
   floating.setVisible(true);
 
-  const anchor = await anchorPromise;
-  const hex = anchor.slice('jimi-dom-'.length);
-  const port = parseInt(hex.slice(0, 4), 16);
-  const secret = hex.slice(4);
-
-  const wsKey = crypto.randomBytes(16).toString('base64');
-  const socket = net.connect(port, '127.0.0.1');
-  t.after(() => socket.destroy());
-
-  await new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.on('connect', () => {
-      socket.write(
-        `GET /${secret} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`
-      );
-    });
-    let buf = Buffer.alloc(0);
-    socket.on('data', chunk => {
-      buf = Buffer.concat([buf, chunk]);
-      if (buf.includes('\r\n\r\n')) resolve();
-    });
-  });
-
-  // Send selectModel client frame
-  const payload = Buffer.from(JSON.stringify({type: 'selectModel', key: 'codex/gpt-6.2-astra', generation: 1}), 'utf8');
-  const mask = crypto.randomBytes(4);
-  const masked = Buffer.allocUnsafe(payload.length);
-  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
-  socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
-
-  await new Promise(r => setTimeout(r, 30));
+  const client = await connectHud(t, await anchor.promise);
+  assert.equal((await client.nextMessage()).type,'assets');
+  const state = await client.nextMessage();
+  assert.equal(state.type,'state');
+  assert.deepEqual(state.modelGroups,groups);
+  client.send({type:'selectModel',key:state.modelGroups[0].models[0].key,generation:state.generation});
+  await selection.promise;
   assert.deepEqual(selectedKeys, ['codex/gpt-6.2-astra']);
 });
 
