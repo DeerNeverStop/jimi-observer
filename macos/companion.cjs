@@ -50,6 +50,13 @@ function assets(root, folder, ext) {
 function interact(role, dialogue, send, clock=Date.now, settings=()=>({})) {
   const claude = role === 'claude';
   let current = {}, opened = false, previousBand = '', previousReview = false, revivedUntil=0;
+  let watchedTurn=null, nextRageAt=0, rageShown=false;
+  function resetWatch() {
+    watchedTurn=null;
+    nextRageAt=0;
+    if (rageShown) send({type:'dismissRage'});
+    rageShown=false;
+  }
   function band(s) {
     const n = s.quotaRemainingPercent;
     return Number.isFinite(n) && n >= 0 && n <= 100 ? (n === 0 ? 'quotaEmpty' : n < 20 ? 'quotaLow' : 'ok') : '';
@@ -68,14 +75,23 @@ function interact(role, dialogue, send, clock=Date.now, settings=()=>({})) {
     // Like the Windows widget, personal quotes replace the built-in poke lines.
     const own = event === 'poke' && quotes?.length ? {extra:quotes, replace:true} : {};
     const text = dialogue.next(event, {values:{project:current.project || 'Claude'}, ...own})[0];
-    send({type:'say', text, durationMs:bubbleMs, pose:temporaryPose || pose(current), poseMs:ms, attention:event==='reviewTitle'});
+    rageShown = event === 'rage';
+    send({type:'say', text, durationMs:rageShown ? Math.min(bubbleMs, 8000) : bubbleMs,
+      pose:temporaryPose || pose(current), poseMs:ms, attention:event==='reviewTitle', rage:rageShown});
   }
-  function update(s={}) {
+  function update(s={}, rageEnabled=false) {
     if (s.sessionId !== current.sessionId) {
       previousBand=''; previousReview=false; revivedUntil=0; dialogue.clearReply();
     }
     current=s;
     const q=band(s);
+    const turn = rageEnabled && s.state === 'working' && s.sessionId && s.turnId && !s.review &&
+      q !== 'quotaEmpty' ? JSON.stringify([s.sessionId,s.turnId]) : null;
+    if (turn !== watchedTurn) {
+      resetWatch();
+      watchedTurn=turn;
+      if (turn) nextRageAt=clock()+20000;
+    }
     if (s.review || q==='quotaEmpty') revivedUntil=0;
     if (!s.review && s.announceRevival && (q==='ok' || q==='quotaLow')) revivedUntil=clock()+5000;
     // Swift restores this base pose after a timed emote, including recovery to a still-low balance.
@@ -87,6 +103,10 @@ function interact(role, dialogue, send, clock=Date.now, settings=()=>({})) {
     else if (!s.review && q && q !== 'ok' && q !== previousBand) say(q);
     else if (!opened) say('opening',q === 'quotaEmpty' || q === 'quotaLow' ? pose(s) : 'proud');
     else if (!s.review && s.announceCompletion && q !== 'quotaEmpty' && turnEnd) say(claude ? 'turnTitle' : 'done');
+    else if (watchedTurn && clock() >= nextRageAt) {
+      say('rage');
+      nextRageAt=clock()+60000;
+    }
     if (q) previousBand=q;
     previousReview=!!s.review;
     opened=true;
@@ -108,23 +128,67 @@ function interact(role, dialogue, send, clock=Date.now, settings=()=>({})) {
     const canUse=['idle','working','done','interrupted','focus','unknown'].includes(event);
     say(canUse && !dialogue.replyState().active ? event : 'poke','shy');
   }
-  return {update,tap,hide(){dialogue.clearReply();}};
+  return {update,tap,resetWatch,hide(){resetWatch();dialogue.clearReply();}};
 }
-function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
+// At most one read may be in flight. A burst of file events schedules one
+// fresh sample, and closing both surfaces drops stale completions and timers.
+function createObservationLoop(getSnapshot, paint, watch) {
+  let wanted=false, epoch=0, reading=false, dirty=false, lastStart=-Infinity;
+  let timer, eventTimer, unsubscribe;
+  function changed() {
+    if (!wanted || eventTimer) return;
+    if (reading) { dirty=true; return; }
+    eventTimer=setTimeout(read,Math.max(65,350-(performance.now()-lastStart)));
+  }
+  async function read() {
+    clearTimeout(timer); clearTimeout(eventTimer); eventTimer=undefined;
+    if (!wanted || reading) return;
+    const current=epoch;
+    reading=true; dirty=false; lastStart=performance.now();
+    let value;
+    try {value=await getSnapshot();} catch {value={};}
+    reading=false;
+    if (!wanted) return;
+    if (epoch!==current) { void read(); return; }
+    paint(value || {});
+    const busy=value?.state==='working' || value?.review;
+    timer=setTimeout(read,unsubscribe ? (busy ? 2500 : 6000) : (busy ? 1500 : 4500));
+    if (dirty) changed();
+  }
+  return (active, refresh=false) => {
+    if (wanted===active) {
+      if (active && refresh && !reading) void read();
+      return;
+    }
+    wanted=active; epoch++;
+    clearTimeout(timer); clearTimeout(eventTimer); eventTimer=undefined;
+    if (wanted) {
+      try {unsubscribe=watch?.(changed);} catch {unsubscribe=null;}
+      void read();
+    } else {
+      unsubscribe?.(); unsubscribe=null;
+    }
+  };
+}
+
+function startWidget({role,root,getSnapshot,onVisibility,onExit,watch}) {
   if (!['claude','codex'].includes(role)) throw new Error('挂件角色无效');
   const executable=path.join(__dirname,'JimiWidget');
   const proc=spawn(executable,['--host',role],{stdio:['pipe','pipe','inherit']});
   const foldFile=path.join(__dirname,'collapsed.json'), placeFile=path.join(__dirname,'position.json');
   let collapsed=false;
   try {collapsed=JSON.parse(fs.readFileSync(foldFile,'utf8'))===true;} catch {}
-  let panel, panelVisible=false, lastSampleAt=0, stopped=false, visible=false, seq=0, timer, prefs='', latest={}, own={};
+  const rageFile=path.join(__dirname,'rage.json');
+  let rageEnabled=false;
+  try {rageEnabled=JSON.parse(fs.readFileSync(rageFile,'utf8'))===true;} catch {}
+  let panel, panelVisible=false, lastSampleAt=0, stopped=false, visible=false, prefs='', latest={}, own={};
   function write(child, msg) {
     if (child?.stdin.writable && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write(JSON.stringify(msg)+'\n');
   }
   const send=msg=>write(proc,msg);
   const dialogue=require(path.join(root,'widget','dialogue.js')).createDialogue();
   const builtIn=dialogue.pool('poke').map(([line])=>line);
-  const ui=interact(role,dialogue,send,Date.now,()=>own);
+  const ui=interact(role,dialogue,send,()=>performance.now(),()=>own);
   function configure(full=false) {
     const p=preferences();
     if (role==='claude') {
@@ -146,7 +210,11 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
     child.stdin.end();
     child.kill();
   }
+  function refreshPanel() {
+    write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本', rageEnabled});
+  }
   function showQuota() {
+    ui.resetWatch();
     if (!panel) {
       const child=spawn(executable,['--host',role,'--panel','--keep-warm'],{stdio:['pipe','pipe','inherit']});
       panel=child;
@@ -154,44 +222,50 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
       readline.createInterface({input:child.stdout}).on('line',line=>{
         let reply;
         try {reply=JSON.parse(line);} catch {return;}
+        if (panel===child && panelVisible && reply.type==='setRage' && typeof reply.enabled==='boolean') {
+          try {
+            fs.writeFileSync(rageFile, JSON.stringify(reply.enabled), {mode:0o600});
+            rageEnabled=reply.enabled;
+          } catch { /* Return the saved value to the checkbox. */ }
+          ui.resetWatch();
+          refreshPanel();
+        }
         if (panel===child && reply.type==='panel-hidden') {
           panelVisible=false;
-          if (!visible) clearTimeout(timer);
+          observe(visible);
         }
       });
-      const reset=()=>{if(panel===child){panel=null;panelVisible=false;}};
+      const reset=()=>{if(panel===child){panel=null;panelVisible=false;observe(visible);}};
       child.once('error',reset);child.once('exit',reset);
     }
     panelVisible=true;
-    write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本'});
-    if (Date.now()-lastSampleAt>1200) { ++seq; clearTimeout(timer); void sample(seq); }
+    refreshPanel();
+    observe(true,Date.now()-lastSampleAt>1200);
   }
-  async function sample(epoch) {
-    let value;
-    try {value=await getSnapshot();} catch {value={};}
-    if ((!visible && !panelVisible) || epoch!==seq || stopped) return;
+  let prefsReadAt=0;
+  const observe=createObservationLoop(getSnapshot, value=>{
     lastSampleAt=Date.now();
-    latest=value || {};
-    configure();
-    if (visible) ui.update(latest);
-    if (panel && panelVisible) write(panel,{type:'panel',text:latest.quotaText || '尚无有效额度样本'});
-    const nextMs=(latest.state==='working' || latest.review) ? 1500 : 4500;
-    timer=setTimeout(()=>sample(epoch),nextMs);
-  }
+    latest=value;
+    if (lastSampleAt-prefsReadAt>=1500) { configure(); prefsReadAt=lastSampleAt; }
+    if (visible) ui.update(latest, rageEnabled && !collapsed && !panelVisible);
+    if (panel && panelVisible) refreshPanel();
+  },watch);
   readline.createInterface({input:proc.stdout}).on('line', line=>{
+    if (stopped) return;
     let msg;
     try {msg=JSON.parse(line);} catch {return;}
     if (msg.type==='ready') configure(true);
     if (msg.type==='visibility' && visible!==!!msg.visible) {
-      visible=!!msg.visible; ++seq; clearTimeout(timer);
+      visible=!!msg.visible;
       onVisibility?.(visible);
       if (!visible) ui.hide();
-      if (visible || panelVisible) void sample(seq);
+      observe(visible || panelVisible, true);
     }
     if (msg.type==='tap' && visible) ui.tap(msg);
     if (msg.type==='quota') showQuota();
     if (msg.type==='collapse' && typeof msg.collapsed==='boolean') {
       collapsed=msg.collapsed;
+      ui.resetWatch();
       try {fs.writeFileSync(foldFile, JSON.stringify(collapsed), {mode:0o600});} catch {}
     }
     if (msg.type==='position' && unit(msg.x) && unit(msg.y)) {
@@ -201,9 +275,9 @@ function startWidget({role,root,getSnapshot,onVisibility,onExit}) {
   proc.stdin.on('error',()=>{});
   function finish() {
     if (stopped) return;
-    stopped=true; clearTimeout(timer); closePanel(); onExit?.();
+    stopped=true; observe(false); closePanel(); onExit?.();
   }
   proc.once('error',finish); proc.once('exit',finish);
-  return ()=>{if(stopped)return;stopped=true;clearTimeout(timer);closePanel();write(proc,{type:'quit'});proc.stdin.end();};
+  return ()=>{if(stopped)return;stopped=true;observe(false);closePanel();write(proc,{type:'quit'});proc.stdin.end();};
 }
-module.exports={interact,startWidget,claudePreferences,savedPlace};
+module.exports={interact,startWidget,createObservationLoop,claudePreferences,savedPlace};

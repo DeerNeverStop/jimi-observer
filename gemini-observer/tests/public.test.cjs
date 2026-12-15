@@ -64,7 +64,8 @@ test('MCP stdio discovery returns the official side panel, an offline resource a
 });
 test('MCP errors keep the request id, parse errors do not, and notifications get no reply',t => {
   const dir = fixture(t);
-  fs.copyFileSync(path.join(__dirname,'../server.cjs'),path.join(dir,'server.cjs'));
+  for (const file of ['server.cjs','plugin.json','../codex-observer/server/protocol.cjs'])
+    fs.copyFileSync(path.join(__dirname,'..',file),path.join(dir,path.basename(file)));
   const lines = ['{not json','',JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'}),
     JSON.stringify({jsonrpc:'2.0',id:3,method:'resources/read',params:{uri:URI}}),
     JSON.stringify({jsonrpc:'2.0',id:4,method:'initialize',params:null}),

@@ -3,71 +3,146 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-__NONCE__'; script-src 'nonce-__NONCE__'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'nonce-__NONCE__'; script-src 'nonce-__NONCE__'; form-action 'none'; base-uri 'none'">
 <title>帮我看看</title>
 <style nonce="__NONCE__">
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 0; height: 100vh; display: flex; flex-direction: column; color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); font-family: var(--vscode-font-family); }
-  main { min-height: 0; flex: 1; overflow: auto; }
-  #messages, footer { width: min(100%, 760px); margin-inline: auto; padding: 16px clamp(12px, 3vw, 32px); }
-  article { padding: 11px 0; line-height: 1.55; overflow-wrap: anywhere; }
-  .author, #status { color: var(--vscode-descriptionForeground); font-size: .93em; }
-  .author { margin-bottom: 5px; font-weight: 600; }
+  [hidden] { display: none !important; }
+  body {
+    --fg: var(--vscode-editor-foreground, #253142);
+    --bg: var(--vscode-editor-background, #fff);
+    --soft: var(--vscode-descriptionForeground, #647281);
+    --line: var(--vscode-contrastBorder, color-mix(in srgb, var(--fg) 15%, transparent));
+    --tint: color-mix(in srgb, var(--fg) 4%, var(--bg));
+    --link: var(--vscode-textLink-foreground, #2668ab);
+    --focus: var(--vscode-focusBorder, #3281cf);
+    --gutter: clamp(14px, 4vw, 32px);
+    --role: #1a9c8a;
+    margin: 0; padding: 0; height: 100vh; display: flex; flex-direction: column;
+    color: var(--fg); background: var(--bg); font: var(--vscode-font-size, 14px)/1.6 var(--vscode-font-family, 'Microsoft YaHei UI', sans-serif);
+  }
+  body[data-role="gemini"] { --role: #9563de; }
+  body[data-role="claude"] { --role: #de825c; }
+  button { cursor: pointer; font: inherit; border: 0; background: transparent; color: inherit; }
+  button:disabled { cursor: default; }
+  button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  header { border-bottom: 1px solid var(--line); }
+  .bar, #messages, footer { width: min(100%, 764px); margin-inline: auto; padding-inline: var(--gutter); }
+  .bar, .actions, .model-btn, .rage-setting, .act-btn, .author, .mod-top, .item-btn, #rage { display: flex; align-items: center; }
+  .bar { padding-block: 12px; gap: 11px; }
+  #portrait { width: 42px; height: 42px; flex: none; object-fit: contain; border-radius: 50%; background: color-mix(in srgb, var(--role) 12%, var(--bg)); }
+  .identity { flex: 1; min-width: 0; }
+  h1 { font-size: 1.05em; line-height: 1.45; font-weight: 600; margin: 0; }
+  #status, .rage-setting, .hint, .copy, .author, .mod-sub { font-size: .88em; color: var(--soft); }
+  #status { display: flex; align-items: center; gap: 6px; line-height: 1.5; }
+  #status::before { content: ''; height: 6px; width: 6px; border-radius: 50%; background: var(--role); }
+  body[data-busy="true"] #status::before { box-shadow: 0 0 0 3px color-mix(in srgb, var(--role) 20%, transparent); }
+  .rage-setting { gap: 7px; cursor: pointer; }
+  .rage-setting input { accent-color: var(--focus); margin: 0; width: 15px; height: 15px; }
+  main { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; }
+  #messages { padding-block: 18px 6px; }
+  article { position: relative; margin-bottom: 20px; line-height: 1.7; overflow-wrap: anywhere; }
+  article.assistant, article.user { content-visibility: auto; contain-intrinsic-size: auto 110px; }
+  .author { gap: 7px; font-weight: 600; margin-bottom: 6px; }
+  .assistant .author::before { content: ''; height: 13px; width: 3px; border-radius: 2px; background: var(--role); }
+  .user { display: flex; flex-direction: column; align-items: flex-end; }
+  .user .prose { border-radius: 13px 3px 13px 13px; padding: 9px 14px; background: color-mix(in srgb, var(--focus) 10%, var(--bg)); max-width: 94%; border: 1px solid var(--vscode-contrastBorder, transparent); }
   .prose { white-space: pre-wrap; }
-  pre, code { font-family: var(--vscode-editor-font-family, monospace); background: var(--vscode-textCodeBlock-background); }
-  pre { padding: 12px; border-radius: 4px; overflow-x: auto; white-space: pre; margin: 7px 0; }
-  code { padding-inline: 2px; }
-  summary { cursor: pointer; }
-  #error { color: var(--vscode-errorForeground); margin: 0 0 7px; white-space: pre-wrap; }
-  form { position: relative; border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, var(--vscode-descriptionForeground))); border-radius: 6px; padding: 8px; background: var(--vscode-input-background); }
-  form:focus-within { border-color: var(--vscode-focusBorder); }
-  textarea { display: block; width: 100%; resize: vertical; min-height: 44px; max-height: 30vh; border: 0; outline: 0; color: var(--vscode-input-foreground); background: transparent; font: inherit; }
-  .actions { margin-top: 6px; display: flex; align-items: center; gap: 8px; }
+  .selection details, pre, form { border: 1px solid var(--line); border-radius: 10px; }
+  .selection details { background: var(--tint); }
+  summary { padding: 9px 12px; font-size: .93em; cursor: pointer; overflow-wrap: anywhere; }
+  summary::marker { color: var(--soft); }
+  summary:hover, .copy:hover { color: var(--link); }
+  pre { margin: 10px 0; padding: 12px 14px; position: relative; overflow-x: auto; white-space: pre;
+    font: var(--vscode-editor-font-size, 13px)/1.6 var(--vscode-editor-font-family, Consolas, monospace);
+    background: var(--vscode-textCodeBlock-background, var(--tint)); tab-size: 4; }
+  .selection pre { background: transparent; padding-top: 7px; margin: 0; border: 0; max-height: 34vh; }
+  .assistant pre { padding-top: 40px; }
+  .assistant pre::before { content: attr(data-language); position: absolute; top: 8px; left: 14px; color: var(--soft); font: 12px/20px var(--vscode-font-family, sans-serif); }
+  .copy { position: absolute; top: 0; right: 0; display: flex; align-items: center; gap: 5px; line-height: 22px; border-radius: 5px; padding: 0 5px; }
+  .copy::before { content: ''; width: 10px; height: 11px; border: 1px solid currentColor; border-radius: 2px; box-shadow: -3px -3px 0 -1px var(--bg), -3px -3px 0 0 currentColor; transform: scale(.80); }
+  .copy::after { content: attr(aria-label); }
+  pre .copy { top: 7px; right: 9px; font: 12px/22px var(--vscode-font-family, 'Microsoft YaHei UI', sans-serif); }
+  .copy:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  footer { padding-block: 6px 10px; }
+  #error { color: var(--vscode-errorForeground, #ba3826); margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20vh; overflow: auto; }
+  #rage { gap: 10px; margin: 0 0 10px; }
+  #rage img { width: 44px; height: 44px; object-fit: contain; }
+  #rage .speech { padding: 7px 12px; border: 1px solid var(--line); border-radius: 12px 12px 12px 2px; }
+  #rage strong { display: block; font-size: .85em; }
+  form { padding: 10px; background: var(--vscode-input-background, var(--bg)); color: var(--vscode-input-foreground, var(--fg)); position: relative; border-color: var(--vscode-input-border, var(--line)); border-radius: 13px; }
+  form:focus-within { border-color: var(--focus); }
+  textarea { display: block; width: 100%; resize: vertical; min-height: 38px; max-height: 25vh; border: 0; outline: 0; color: inherit; background: transparent; font: inherit; padding: 2px 4px; }
+  textarea::placeholder { color: var(--vscode-input-placeholderForeground, var(--soft)); }
+  .actions { margin-top: 7px; gap: 10px; }
   .model-wrap { position: relative; margin-right: auto; min-width: 0; }
-  .model-btn { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 9px; border-radius: 4px; font-size: .9em; color: var(--vscode-foreground); background: var(--vscode-badge-background, rgba(128,128,128,.18)); border: 1px solid var(--vscode-widget-border, rgba(128,128,128,.25)); cursor: pointer; }
-  .model-btn:enabled:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,.28)); }
-  #model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .model-btn { gap: 7px; max-width: 100%; padding: 5px 8px; border-radius: 6px; font-size: .9em; border: 1px solid var(--line); }
+  .model-btn:enabled:hover, .model-btn[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+  .model-btn svg { flex: none; }
+  #model, .mod-name, .mod-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .caret { opacity: .75; font-size: .85em; }
-  .model-popover { position: absolute; left: 0; bottom: calc(100% + 6px); display: flex; align-items: stretch; background: var(--vscode-menu-background, var(--vscode-editorWidget-background)); color: var(--vscode-menu-foreground, var(--vscode-editor-foreground)); border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, rgba(128,128,128,.35))); border-radius: 8px; box-shadow: 0 8px 26px rgba(0,0,0,.35); z-index: 50; overflow: hidden; }
-  .model-popover[hidden] { display: none; }
-  .prov-col { width: 124px; padding: 5px; border-right: 1px solid var(--vscode-menu-separatorBackground, rgba(128,128,128,.22)); display: flex; flex-direction: column; gap: 2px; }
-  .mod-col { width: 224px; max-height: 250px; overflow-y: auto; padding: 5px; display: flex; flex-direction: column; gap: 2px; }
-  .item-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; font-size: .9em; text-align: left; cursor: pointer; }
-  .item-btn:enabled:hover, .item-btn.is-active { background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground)); color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground, inherit)); }
-  .mod-btn { display: flex; flex-direction: column; align-items: flex-start; width: 100%; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-  .mod-btn:enabled:hover, .mod-btn.is-current { background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground)); color: var(--vscode-menu-selectionForeground, inherit); }
-  .mod-top { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 6px; font-size: .9em; font-weight: 600; }
-  .mod-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mod-sub { font-size: .78em; color: var(--vscode-descriptionForeground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-  .act-btn { flex-shrink: 0; color: var(--vscode-button-foreground); background: var(--vscode-button-background); border: 1px solid var(--vscode-button-border, transparent); border-radius: 3px; padding: 4px 13px; font: inherit; cursor: pointer; }
-  button:disabled { opacity: .55; cursor: default; }
-  .act-btn:enabled:hover { background: var(--vscode-button-hoverBackground); }
-  :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+  .model-popover { position: absolute; left: -10px; bottom: calc(100% + 7px); height: min(298px, calc(100vh - 124px)); width: min(416px, calc(100vw - 2 * var(--gutter) - 2px));
+    display: flex; background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--bg))); color: var(--vscode-menu-foreground, var(--fg));
+    border: 1px solid var(--vscode-menu-border, var(--line)); border-radius: 11px; box-shadow: 0 7px 26px rgba(0,0,0,.18); z-index: 5; overflow: hidden; }
+  .prov-col, .mod-col { overflow-y: auto; min-width: 0; padding: 6px; }
+  .prov-col { width: clamp(92px, 32%, 124px); flex: none; border-right: 1px solid var(--line); }
+  .mod-col { flex: 1; }
+  .item-btn, .mod-btn { width: 100%; padding: 7px 9px; border-radius: 6px; text-align: left; font-size: .92em; }
+  .item-btn, .mod-top { justify-content: space-between; gap: 6px; }
+  .item-btn.is-active, .mod-btn.is-current { background: color-mix(in srgb, var(--focus) 14%, transparent); }
+  .item-btn:hover, .mod-btn:hover, .item-btn:focus-visible, .mod-btn:focus-visible { background: var(--vscode-menu-selectionBackground, var(--tint)); color: var(--vscode-menu-selectionForeground, var(--fg)); }
+  .mod-top { font-weight: 600; }
+  .mod-sub { color: inherit; opacity: .82; }
+  .act-btn { flex: none; gap: 6px; color: var(--vscode-button-foreground, #fff); background: var(--vscode-button-background, #276ab2); border: 1px solid var(--vscode-button-border, transparent); border-radius: 7px; padding: 5px 13px; font-size: .94em; }
+  .act-btn:disabled { opacity: .5; }
+  .act-btn:enabled:hover { background: var(--vscode-button-hoverBackground, #22609f); }
+  .hint { text-align: right; margin-top: 5px; font-size: .81em; }
+  @media (max-width: 370px) {
+    .bar { gap: 8px; } #portrait { width: 34px; height: 34px; } .model-btn svg, .item-btn .caret { display: none; }
+    .act-btn { padding-inline: 9px; } .item-btn, .mod-btn { padding-inline: 6px; } .prov-col { width: 92px; }
+    .hint { text-align: center; }
+  }
+  @media (max-height: 380px) {
+    .bar, #messages { padding-block: 4px; } #portrait { height: 32px; width: 32px; } .hint, #status { display: none; }
+    form { padding: 6px; } textarea { height: 38px; }
+  }
+  @media (forced-colors: active) { button { border: 1px solid; } .mod-btn.is-current, .item-btn.is-active { outline: 1px solid Highlight; } }
 </style>
 </head>
 <body>
+<header>
+  <div class="bar">
+    <img id="portrait" alt="" data-codex="__PORTRAIT_codex__" data-claude="__PORTRAIT_claude__" data-gemini="__PORTRAIT_gemini__">
+    <div class="identity">
+      <h1 id="identity">基米</h1>
+      <div id="status" role="status">选区问答</div>
+    </div>
+    <label class="rage-setting" title="连续等待回复 20 秒，角色会用粗口催你离开"><input id="rageEnabled" type="checkbox">暴躁模式</label>
+  </div>
+</header>
 <main><div id="messages" role="log" aria-label="对话"></div></main>
 <footer>
+  <div id="rage" role="status" hidden><img id="ragePortrait" alt=""><div class="speech"><strong id="rageName"></strong><span id="rageLine"></span></div></div>
   <p id="error" role="alert" hidden></p>
   <form id="composer">
-    <textarea id="prompt" rows="2" aria-label="继续提问" placeholder="继续提问…" title="Enter 发送，Shift+Enter 换行"></textarea>
+    <textarea id="prompt" rows="2" aria-label="继续提问" placeholder="接着问这段代码…" title="Enter 发送，Shift+Enter 换行"></textarea>
     <div class="actions">
       <div class="model-wrap" id="modelWrap">
-        <button id="modelBtn" type="button" class="model-btn" title="切换模型（先选 ChatGPT / Claude / Gemini，再选具体模型）">
-          <span>切换模型 ·</span>
+        <button id="modelBtn" type="button" class="model-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="modelPopover" title="切换模型">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.3" aria-hidden="true"><path d="M1 5 8 1.5 15 5 8 8.5Z M1 8.2l7 3.5 7-3.5 M1 11.4l7 3.5 7-3.5"/></svg>
           <span id="model">加载中…</span>
           <span class="caret">▾</span>
         </button>
-        <div id="modelPopover" class="model-popover" hidden>
+        <div id="modelPopover" class="model-popover" role="dialog" aria-label="切换模型" hidden>
           <div id="provCol" class="prov-col"></div>
           <div id="modCol" class="mod-col"></div>
         </div>
       </div>
-      <span id="status" role="status"></span>
-      <button id="stop" class="act-btn" type="button" hidden>停止</button>
-      <button id="send" class="act-btn" type="submit" disabled>发送</button>
+      <button id="stop" class="act-btn" type="button" hidden><svg width="12" height="12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" fill="currentColor" rx="2"/></svg>停止</button>
+      <button id="send" class="act-btn" type="submit" disabled>发送<svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 13V1M2 6L7 1 12 6"/></svg></button>
     </div>
   </form>
+  <div class="hint">Enter 发送　·　Shift + Enter 换行</div>
 </footer>
 <script nonce="__NONCE__">
   const host = acquireVsCodeApi();
@@ -83,7 +158,9 @@
   prompt.value = host.getState()?.draft || '';
   let busy = false;
   let groups = [];
+  let groupsSig = '';
   let activeGroupId = '';
+  let provHoverTimer = null;
   const rendered = [];
 
   function element(tag, value, className) {
@@ -91,6 +168,26 @@
     if (value !== undefined) node.textContent = value;
     if (className) node.className = className;
     return node;
+  }
+
+  let nextCopy = 0;
+  const copies = new Map();
+  function copyButton(item, code) {
+    const btn = element('button', undefined, 'copy');
+    btn.type = 'button';
+    const label = code ? '复制代码' : '复制回答';
+    btn.setAttribute('aria-label', label);
+    btn.addEventListener('click', () => {
+      const id = ++nextCopy;
+      copies.set(id, btn);
+      btn.dataset.copy = String(id);
+      host.postMessage({type: 'copy', id, index: item.index, code: code?.textContent});
+      setTimeout(() => {
+        copies.delete(id);
+        if (btn.dataset.copy === String(id)) btn.setAttribute('aria-label', label);
+      }, 1800);
+    });
+    return btn;
   }
 
   function fenceMarker(line, fence) {
@@ -101,9 +198,9 @@
   // Answers only grow while streaming. Finished blocks stay; the last block is extended in
   // place, so each chunk costs its own length instead of re-rendering the whole answer.
   // Only text nodes are created, so code and model output are never interpreted as HTML.
-  function renderAnswer(item, text) {
+  function renderAnswer(item, text, append = false) {
     let p = item.parse;
-    if (!p || item.text === null || !text.startsWith(item.text)) {
+    if (!p || item.text === null || (!append && !text.startsWith(item.text))) {
       item.body.replaceChildren();
       p = item.parse = {done: 0, fence: '', lines: 0, node: null, head: null, tail: null};
     }
@@ -113,6 +210,10 @@
       p.head = document.createTextNode('');
       p.tail = document.createTextNode('');
       p.node.append(p.head, p.tail);
+      if (p.fence) {
+        p.node.dataset.language = p.language || '代码';
+        p.node.append(copyButton(item, p.node));
+      }
       item.body.append(p.node);
     };
     const closeBlock = () => {
@@ -129,6 +230,7 @@
       if (marker !== null) {
         closeBlock();
         p.fence = p.fence ? '' : marker;
+        if (p.fence) p.language = line.trimStart().slice(marker.length).trim().split(/\s+/)[0].slice(0,20);
       } else {
         openBlock();
         p.head.appendData((p.lines++ ? '\n' : '') + line);
@@ -154,6 +256,7 @@
       if (!item) {
         const article = element('article');
         const selected = index === 0 && message.role === 'user';
+        article.className = selected ? 'selection' : message.role;
         const body = element(selected ? 'pre' : 'div');
         const label = element(selected ? 'summary' : 'div', '', selected ? '' : 'author');
         if (selected) {
@@ -164,10 +267,15 @@
           article.append(label, body);
         }
         log.append(article);
-        item = {article, label, body, selected, text: null};
+        item = {article, label, body, selected, index, text: null};
+        if (message.role === 'assistant') article.append(copyButton(item));
         rendered.push(item);
       }
-      const author = item.selected ? '查看本次提问与选区' : message.role === 'assistant' ? '基米' : '你';
+      if (item.selected && item.text !== message.text) {
+        const context = /^帮我看看\n\n(?:文件|语言)：([^\n]{1,180})\n/.exec(message.text);
+        item.context = context ? '代码选区　' + context[1] : '查看本次提问与选区';
+      }
+      const author = item.selected ? item.context : message.role === 'assistant' ? '基米' : '你';
       const labelText = message.notSent ? author + ' · 未发送' : author;
       if (item.label.textContent !== labelText) item.label.textContent = labelText;
       if (item.text !== message.text) {
@@ -180,29 +288,45 @@
     if (atEnd) scrollArea.scrollTop = scrollArea.scrollHeight;
   }
 
+  function hideModelPopover() {
+    clearTimeout(provHoverTimer);
+    provHoverTimer = null;
+    modelPopover.hidden = true;
+    modelBtn.setAttribute('aria-expanded', 'false');
+  }
+
   function renderModelsForGroup(group) {
     modCol.replaceChildren();
+    modCol.scrollTop = 0;
     if (!group || !Array.isArray(group.models)) return;
     for (const m of group.models) {
       const btn = element('button', undefined, 'mod-btn' + (m.active ? ' is-current' : ''));
       btn.type = 'button';
+      btn.title = [m.label, m.vendor, m.detail].filter(Boolean).join(' · ');
+      btn.setAttribute('aria-pressed', String(!!m.active));
       const top = element('div', undefined, 'mod-top');
       top.append(element('span', m.label || m.id, 'mod-name'), element('span', m.active ? '✓' : ''));
       btn.append(top);
       const sub = [m.vendor, m.detail && m.detail !== m.label ? m.detail : ''].filter(Boolean).join(' · ');
       if (sub) btn.append(element('div', sub, 'mod-sub'));
       btn.addEventListener('click', () => {
-        modelPopover.hidden = true;
+        hideModelPopover();
+        modelBtn.focus();
         host.postMessage({type: 'selectModel', key: m.key});
       });
       modCol.append(btn);
     }
   }
 
-  function renderModelPopover() {
+  function renderModelPopover(opts) {
+    const preserveScroll = Boolean(opts && opts.preserveScroll);
+    const prevScroll = preserveScroll ? modCol.scrollTop : 0;
+    clearTimeout(provHoverTimer);
+    provHoverTimer = null;
     provCol.replaceChildren();
     modCol.replaceChildren();
     if (!Array.isArray(groups) || !groups.length) return false;
+    groupsSig = JSON.stringify(groups);
     const current = groups.find(g => g.active) || groups[0];
     if (!activeGroupId || !groups.some(g => g.id === activeGroupId)) {
       activeGroupId = current.id;
@@ -211,6 +335,7 @@
       activeGroupId = gid;
       for (const child of provCol.children) {
         child.classList.toggle('is-active', child.dataset.gid === gid);
+        child.setAttribute('aria-pressed', String(child.dataset.gid === gid));
       }
       renderModelsForGroup(groups.find(g => g.id === gid) || groups[0]);
     };
@@ -219,11 +344,32 @@
       btn.type = 'button';
       btn.dataset.gid = g.id;
       btn.append(element('span', (g.active ? '● ' : '') + g.label), element('span', '▸', 'caret'));
-      btn.addEventListener('mouseenter', () => selectGroup(g.id));
-      btn.addEventListener('click', () => selectGroup(g.id));
+      btn.addEventListener('mouseenter', () => {
+        clearTimeout(provHoverTimer);
+        provHoverTimer = setTimeout(() => {
+          provHoverTimer = null;
+          if (activeGroupId !== g.id) selectGroup(g.id);
+        }, 75);
+      });
+      btn.addEventListener('mouseleave', () => {
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
+      });
+      btn.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
+        if (activeGroupId !== g.id) selectGroup(g.id);
+      });
+      btn.addEventListener('click', () => {
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
+        selectGroup(g.id);
+      });
       provCol.append(btn);
     }
     selectGroup(activeGroupId);
+    if (preserveScroll) modCol.scrollTop = prevScroll;
     return true;
   }
 
@@ -237,28 +383,46 @@
   modelBtn.addEventListener('click', () => {
     if (busy || !groups.length) return;
     if (!modelPopover.hidden) {
-      modelPopover.hidden = true;
+      hideModelPopover();
       return;
     }
-    if (renderModelPopover()) modelPopover.hidden = false;
+    if (renderModelPopover()) {
+      modelPopover.hidden = false;
+      modelBtn.setAttribute('aria-expanded', 'true');
+      provCol.querySelector('.is-active')?.focus();
+    }
   });
 
   document.addEventListener('pointerdown', event => {
     if (!modelPopover.hidden && !modelWrap.contains(event.target)) {
-      modelPopover.hidden = true;
+      hideModelPopover();
     }
   });
 
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !modelPopover.hidden) {
-      modelPopover.hidden = true;
+    if (modelPopover.hidden || event.isComposing) return;
+    if (event.key === 'Escape') {
+      hideModelPopover();
+      modelBtn.focus();
+    } else if (event.key.startsWith('Arrow') && modelPopover.contains(event.target)) {
+      event.preventDefault();
+      const column = provCol.contains(event.target) ? provCol : modCol;
+      if (event.key === 'ArrowRight') (modCol.querySelector('.is-current') || modCol.children[0])?.focus();
+      else if (event.key === 'ArrowLeft') provCol.querySelector('.is-active')?.focus();
+      else {
+        const items = Array.from(column.children);
+        const dir = event.key === 'ArrowDown' ? 1 : -1;
+        const next = items[(items.indexOf(event.target) + dir + items.length) % items.length];
+        next?.focus();
+        if (column === provCol) next?.click();
+      }
     }
   });
 
   byId('composer').addEventListener('submit', event => {
     event.preventDefault();
     if (busy || !prompt.value.trim()) return;
-    modelPopover.hidden = true;
+    hideModelPopover();
     const text = prompt.value;
     busy = true;
     prompt.value = '';
@@ -267,6 +431,7 @@
     host.postMessage({type: 'send', text});
   });
   byId('stop').addEventListener('click', () => host.postMessage({type: 'stop'}));
+  byId('rageEnabled').addEventListener('change', event => host.postMessage({type: 'setRageMode', enabled: event.target.checked}));
   prompt.addEventListener('input', () => {
     host.setState({draft: prompt.value});
     updateButtons();
@@ -279,6 +444,25 @@
   });
   window.addEventListener('message', event => {
     const state = event.data;
+    if (state?.type === 'copyResult') {
+      const btn = copies.get(state.id);
+      if (btn && btn.dataset.copy === String(state.id)) btn.setAttribute('aria-label', state.ok ? '已复制' : '复制失败');
+      return;
+    }
+    if (state?.type === 'rageMode') {
+      byId('rageEnabled').checked = state.enabled === true;
+      return;
+    }
+    if (state?.type === 'rage') {
+      const speech = state.speech;
+      if (speech) {
+        byId('ragePortrait').src = speech.portrait;
+        byId('rageName').textContent = speech.name;
+        byId('rageLine').textContent = speech.line;
+      }
+      byId('rage').hidden = !speech;
+      return;
+    }
     if (state?.type === 'append' && typeof state.text === 'string') {
       const item = rendered[state.index];
       if (!item || item.selected || typeof item.text !== 'string' || item.text.length !== state.from) {
@@ -287,20 +471,33 @@
       }
       const atEnd = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 40;
       const text = item.text + state.text;
-      renderAnswer(item, text);
+      renderAnswer(item, text, true);
       item.text = text;
       if (atEnd) scrollArea.scrollTop = scrollArea.scrollHeight;
       return;
     }
     if (state?.type !== 'state' || !Array.isArray(state.messages)) return;
     busy = state.busy;
+    byId('rageEnabled').checked = state.rageEnabled === true;
     if (Array.isArray(state.groups)) {
+      const nextSig = JSON.stringify(state.groups);
+      const changed = nextSig !== groupsSig;
       groups = state.groups;
-      if (!modelPopover.hidden) renderModelPopover();
+      if (!modelPopover.hidden && changed) renderModelPopover({preserveScroll: true});
     }
     show(state.messages);
     byId('model').textContent = state.model || '选择模型';
-    byId('status').textContent = busy ? '正在回答…' : '';
+    modelBtn.title = '切换模型 · ' + (state.model || '');
+    const role = ['gemini','claude','codex'].includes(state.role) ? state.role : 'codex';
+    if (document.body.dataset.role !== role) {
+      document.body.dataset.role = role;
+      const avatar = byId('portrait');
+      avatar.src = avatar.dataset[role];
+      byId('identity').textContent = {claude:'克劳德大小姐', gemini:'Gemini 猫娘', codex:'GPT 白龙娘'}[role];
+    }
+    document.body.dataset.busy = String(!!busy);
+    if (busy || !groups.length) hideModelPopover();
+    byId('status').textContent = busy ? '正在回答…' : '选区问答';
     byId('error').textContent = state.error || '';
     byId('error').hidden = !state.error;
     updateButtons();

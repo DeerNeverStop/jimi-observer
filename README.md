@@ -4,6 +4,12 @@
 
 ![Claude 与基米的日常、低额度、耗尽和复活立绘](./docs/Claude与Gemini额度差分.png)
 
+## 1.6.0 更新
+
+- Windows 用量面板打开时优先显示本地读数，按 F5 刷新，按 Esc 收起。短时间内重开会复用同一个窗口，收起约 15 秒后退出。安装时会尝试在本机编译 WPF 窗口，缺少编译器或本地程序校验失败时使用 PowerShell 加载同一界面。
+- Claude 详细页可切换会话、复制交接提示词、按日期查看用量。Codex 的挂件会在会话日志更新后刷新。Gemini 小屋和 VS Code 对话页已适配窄窗口、深色主题和键盘操作。
+- 已安装 1.5.0 的用户可以直接运行新版安装器，再重启相应宿主。VS Code 扩展单独更新到 0.6.0。个人对白请先保留原工作簿，并将自己的修改合并到新版总表后同步。
+
 ## 下载和安装
 
 从 [GitHub Releases](https://github.com/DeerNeverStop/jimi-observer/releases/latest) 下载自己平台的包，完整解压到准备长期保留的位置。
@@ -20,7 +26,7 @@ Release 页面的文件名带有版本号，以页面上实际列出的为准。
 
 | 宿主 | 单独安装 | 依赖 |
 | --- | --- | --- |
-| Claude Desktop | `node claude-observer/setup.cjs` | macOS 使用原生 AppKit。Windows 使用装有 PySide6 的 Python 3，可在相应环境执行 `python -m pip install PySide6`。 |
+| Claude Desktop | `node claude-observer/setup.cjs` | macOS 使用原生 AppKit。Windows 使用 Python 3 和 PySide6 的基础组件，可在相应环境执行 `python -m pip install PySide6-Essentials`。 |
 | 含 Codex 的 ChatGPT 桌面版，或独立 Codex Desktop | `node codex-observer/setup.cjs` | PATH 上需要支持 `codex plugin add` 的 Codex CLI。 |
 | Antigravity | `node gemini-observer/setup.cjs` | 需要支持 MCP Apps 辅助面板的版本。 |
 
@@ -37,6 +43,12 @@ Release 页面的文件名带有版本号，以页面上实际列出的为准。
 - **VS Code**　窗口右下角常驻角色挂件：左键听对白与三连戳，右键查看当前模型与额度，或选中代码点「帮我看看」在编辑器旁打开专用对话页。默认是独立浮层；Windows 上同意启用窗内模式后，角色改为画在编辑器窗口里。[VS Code 使用说明](./vscode-observer/README.md)
 
 [听点击和三连音效](./docs/Gemini点击与三连试听.wav) · [Claude 使用说明](./claude-observer/README.md) · [Codex 使用说明](./codex-observer/README.md)
+
+### 暴躁模式
+
+右键 Claude 或 Codex 桌面角色，在用量面板勾选「暴躁模式」。Windows 单独安装 Codex 时用 Shift + 右键，单装 Claude 时从 Shift + 右键打开挂件设置。在 VS Code 的「帮我看看」对话里，开关在输入框旁。
+
+开关默认关闭。开启后，模型仍在工作、宿主窗口连续处于前台约 20 秒，角色就会用粗口赶你走。继续停留，每隔约 60 秒换一句。切走会重新计时，任务结束就停。公开版 Antigravity 侧栏读不到对话运行状态。要体验猫娘的暴躁台词，可以在 VS Code 的「帮我看看」里选择 Gemini。
 
 ## 修改对白
 

@@ -16,11 +16,18 @@ const start = Date.parse('2026-01-01T00:00:00Z');
 const working = {id: 'a', status: 'working', model: 'demo', context: {percent: 85}};
 const completed = {...working, status: 'idle', turnOutcome: 'completed', turnOutcomeAt: new Date(start + 1000).toISOString()};
 
+test('passes observed active turn identity and drops it when work stops', () => {
+  const sample = createWidgetSampler();
+  assert.equal(sample({...working, turnId:'A'}, start).turnId, 'A');
+  assert.equal(sample({...working, turnId:'B'}, start + 1000).turnId, 'B');
+  assert.equal(sample({...completed, turnId:'B'}, start + 2000).turnId, null);
+});
+
 test('speaks only on the visible chat’s observed completion, even when another chat becomes latest', () => {
   const sample = createWidgetSampler();
   assert.equal(sample(working, start).contextPercent, 85);
   assert.deepEqual(sample(completed, start + 2000), {
-    sessionId: 'a', state: 'done', announceCompletion: true, announceRevival: false, contextPercent: 85, quotaRemainingPercent: null, model: 'demo'
+    sessionId: 'a', turnId: null, state: 'done', announceCompletion: true, announceRevival: false, contextPercent: 85, quotaRemainingPercent: null, model: 'demo'
   });
   assert.equal(sample(completed, start + 3000).announceCompletion, false);
   sample({...working, id: 'b'}, start + 4000);

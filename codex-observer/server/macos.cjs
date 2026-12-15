@@ -141,9 +141,10 @@ function startMacWidget(telemetry, createSampler, {
       let sample = createSampler(observeQuota), generation = 0, visibleState = false, missingHost = 0;
       try {
         const stop = launch({role:'codex', root:path.resolve(__dirname,'..'),
+          watch:telemetry.watch?.bind(telemetry),
           getSnapshot:async () => {
             const epoch = generation;
-            const selected = (await telemetry.snapshot({recent:true})).selected;
+            const selected = (await telemetry.snapshot({recent:true,summaryOnly:true})).selected;
             if (epoch !== generation || owner !== lock) return {};
             return {...sample(selected), quotaText:quotaText(selected)};
           },

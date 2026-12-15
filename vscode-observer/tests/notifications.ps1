@@ -1,7 +1,8 @@
 #requires -Version 5.1
+param([string]$WidgetSource)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-$source = Join-Path $PSScriptRoot '../../codex-observer/widget/VSCodeWindow.cs'
+$source = if ($WidgetSource) { $WidgetSource } else { Join-Path $PSScriptRoot '../../codex-observer/widget/VSCodeWindow.cs' }
 $checks = @'
 namespace CodexObserver {
     public static class NotificationChecks {

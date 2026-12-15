@@ -36,11 +36,18 @@ def background(alert, left, below, dpr):
     return canvas
 
 
-def wrapped_rows(text, size, weight, width, maximum, color):
-    font = QtGui.QFont()
-    font.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei"])
+@functools.lru_cache(maxsize=8)
+def bubble_font(size, weight):
+    # Selecting a CJK family directly avoids a system-wide fallback pass on the first Chinese line.
+    # Qt still substitutes individual unsupported glyphs (including emoji).
+    font = QtGui.QFont("Microsoft YaHei UI")
     font.setPixelSize(size)
     font.setWeight(weight)
+    return font
+
+
+def wrapped_rows(text, size, weight, width, maximum, color):
+    font = bubble_font(size, weight)
     rows = []
     option = QtGui.QTextOption()
     option.setWrapMode(QtGui.QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
@@ -101,6 +108,8 @@ class SpeechBubbleWindow(QtWidgets.QWidget):
 
     def configure(self, scale, motion, left=None, below=None):
         scale = max(.65, min(1.6, scale)) if isinstance(scale,(float,int)) and math.isfinite(scale) else 1
+        if (left is None or (left, below) == (self.left, self.below)) and self._scale == scale and motion == self.motion:
+            return
         if left is not None:
             self.left, self.below = left, below
         if scale != self._scale:
@@ -205,7 +214,12 @@ class SpeechBubbleWindow(QtWidgets.QWidget):
         if not self._opening:
             painter.setOpacity(progress)
         center = QtCore.QPointF(0,95 if self.below else 57)
+        # Snap the horizontal baseline onto device pixels at rest. Half-pixel origins
+        # otherwise shift hinted CJK strokes and punctuation between Qt versions.
+        pixels = self.devicePixelRatioF() * self.width() / 222
         for (row, font, _, color), origin in zip(self._rows, self._origins):
             painter.setFont(font)
             painter.setPen(QtGui.QColor(color))
-            painter.drawText(center + origin, row)
+            position = center + origin
+            position.setX(math.floor(position.x()*pixels + .5)/pixels)
+            painter.drawText(position, row)

@@ -131,6 +131,32 @@ test('native --check loads and exercises the shipped WPF view without a browser 
     assert.deepEqual(log('events.jsonl').map(e => e.type), ['wpf']);
 });
 
+test('WPF rage switch persists per character across panel openings', {skip:process.platform !== 'win32'}, async t => {
+  const {dir,env} = installFixture(t);
+  const script = `
+    . (Join-Path $env:JIMI_OBSERVER_HOME 'panel.ps1') -Check
+    $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Primitives.ButtonBase]::ClickEvent)
+    Set-PanelRole codex
+    if ($rageMode.IsChecked) {throw 'must start off'}
+    $rageMode.IsChecked = $true
+    $rageMode.RaiseEvent($click)
+    Set-PanelRole claude
+    if ($rageMode.IsChecked) {throw 'changed second role'}
+    Set-PanelRole gemini
+    if ($rageMode.Visibility -ne 'Collapsed') {throw 'unexpected switch'}
+    Set-PanelRole codex
+    if (!$rageMode.IsChecked) {throw 'did not restore preference'}
+    $rageMode.IsChecked = $false
+    $rageMode.RaiseEvent($click)
+    Set-PanelRole codex
+    if ($rageMode.IsChecked) {throw 'did not save off'}
+  `;
+  const ps = path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  await run(ps,['-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-Command',script],
+    {env,windowsHide:true,timeout:20000});
+  assert.deepEqual(fs.readdirSync(path.join(dir,'preferences')), []);
+});
+
 test('--status reads the requested thread and does not launch a panel, browser, or HTTP server', async t => {
   const {dir,env,cli,log} = installFixture(t);
   const sessions = path.join(env.CODEX_HOME,'sessions','2026','12','02');

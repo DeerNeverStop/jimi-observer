@@ -137,6 +137,7 @@ class PetView: InteractionView {
     var released: TimeInterval = -.infinity
     var lastTap: TimeInterval = -.infinity
     var lastCombo: TimeInterval = -.infinity
+    var working = false
     var resting = true
 
     func isKinetic(at t: TimeInterval) -> Bool {
@@ -156,6 +157,24 @@ class PetView: InteractionView {
             angle = p < 0.45 ? -2 + 4 * p / 0.45 : 2 * (1 - p) / 0.55
             sx += 0.04 * (1 - p) * cos(p * .pi)
             sy -= 0.06 * (1 - p) * cos(p * .pi)
+        } else if working {
+            let u = CGFloat(t.truncatingRemainder(dividingBy: 0.68) / 0.68)
+            let h = max(64, bounds.height)
+            let y1 = 0.98 - 1 / h, y2 = 1.02 + 2 / h
+            func ease(_ x: CGFloat) -> CGFloat { CGFloat(1 - cos(Double(x) * .pi)) / 2 }
+            if u < 0.35 {
+                let f = ease(u / 0.35)
+                sx = 1 + 0.02 * f
+                sy = 1 + (y1 - 1) * f
+            } else if u < 0.70 {
+                let f = ease((u - 0.35) / 0.35)
+                sx = 1.02 - 0.03 * f
+                sy = y1 + (y2 - y1) * f
+            } else {
+                let f = ease((u - 0.70) / 0.30)
+                sx = 0.99 + 0.01 * f
+                sy = y2 + (1 - y2) * f
+            }
         } else if resting {
             sy += CGFloat(0.011 * (1 - cos(t * 2 * .pi / 4.4)))
         }
@@ -371,6 +390,7 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
     var sprites = [String: Sprite]()
     var base = "idle", temporary = ""
     var poseUntil: TimeInterval = 0, talkUntil: TimeInterval = 0
+    var showingRage = false
     var size: CGFloat = 116, scale: CGFloat = 1
     var rightInset: CGFloat = 0, bottomInset: CGFloat = 0
     var motionMode = "full"
@@ -651,6 +671,10 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
                 lastBreathStep = -1
                 pet.needsDisplay = true
                 schedulePaint(1.0 / 60.0)
+            } else if pet.working {
+                lastBreathStep = -1
+                pet.needsDisplay = true
+                schedulePaint(1.0 / 30.0)
             } else if pet.resting {
                 // 16 steps per breath, each well under a pixel, keep idle repaints near 7 per second.
                 let step = Int(((1 - cos(current * 2 * .pi / 4.4)) * 8).rounded())
@@ -673,6 +697,7 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
         let key = temporary.isEmpty ? base : temporary
         let sprite = sprites[key] ?? sprites["idle"]
         pet.image = sprite?.image
+        pet.working = key == "think"
         pet.resting = !["dead","dizzy"].contains(key)
         hitDirty = true
         pet.needsDisplay = true
@@ -892,8 +917,16 @@ func parseEditorModelGroups(_ raw: Any?) -> [EditorModelGroup]? {
             follow()
         case "menu":
             applyMenuUpdate(m)
+        case "dismissRage":
+            if showingRage {
+                showingRage = false
+                talkUntil = 0
+                bubblePanel.orderOut(nil)
+                hitDirty = true
+            }
         case "say":
             guard visible, !pet.collapsed, let text = m["text"] as? String, !text.isEmpty else { return }
+            showingRage = m["rage"] as? Bool == true
             let locked = ["dead", "dizzy"].contains(base)
             let attention = m["attention"] as? Bool ?? false
             if let pose = m["pose"] as? String, sprites[pose] != nil,
@@ -946,6 +979,7 @@ final class QuotaWindow: NSWindow {
 @MainActor final class Readout: NSObject, NSWindowDelegate {
     let window: QuotaWindow
     let body = NSTextView()
+    var rageToggle: NSButton?
     let title: String
     let send: (Message) -> Void
     let keepWarm: Bool
@@ -999,11 +1033,36 @@ final class QuotaWindow: NSWindow {
         window.orderOut(nil)
         send(["type":"panel-hidden"])
         idleTimer?.invalidate()
-        let t = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.finish() }
         }
-        t.tolerance = 10
+        t.tolerance = 1
         idleTimer = t
+    }
+
+    // The standalone companion supplies this preference. Other readouts share this class.
+    func showRageToggle(enabled: Bool) {
+        if rageToggle == nil, let scroll = window.contentView as? NSScrollView {
+            let box = NSView(frame: scroll.frame)
+            window.contentView = box
+            let toggle = NSButton(checkboxWithTitle: "暴躁模式", target: self, action: #selector(changeRage(_:)))
+            toggle.toolTip = "模型运行时连续看窗口 20 秒，角色会爆粗口赶你走"
+            for view: NSView in [scroll, toggle] {
+                box.addSubview(view)
+                view.translatesAutoresizingMaskIntoConstraints = false
+            }
+            NSLayoutConstraint.activate([
+                scroll.topAnchor.constraint(equalTo: box.topAnchor), scroll.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                scroll.trailingAnchor.constraint(equalTo: box.trailingAnchor), scroll.bottomAnchor.constraint(equalTo: toggle.topAnchor, constant: -6),
+                toggle.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14), toggle.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8)
+            ])
+            rageToggle = toggle
+        }
+        rageToggle?.state = enabled ? .on : .off
+    }
+
+    @objc func changeRage(_ sender: NSButton) {
+        send(["type":"setRage","enabled":sender.state == .on])
     }
 
     func receive(_ m: Message) {
@@ -1015,6 +1074,7 @@ final class QuotaWindow: NSWindow {
         window.title = String(titleText.prefix(120))
         let display = String(text.prefix(100_000))
         if body.string != display { body.string = display }
+        if let enabled = m["rageEnabled"] as? Bool { showRageToggle(enabled: enabled) }
         if !shown {
             shown = true
             if !everCentered {
@@ -1207,6 +1267,13 @@ func selfTest() {
     require(!readout.shown && !readout.window.isVisible && finishedCount == 0 && acknowledgments.last?["type"] as? String == "panel-hidden", "warm readout suspends without terminating")
     readout.receive(["type":"panel","text":"再次秒开","requestId":3])
     require(readout.shown && readout.window.isVisible && readout.window.windowNumber == window && (acknowledgments.last?["requestId"] as? NSNumber)?.intValue == 3, "warm readout reopens same native window")
+    require(readout.rageToggle == nil, "quota-only panel keeps its original layout")
+    readout.receive(["type":"panel","text":"测试","rageEnabled":false])
+    require(readout.rageToggle?.state == .off, "rage checkbox starts off")
+    readout.rageToggle?.performClick(nil)
+    require(acknowledgments.last?["type"] as? String == "setRage" && acknowledgments.last?["enabled"] as? Bool == true, "rage checkbox updates the companion")
+    readout.receive(["type":"panel","text":"测试","rageEnabled":true])
+    require(readout.rageToggle?.state == .on, "rage checkbox restores saved selection")
     readout.idleTimer?.invalidate()
     readout.window.orderOut(nil)
 

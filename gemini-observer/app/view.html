@@ -5,22 +5,30 @@
 <title>基米小屋</title>
 <style>/*{STYLES}*/</style>
 <main>
-  <div class="toolbar">
-    <button id="quota" aria-expanded="false" aria-controls="quotaPanel">模型额度</button>
-    <button id="settings" aria-expanded="false" aria-controls="settingsPanel">挂件设置</button>
-  </div>
-  <section id="quotaPanel" hidden>此面板无法读取账户额度。请在 Antigravity 中打开<strong>Settings（设置）→ Models（模型）</strong>，查看剩余额度和重置时间。</section>
+  <header>
+    <h1><svg width="21" height="21" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M8 1c.6 5.8 2.2 7.4 8 8-5.8.6-7.4 2.2-8 8-.6-5.8-2.2-7.4-8-8 5.8-.6 7.4-2.2 8-8Z"/><path d="M16 0c.3 2.9 1.1 3.7 4 4-2.9.3-3.7 1.1-4 4-.3-2.9-1.1-3.7-4-4 2.9-.3 3.7-1.1 4-4Z"/></svg>基米小屋</h1>
+    <div class="toolbar">
+      <button id="quota" aria-expanded="false" aria-controls="quotaPanel">额度指引</button>
+      <button id="settings" aria-expanded="false" aria-controls="settingsPanel">挂件设置</button>
+    </div>
+  </header>
+  <section id="quotaPanel" hidden>
+    <strong>在 Antigravity 中查看额度</strong>
+    <p>打开 Settings（设置）→ Models（模型），查看各模型的剩余额度和重置时间。</p>
+    <small>宿主暂未向挂件提供账户额度。</small>
+  </section>
   <section id="settingsPanel" hidden>
     <label>皮肤<select id="skin"><option value="purple">经典紫瞳</option><option value="heterochromia">粉金异瞳</option></select></label>
     <label>声音<select id="soundSet"><option value="boing">Q 弹叮咚</option><option value="nya">软萌喵呜</option><option value="duck">小黄鸭</option></select></label>
     <label>开启音效<input id="soundEnabled" type="checkbox" checked></label>
-    <label>音量<input id="volume" type="range" min="0" max="1" step=".01" value=".78"></label>
+    <label>音量<span class="range"><input id="volume" type="range" min="0" max="1" step=".01" value=".78"><output id="volumeValue" for="volume"></output></span></label>
     <label>动态效果<select id="motionMode"><option value="full">完整动效</option><option value="system">跟随系统</option></select></label>
-    <label>气泡大小<input id="bubbleScale" type="range" min=".65" max="1.6" step=".05" value="1"></label>
+    <label>气泡大小<span class="range"><input id="bubbleScale" type="range" min=".65" max="1.6" step=".05" value="1"><output id="bubbleScaleValue" for="bubbleScale"></output></span></label>
     <label>表情预览<select id="preview"><option value="idle">待机</option><option value="eat">思考</option><option value="wait">等待确认</option><option value="xd">被戳啦</option><option value="grin">得意</option><option value="dizzy">头晕</option><option value="dead">倒下</option><option value="revived">复活</option></select></label>
     <small id="saveState" role="status"></small>
   </section>
   <div id="stage">
+    <div class="hint">轻点聊天<br>连点三次有彩蛋</div>
     <button id="bubble" aria-label="听下一句" hidden>
       <svg viewBox="0 0 222 152" aria-hidden="true"><g fill="#fff" stroke="#293978">
         <ellipse cx="111" cy="57" rx="102" ry="50" stroke-width="2"/>

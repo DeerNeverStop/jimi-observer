@@ -13,6 +13,7 @@ const {createChat, personaForModel} = require('../src/chat.cjs');
 const {
   providerForModel,
   readCodexModelEntries,
+  readClaudeModelEntries,
   createCliModelHandle
 } = require('../src/local-models.cjs');
 const {installWorkbenchHud, computeVscodeChecksum} = require('../src/workbench-hud.cjs');
@@ -72,6 +73,83 @@ test('Codex cache reader prioritizes gpt-6.2-astra and gpt-6.2-sol and maps pers
   assert.equal(providerForModel({id: 'gemini-3.5-flash', vendor: 'gemini-cli'}), 'gemini');
   assert.equal(personaForModel({id: 'gpt-6.2-astra'}), 'codex');
   assert.equal(personaForModel({id: 'claude-fable-5-2'}), 'claude');
+});
+
+test('current Codex priority and usable context take precedence over names, hidden models and profiles', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-catalog-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const cache = path.join(dir, 'models_cache.json');
+  fs.writeFileSync(path.join(dir, 'config.toml'), '[profiles.work]\nmodel = "private"\n');
+  fs.writeFileSync(cache, '\ufeff' + JSON.stringify({models: [
+    {slug: 'gpt-6.2-astra', priority: 100},
+    {slug: 'new-release', display_name: 'Current', visibility: 'list', priority: 5,
+      context_window: 320000, effective_context_window_percent: 90},
+    {slug: 'deprecated', visibility: 'hide', priority: 0}, {slug: 'codex-auto-review', priority: 1},
+    {slug: 'new-release', priority: 6}, {slug: '--help'}, {slug: 'older-cache'}, null
+  ]}));
+  const models = readCodexModelEntries(dir);
+  assert.deepEqual(models.map(m => m.id), ['new-release','gpt-6.2-astra','older-cache']);
+  assert.deepEqual(models[0], {id: 'new-release', name: 'Current', maxInputTokens: 288000});
+  fs.writeFileSync(cache, '{');
+  assert.equal(readCodexModelEntries(dir)[0].id, 'codex-default');
+  fs.writeFileSync(path.join(dir, 'config.toml'), '\ufeffmodel = "custom-alias"\n[profiles.work]\nmodel = "private"\n');
+  fs.truncateSync(cache, 9 * 1024 * 1024);
+  assert.deepEqual(readCodexModelEntries(dir).map(m => m.id), ['custom-alias']);
+});
+
+test('Claude reads the chosen profile and only the bounded prefix of its observer history', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-claude-catalog-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(dir,'settings.json'), '\ufeff' + JSON.stringify({
+    model:'claude-current',modelSettings:{'claude-user-choice':{},'--help':{}}
+  }));
+  fs.writeFileSync(path.join(dir,'index_cache.json'), JSON.stringify(['claude-history', ' '.repeat(600000), 'claude-late']));
+  const entries = readClaudeModelEntries(dir, {CLAUDE_CONFIG_DIR:dir,CLAUDE_OBSERVER_DATA_DIR:dir});
+  assert.deepEqual(entries.map(m => m.id), ['claude-current','claude-user-choice','claude-history','opus','sonnet','haiku']);
+});
+
+function mockCodexCli(t, source) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jimi-mock-codex-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force:true}));
+  const main = path.join(dir, 'mock.cjs');
+  fs.writeFileSync(main, [
+    'const fs = require("node:fs");',
+    'const output = process.argv[process.argv.indexOf("-o") + 1];',
+    'if (process.argv.includes("-m")) throw Error("default must not override config.toml");',
+    'const write = event => console.log(JSON.stringify(event));',
+    source
+  ].join('\n'));
+  return createCliModelHandle({id: 'codex-default', name: 'Default', kind:'codex',
+    runner:{command:process.execPath, prefixArgs:[main]}});
+}
+
+test('Codex default omits -m, mixed JSONL events append once, and last-message files are removed', async t => {
+  const model = mockCodexCli(t, [
+    'process.stdin.resume();',
+    'const item = (type, text) => write({type, item:{type:"agent_message",id:"a",text}});',
+    'const delta = text => write({msg:{type:"agent_message_delta",delta:text}});',
+    'fs.writeFileSync(output, "fallback");',
+    'delta("a"); item("item.updated", "ab"); delta("cd"); item("item.completed", "abcde");',
+    'write({type:"item.completed",item:{type:"agent_message",id:"file",text:output}});'
+  ].join('\n'));
+  const reply = await model.sendRequest([{role:'user',text:'ok'}], {});
+  let answer = '';
+  for await (const token of reply.text) answer += token;
+  assert.equal(answer.slice(0,5), 'abcde');
+  assert.match(path.basename(answer.slice(5)), /^jimi-codex-.*\.txt$/);
+  assert.ok(!fs.existsSync(answer.slice(5)));
+});
+
+test('CLI exit while stdin is still being written reports an error after partial text', async t => {
+  const model = mockCodexCli(t, [
+    'write({type:"item.updated", item:{type:"agent_message",id:"first",text:"partial"}});',
+    'write({type:"turn.failed",error:{message:"provider unavailable"}});',
+    'process.stdout.write("",()=>process.exit(2));'
+  ].join('\n'));
+  const reply = await model.sendRequest([{role:'user',text:'x'.repeat(1024*1024)}], {});
+  let answer = '';
+  await assert.rejects(async () => { for await (const token of reply.text) answer += token; }, /provider unavailable/);
+  assert.equal(answer, 'partial');
 });
 
 test('two-level model groups, two-step QuickPick back navigation, and live in-panel switching work end-to-end', async () => {

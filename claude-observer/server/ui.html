@@ -1,505 +1,617 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Claude 娘观察台 · Claude Observer</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude 观察台 · 基米</title>
 <!--__OBSERVER_BOOT__-->
 <style>
   :root {
-    --bg: #FAF6F1;
-    --card: #FFFFFF;
-    --card-soft: #F5EDE4;
-    --border: rgba(154, 92, 56, 0.16);
-    --text: #2C211B;
-    --muted: #7A6355;
-    --accent: #D97757;
-    --accent-deep: #B85838;
-    --accent-soft: rgba(217, 119, 87, 0.14);
-    --amber: #D99038;
-    --green: #3A9666;
-    --red: #C84B31;
-    --shadow: 0 8px 24px rgba(100, 56, 32, 0.08);
-    --hm0: #EFE7DD;
-    --hm1: #F7D7C4;
-    --hm2: #EEAE8B;
-    --hm3: #DF8158;
-    --hm4: #B8522E;
+    color-scheme: light dark;
+    --bg: #f7f5f1; --surface: #fff; --soft: #f7f5f2; --rule: #e7e2db;
+    --text: #2c2521; --muted: #70665f; --accent: #a43f22; --active: #fff1e9;
+    --ink: #342821; --on-ink: #fff; --good: #236c54; --green: #348068; --warn: #a34321;
+    --map1: #f5d2bc; --map2: #ecaa84; --map3: #da724c; --map4: #9c4529;
+    --track: #ede9e4; --glow: 0 3px 6px #51372205;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #1B1714;
-      --card: #241F1B;
-      --card-soft: #2D2621;
-      --border: rgba(232, 165, 130, 0.16);
-      --text: #F4EBE3;
-      --muted: #B29F91;
-      --accent: #E28868;
-      --accent-deep: #F09C7E;
-      --accent-soft: rgba(226, 136, 104, 0.16);
-      --shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
-      --hm0: #2E2722;
-      --hm1: #543326;
-      --hm2: #844830;
-      --hm3: #B96342;
-      --hm4: #E88B67;
+      --bg: #171717; --surface: #212120; --soft: #2b2927; --rule: #3b3835;
+      --text: #f6f2ec; --muted: #bdb5ae; --accent: #ffaf8b; --active: #412b23;
+      --ink: #f6ede6; --on-ink: #31251f; --good: #8edbba; --green: #69b696; --warn: #ffab80;
+      --map1: #5f3426; --map2: #995335; --map3: #d67850; --map4: #ffb087;
+      --track: #393633; --glow: none;
     }
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    line-height: 1.48;
-  }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 18px 20px 36px; }
-  .topbar {
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    background: var(--card); border: 1px solid var(--border); border-radius: 18px;
-    padding: 12px 18px; box-shadow: var(--shadow); margin-bottom: 16px;
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand img { width: 44px; height: 44px; object-fit: contain; filter: drop-shadow(0 3px 6px rgba(184,88,56,0.22)); }
-  .brand h1 { font-size: 17px; margin: 0; font-weight: 700; }
-  .brand .sub { font-size: 12px; color: var(--muted); }
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-  .tab {
-    border: 1px solid var(--border); background: var(--card-soft); color: var(--text);
-    border-radius: 999px; padding: 6px 13px; font-size: 12.5px; cursor: pointer; font-weight: 600;
-    transition: all 0.15s ease;
-  }
-  .tab.active { background: var(--accent); color: #fff; border-color: transparent; }
-  .tab:hover:not(.active) { border-color: var(--accent); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-    padding: 14px 16px; box-shadow: var(--shadow);
-  }
-  .card-title { font-size: 12px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
-  .metric { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; }
-  .metric-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  .bar-track { height: 8px; background: var(--card-soft); border-radius: 99px; overflow: hidden; margin-top: 8px; }
-  .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--amber)); transition: width 0.35s ease; }
-  .bar-fill.warn { background: linear-gradient(90deg, #E29B38, #D95338); }
-  .bar-fill.good { background: linear-gradient(90deg, #4AB07A, #3A9666); }
-  .section-head { display: flex; justify-content: space-between; align-items: center; margin: 16px 0 10px; gap: 10px; flex-wrap: wrap; }
-  .section-head h2 { margin: 0; font-size: 15px; }
-  .btn {
-    border: 1px solid var(--border); background: var(--card-soft); color: var(--text);
-    border-radius: 10px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
-  }
-  .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
-  .btn:hover { opacity: 0.9; }
-  .conv-list { display: grid; gap: 10px; }
-  .conv-item {
-    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 12px 15px; display: flex; flex-direction: column; gap: 6px; cursor: pointer;
-    transition: border-color 0.15s ease, transform 0.12s ease;
-  }
-  .conv-item:hover { border-color: var(--accent); transform: translateY(-1px); }
-  .conv-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-  .conv-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .conv-name { font-weight: 700; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700;
-    padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep);
-    white-space: nowrap;
-  }
-  .badge.live { background: rgba(58,150,102,0.16); color: var(--green); }
-  .badge.wait { background: rgba(217,144,56,0.2); color: var(--amber); }
-  .conv-meta { font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
-  .hm-wrap { overflow-x: auto; padding-bottom: 6px; }
-  .hm-grid { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 13px); gap: 3px; width: max-content; }
-  .hm-cell { width: 13px; height: 13px; border-radius: 3px; background: var(--hm0); cursor: pointer; }
-  .hm-cell.l1 { background: var(--hm1); }
-  .hm-cell.l2 { background: var(--hm2); }
-  .hm-cell.l3 { background: var(--hm3); }
-  .hm-cell.l4 { background: var(--hm4); }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
-  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  pre.handoff {
-    background: var(--card-soft); border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px 14px; white-space: pre-wrap; word-break: break-word;
-    font-family: Consolas, 'Cascadia Code', monospace; font-size: 12px; max-height: 360px; overflow: auto;
-  }
-  .hidden { display: none !important; }
-  .toast {
-    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
-    background: var(--text); color: var(--bg); padding: 8px 16px; border-radius: 999px;
-    font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s;
-  }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif; font-variant-numeric: tabular-nums; }
+  button, input { font: inherit; border: 0; background: transparent; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .56; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  h1,h2,h3,p { margin: 0; }
+  h1 { font-size: 20px; line-height: 1.4; letter-spacing: -.3px; }
+  h2 { font-size: 16px; font-weight: 650; }
+  h3 { font-size: 14px; }
+  .wrap { width: min(1180px,100%); margin: auto; padding: 26px 30px 46px; }
+  .topbar,.brand,.inline,.row,.tabs,.conv-top { display: flex; align-items: center; gap: 10px; }
+  .topbar,.row,.conv-top { justify-content: space-between; }
+  .row,.inline,.topbar { flex-wrap: wrap; }
+  .brand { gap: 13px; min-width: 0; }
+  .brand img { width: 52px; height: 52px; object-fit: contain; }
+  .sub,.meta,#convCount,.legend { color: var(--muted); font-size: 12px; }
+  .sub { margin-top: 3px; }
+  #statusSub[data-live]::before { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 6px 1px 0; border-radius: 50%; background: var(--green); }
+  .tabs { padding: 4px; gap: 2px; border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); }
+  .tab,.btn { font-size: 13px; font-weight: 600; white-space: nowrap; padding: 7px 13px; border-radius: 8px; }
+  .tab { color: var(--muted); }
+  .btn { border: 1px solid var(--rule); background: var(--surface); }
+  .tab:hover,.btn:hover:not(:disabled) { background: var(--soft); color: var(--accent); }
+  .tab[aria-pressed="true"],.btn.primary,.btn.primary:hover:not(:disabled) { background: var(--ink); color: var(--on-ink); border-color: var(--ink); }
+  #btnRefresh { display: inline-flex; align-items: center; gap: 7px; min-height: 38px; }
+  #btnRefresh svg { width: 15px; height: 15px; }
+  #btnRefresh[aria-busy="true"] svg { animation: turn .9s linear infinite; }
+  @keyframes turn { to { transform: rotate(1turn); } }
+  main { margin-top: 24px; }
+  .grid,.master { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 14px; }
+  .card { border: 1px solid var(--rule); background: var(--surface); border-radius: 15px; box-shadow: var(--glow); padding: 19px; min-width: 0; }
+  .card+.card { margin-top: 16px; }
+  .grid>.card,.master>.card { margin: 0; }
+  .card-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; }
+  .card-title span:first-child { color: var(--text); font-size: 13px; font-weight: 600; }
+  .card-title span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52%; }
+  .metric { font-size: 30px; letter-spacing: -.7px; font-weight: 650; margin: 7px 0 10px; line-height: 1.2; }
+  .metric.low,.warn { color: var(--warn); }
+  .bar-track,.breakdown-bar { height: 6px; background: var(--track); border-radius: 9px; overflow: hidden; }
+  .bar-fill { height: 100%; width: 0; background: var(--map3); border-radius: inherit; transition: width .2s ease-out; }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.good { background: var(--green); }
+  .metric-sub { font-size: 12px; color: var(--muted); margin-top: 9px; overflow-wrap: anywhere; }
+  #todaySub { line-height: 1.6; }
+  .master { margin-top: 16px; grid-template-columns: minmax(0,1.16fr) minmax(0,1fr); align-items: start; gap: 16px; }
+  .master .card { padding: 20px; }
+  #breakdownCard { position: sticky; top: 16px; }
+  #search { width: 100%; padding: 9px 12px; margin-top: 14px; border-radius: 8px; background: var(--soft); font-size: 13px; border: 1px solid var(--rule); }
+  #search::placeholder { color: var(--muted); }
+  .conv-list { display: grid; gap: 4px; margin: 12px -7px -6px; }
+  .conv-item { text-align: left; width: 100%; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid transparent; }
+  .conv-item:hover { background: var(--soft); }
+  .conv-item[aria-pressed="true"] { background: var(--active); border-color: var(--map2); }
+  .conv-name { min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .badge { font-size: 11px; font-weight: 600; background: var(--soft); color: var(--muted); padding: 2px 7px; border-radius: 6px; flex: none; max-width: 38%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .badge.live { color: var(--good); }
+  .badge.wait { color: var(--warn); }
+  .conv-meta { display: flex; flex-wrap: wrap; gap: 4px 13px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .project { font-size: 12px; color: var(--accent); font-weight: 600; padding-bottom: 3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #bdTitle { margin: 16px 0 4px; overflow-wrap: anywhere; }
+  #bdBody { margin: 20px 0; font-size: 13px; color: var(--muted); }
+  .breakdown-row { display: grid; grid-template-columns: 6em 1fr 8.5em; gap: 12px; align-items: center; margin: 13px 0; }
+  .breakdown-val { text-align: right; color: var(--text); }
+  .tool-line { border-top: 1px solid var(--rule); margin-top: 22px; padding-top: 15px; line-height: 1.8; overflow-wrap: anywhere; }
+  .hm-wrap,.table-wrap { overflow-x: auto; margin-top: 18px; }
+  .hm-grid { display: grid; grid-auto-flow: column; grid-template-rows: 18px repeat(7,20px); grid-template-columns: 30px; grid-auto-columns: minmax(22px,1fr); gap: 4px; min-width: 510px; padding: 4px; }
+  .axis { font-size: 11px; line-height: 18px; white-space: nowrap; color: var(--muted); min-width: 0; }
+  .hm-cell,.legend i { background: var(--track); border-radius: 4px; }
+  .hm-cell { padding: 0; }
+  .hm-cell:hover { outline: 2px solid var(--accent); }
+  .l1 { background: var(--map1) !important; }
+  .l2 { background: var(--map2) !important; }
+  .l3 { background: var(--map3) !important; }
+  .l4 { background: var(--map4) !important; }
+  .legend { display: inline-flex; align-items: center; gap: 5px; }
+  .legend i { width: 12px; height: 12px; }
+  .map-caption { margin-top: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+  th,td { text-align: left; padding: 10px; border-bottom: 1px solid var(--rule); }
+  th { color: var(--muted); font-weight: 600; background: var(--soft); }
+  td.num,th.num { text-align: right; }
+  pre { background: var(--soft); padding: 20px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 Consolas,"Microsoft YaHei UI",monospace; }
+  .toast { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--on-ink);
+    padding: 9px 16px; border-radius: 12px; opacity: 0; pointer-events: none; }
   .toast.show { opacity: 1; }
-  .breakdown-row { display: flex; align-items: center; gap: 10px; margin: 7px 0; font-size: 12.5px; }
-  .breakdown-label { width: 104px; color: var(--muted); }
-  .breakdown-bar { flex: 1; height: 9px; background: var(--card-soft); border-radius: 99px; overflow: hidden; }
-  .breakdown-val { width: 120px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  [hidden] { display: none !important; }
+  @media (max-width: 945px) {
+    .wrap { padding: 20px; }
+    .grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .card { padding: 15px; }
+    .master { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+    .breakdown-row { grid-template-columns: 5em 1fr 7.8em; gap: 6px; font-size: 12px; }
+  }
+  @media (max-width: 740px) {
+    .master { grid-template-columns: minmax(0,1fr); }
+    #breakdownCard { position: static; }
+    .master .card { padding: 16px; }
+    .conv-list { max-height: 320px; overflow-y: auto; }
+    .topbar { gap: 18px; }
+    .topbar>.inline { width: 100%; }
+    .tabs { flex: 1; }
+    .tab { flex: 1; padding: 7px; }
+    .tab,.btn { font-size: 12px; }
+  }
+  @media (max-width: 490px) {
+    .wrap { padding: 14px 12px; }
+    .grid { gap: 8px; }
+    .card { padding: 12px; }
+    .card-title { display: block; }
+    .card-title span { display: block; }
+    .card-title span:last-child { max-width: 100%; }
+    .metric { font-size: 26px; }
+    .metric-sub { font-size: 11px; }
+    #btnRefresh span { display: none; }
+    .btn { padding: 7px 10px; }
+    .breakdown-row { grid-template-columns: 5em 1fr 7.4em; }
+    .tab { padding: 6px 4px; }
+    .topbar>.inline { gap: 6px; }
+    .master .card { padding: 14px; }
+    pre { padding: 12px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="topbar">
+  <header class="topbar">
     <div class="brand">
-      <img src="/assets/logo.png" alt="Claude 娘" />
+      <img src="/assets/logo.png" alt="">
       <div>
-        <h1>Claude 娘观察台 · Claude Observer</h1>
-        <div class="sub" id="statusSub">正在连接本地遥测引擎…</div>
+        <h1>Claude 观察台</h1>
+        <div class="sub" id="statusSub">正在读取本地记录…</div>
       </div>
     </div>
-    <div class="tabs">
-      <button class="tab active" data-tab="overview">实时总览</button>
-      <button class="tab" data-tab="heatmap">每日热力图</button>
-      <button class="tab" data-tab="handoff">交接提示词</button>
-      <button class="tab" id="btnRefresh">刷新</button>
+    <div class="inline">
+      <nav class="tabs" aria-label="观察台">
+        <button class="tab" data-tab="overview">用量总览</button>
+        <button class="tab" data-tab="heatmap">每日热力图</button>
+        <button class="tab" data-tab="handoff">交接提示词</button>
+      </nav>
+      <button class="btn" id="btnRefresh" aria-label="刷新本页" title="刷新本页">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 10a8.2 8.2 0 1 0-.9 6M20 4v6h-6"/>
+        </svg>
+        <span>刷新</span>
+      </button>
     </div>
-  </div>
-
-  <!-- TAB 1: OVERVIEW -->
-  <div id="tab-overview">
-    <div class="grid">
-      <div class="card">
-        <div class="card-title"><span>5 小时剩余额度</span><span id="fhTag">--</span></div>
-        <div class="metric" id="fhVal">--%</div>
-        <div class="bar-track"><div class="bar-fill" id="fhBar" style="width:0%"></div></div>
-        <div class="metric-sub" id="fhSub">读取 plan-usage-history.json</div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>7 天（每周）剩余额度</span><span id="wkTag">--</span></div>
-        <div class="metric" id="wkVal">--%</div>
-        <div class="bar-track"><div class="bar-fill" id="wkBar" style="width:0%"></div></div>
-        <div class="metric-sub" id="wkSub">--</div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>活跃会话上下文</span><span id="ctxModel">--</span></div>
-        <div class="metric" id="ctxVal">--%</div>
-        <div class="bar-track"><div class="bar-fill" id="ctxBar" style="width:0%"></div></div>
-        <div class="metric-sub" id="ctxSub">--</div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>今日累计消耗</span><span id="todayHit">--</span></div>
-        <div class="metric" id="todayVal">--</div>
-        <div class="metric-sub" id="todaySub">--</div>
-      </div>
-    </div>
-
-    <div class="card" id="breakdownCard" style="margin-bottom:16px">
-      <div class="card-title">
-        <span id="bdTitle">活跃会话上下文构成分析</span>
-        <span id="bdMeta">--</span>
-      </div>
-      <div id="bdBody" style="color:var(--muted);font-size:12.5px">点击下方任意会话可切换分析详情</div>
-    </div>
-
-    <div class="section-head">
-      <h2>最近 Claude 会话（点击切换上下文拆解与交接）</h2>
-      <span id="convCount" style="font-size:12px;color:var(--muted)"></span>
-    </div>
-    <div class="conv-list" id="convList"></div>
-  </div>
-
-  <!-- TAB 2: HEATMAP -->
-  <div id="tab-heatmap" class="hidden">
-    <div class="card" style="margin-bottom:14px">
-      <div class="card-title">
-        <span>18 周每日 Token 活跃热力图</span>
-        <span id="hmSummary">--</span>
-      </div>
-      <div class="hm-wrap"><div class="hm-grid" id="hmGrid"></div></div>
-      <div class="metric-sub" id="hmHoverTip">悬停或点击任意日期查看明细</div>
-    </div>
-
-    <div class="card">
-      <div class="section-head" style="margin-top:0">
-        <h2>近期每日 Token 明细</h2>
-        <div style="display:flex;gap:6px">
-          <button class="btn day-range" data-days="7">近 7 天</button>
-          <button class="btn primary day-range" data-days="14">近 14 天</button>
-          <button class="btn day-range" data-days="30">近 30 天</button>
+  </header>
+  <main>
+    <section id="tab-overview">
+      <div class="grid">
+        <div class="card">
+          <div class="card-title"><span>5 小时剩余</span><span id="fhTag">—</span></div>
+          <div class="metric" id="fhVal">—</div>
+          <div class="bar-track"><div class="bar-fill" id="fhBar"></div></div>
+          <div class="metric-sub" id="fhSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>每周剩余</span><span id="wkTag">—</span></div>
+          <div class="metric" id="wkVal">—</div>
+          <div class="bar-track"><div class="bar-fill" id="wkBar"></div></div>
+          <div class="metric-sub" id="wkSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>当前上下文</span><span id="ctxModel">—</span></div>
+          <div class="metric" id="ctxVal">—</div>
+          <div class="bar-track"><div class="bar-fill" id="ctxBar"></div></div>
+          <div class="metric-sub" id="ctxSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>今日用量</span><span id="todayHit">—</span></div>
+          <div class="metric" id="todayVal">—</div>
+          <div class="metric-sub" id="todaySub">—</div>
         </div>
       </div>
-      <table>
-        <thead>
-          <tr><th>日期</th><th>星期</th><th class="num">总 Token</th><th class="num">缓存命中</th><th class="num">轮次/步数</th><th>主力模型</th></tr>
-        </thead>
-        <tbody id="dailyTableBody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- TAB 3: SMART HANDOFF -->
-  <div id="tab-handoff" class="hidden">
-    <div class="card">
-      <div class="section-head" style="margin-top:0">
-        <h2 id="handoffTitle">Smart Handoff 交接提示词</h2>
-        <div style="display:flex;gap:8px">
-          <button class="btn" id="btnRegenHandoff">重新生成</button>
-          <button class="btn primary" id="btnCopyHandoff">一键复制 Markdown</button>
+      <div class="master">
+        <section class="card">
+          <div class="row"><h2>最近会话</h2><span id="convCount"></span></div>
+          <input type="search" id="search" placeholder="搜索最近的项目、会话或模型" autocomplete="off" aria-label="筛选最近会话">
+          <div class="conv-list" id="convList"></div>
+        </section>
+        <section class="card" id="breakdownCard">
+          <div class="row">
+            <h2>上下文构成</h2>
+            <button class="btn" id="follow" aria-pressed="true">跟随当前会话</button>
+          </div>
+          <h3 id="bdTitle"></h3>
+          <div class="meta" id="bdMeta"></div>
+          <div id="bdBody">选择会话后可查看用量明细</div>
+          <button class="btn primary" id="openHandoff" disabled>生成交接提示词</button>
+        </section>
+      </div>
+    </section>
+    <section id="tab-heatmap" hidden>
+      <div class="card">
+        <div class="row">
+          <h2>近 18 周用量</h2>
+          <span id="hmSummary" class="meta"></span>
+        </div>
+        <div class="hm-wrap"><div class="hm-grid" id="hmGrid"></div></div>
+        <div class="row map-caption">
+          <span id="hmHoverTip" class="meta">悬停或点选日期查看用量</span>
+          <span class="legend">少<i></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i>多</span>
         </div>
       </div>
-      <pre class="handoff" id="handoffText">正在生成…</pre>
-    </div>
-  </div>
+      <div class="card">
+        <div class="row">
+          <h2>每日明细</h2>
+          <div class="inline">
+            <button class="btn day-range" data-days="7">近 7 天</button>
+            <button class="btn day-range primary" data-days="14">近 14 天</button>
+            <button class="btn day-range" data-days="30">近 30 天</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>日期</th><th>星期</th><th class="num">总 Token</th><th class="num">缓存命中</th><th class="num">轮次 / 步数</th><th>主要模型</th></tr></thead>
+            <tbody id="dailyTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    <section id="tab-handoff" hidden>
+      <div class="card">
+        <div class="row">
+          <h2 id="handoffTitle">交接提示词</h2>
+          <div class="inline">
+            <button class="btn" id="btnRegenHandoff">重新生成</button>
+            <button class="btn primary" id="btnCopyHandoff" disabled>复制 Markdown</button>
+          </div>
+        </div>
+        <pre id="handoffText">正在整理…</pre>
+      </div>
+    </section>
+  </main>
 </div>
-
-<div class="toast" id="toast">已复制</div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
 (() => {
-  const boot = window.__OBSERVER_BOOT__ || {};
-  const TOKEN = boot.token || '';
-  let selectedConvId = '';
-  let dailyRange = 14;
-  let lastStatus = null;
-  let lastDaily = null;
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const token = window.__OBSERVER_BOOT__?.token || '';
+  const pending = new Map();
+  const tabs = ['overview','heatmap','handoff'];
+  const list = byId('convList');
+  const copyButton = byId('btnCopyHandoff');
+  const sub = byId('statusSub');
+  let tab, timer, dailyRange = 14, lastDaily, status, selected = '', pinned = false;
+  let breakdownKey = '', lastFull = 0, handoff = '';
+  const sessionRows = new Map();
 
-  function showToast(msg) {
-    const el = document.getElementById('toast');
-    el.textContent = msg;
-    el.classList.add('show');
-    clearTimeout(el._t);
-    el._t = setTimeout(() => el.classList.remove('show'), 2200);
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function toast(message) {
+    const box = byId('toast');
+    box.textContent = message;
+    box.classList.add('show');
+    clearTimeout(box.timer);
+    box.timer = setTimeout(() => box.classList.remove('show'), 2200);
+  }
+  function tokens(n) {
+    if (!Number.isFinite(n)) return '—';
+    if (n >= 1e9) return (n/1e9).toFixed(2) + 'B';
+    if (n >= 1e6) return (n/1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+    return String(Math.round(n));
+  }
+  const percent = n => Number.isFinite(n) ? n + '%' : '—';
+  const width = n => Math.min(100,Math.max(0,Number(n) || 0)) + '%';
+  const clock = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+  function countdown(ms) {
+    if (!Number.isFinite(ms) || !ms) return '重置时间未知';
+    const mins = Math.ceil((ms-Date.now())/60000);
+    if (mins <= 0) return '等待新额度记录';
+    const d = Math.floor(mins/1440), h = Math.floor(mins%1440/60), m = mins%60;
+    return (d ? d+' 天 '+h+' 小时' : (h ? h+' 小时 ' : '')+m+' 分钟') + '后重置';
   }
 
-  function fmtTok(n) {
-    const v = Number(n) || 0;
-    if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
-    if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
-    if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
-    return String(Math.round(v));
+  function syncBusy() {
+    const busy = [...pending.values()].some(entry => entry.manual);
+    byId('btnRefresh').setAttribute('aria-busy', String(busy));
   }
-
-  function fmtCountdown(targetMs) {
-    if (!targetMs) return '';
-    const diff = targetMs - Date.now();
-    if (diff <= 0) return '即将重置';
-    const mins = Math.floor(diff / 60000);
-    const d = Math.floor(mins / 1440);
-    const h = Math.floor((mins % 1440) / 60);
-    const m = mins % 60;
-    if (d > 0) return `${d}d${h}h 后重置`;
-    if (h > 0) return `${h}h${m}m 后重置`;
-    return `${m}m 后重置`;
+  function cancel(scope) {
+    pending.get(scope)?.controller.abort();
+    pending.delete(scope);
+    syncBusy();
   }
-
-  function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function pause() {
+    clearTimeout(timer);
+    for (const scope of pending.keys()) cancel(scope);
   }
-
-  async function apiGet(path) {
-    const res = await fetch(path, { headers: { 'X-Observer-Token': TOKEN } });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  }
-
-  function switchTab(tabName) {
-    document.querySelectorAll('.tab[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
-    ['overview', 'heatmap', 'handoff'].forEach((t) => {
-      document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tabName);
-    });
-    if (tabName === 'heatmap') void loadDaily(false);
-    if (tabName === 'handoff') void loadHandoff();
-  }
-
-  document.querySelectorAll('.tab[data-tab]').forEach((b) => {
-    b.addEventListener('click', () => switchTab(b.dataset.tab));
-  });
-
-  document.getElementById('btnRefresh').addEventListener('click', () => {
-    void loadStatus(true);
-    void loadDaily(true);
-  });
-
-  document.querySelectorAll('.day-range').forEach((b) => {
-    b.addEventListener('click', () => {
-      dailyRange = Number(b.dataset.days) || 14;
-      document.querySelectorAll('.day-range').forEach((x) => x.classList.toggle('primary', x === b));
-      renderDailyTable();
-    });
-  });
-
-  document.getElementById('btnRegenHandoff').addEventListener('click', () => void loadHandoff());
-  document.getElementById('btnCopyHandoff').addEventListener('click', async () => {
-    const txt = document.getElementById('handoffText').textContent || '';
+  // A late response cannot overwrite the current tab or a more recent selection.
+  async function request(scope, url, manual, show, report) {
+    cancel(scope);
+    const entry = {controller:new AbortController(), manual};
+    pending.set(scope, entry);
+    syncBusy();
+    const timeout = setTimeout(() => entry.controller.abort(), 12000);
     try {
-      await navigator.clipboard.writeText(txt);
-      showToast('已复制交接提示词到剪贴板');
-    } catch {
-      showToast('复制失败，请手动全选复制');
-    }
-  });
-
-  async function loadStatus(force = false) {
-    try {
-      const st = await apiGet(`/api/status?refresh=${force ? '1' : '0'}`);
-      lastStatus = st;
-      renderStatus(st);
-      if (!selectedConvId && st.activeConv) selectedConvId = st.activeConv.id;
-      if (selectedConvId) void loadBreakdown(selectedConvId);
-    } catch (err) {
-      document.getElementById('statusSub').textContent = `连接异常: ${err.message}`;
-    }
-  }
-
-  function renderStatus(st) {
-    const q = st.quota || {};
-    const c = st.activeConv;
-    const t = st.today || {};
-    const hydrateNote = st.hydratingRemaining > 0 ? ` · 后台补全历史中 (${st.hydratingRemaining})` : '';
-    document.getElementById('statusSub').textContent =
-      `已监控 ${st.totalConversations} 个会话 · ${st.isThinking ? 'Claude 正在思考…' : '静默守候中'}${hydrateNote}`;
-
-    if (q.available && q.fiveHourRemainingPct !== null) {
-      document.getElementById('fhVal').textContent = `${q.fiveHourRemainingPct}%`;
-      document.getElementById('fhTag').textContent = `已用 ${q.fiveHourUsedPct}%`;
-      document.getElementById('fhBar').style.width = `${q.fiveHourRemainingPct}%`;
-      document.getElementById('fhBar').className = `bar-fill ${q.fiveHourRemainingPct < 20 ? 'warn' : 'good'}`;
-      document.getElementById('fhSub').textContent = fmtCountdown(q.fiveHourResetEstMs) || '当前 5h 窗口正常';
-    } else {
-      document.getElementById('fhVal').textContent = '--';
-      document.getElementById('fhSub').textContent = '待 Claude Desktop 写入最新采样';
-    }
-
-    if (q.available && q.weeklyRemainingPct !== null) {
-      document.getElementById('wkVal').textContent = `${q.weeklyRemainingPct}%`;
-      document.getElementById('wkTag').textContent = `已用 ${q.weeklyUsedPct}%`;
-      document.getElementById('wkBar').style.width = `${q.weeklyRemainingPct}%`;
-      document.getElementById('wkBar').className = `bar-fill ${q.weeklyRemainingPct < 20 ? 'warn' : ''}`;
-      document.getElementById('wkSub').textContent =
-        fmtCountdown(q.weeklyResetEstMs) || (q.sampleAgeHours !== null ? `采样于 ${q.sampleAgeHours}h 前` : '当前周窗口正常');
-    } else {
-      document.getElementById('wkVal').textContent = '--';
-    }
-
-    if (c) {
-      document.getElementById('ctxVal').textContent = `${c.contextPct}%`;
-      document.getElementById('ctxModel').textContent = c.modelShort || c.modelLabel;
-      document.getElementById('ctxBar').style.width = `${Math.min(100, c.contextPct)}%`;
-      document.getElementById('ctxBar').className = `bar-fill ${c.contextPct >= 80 ? 'warn' : ''}`;
-      document.getElementById('ctxSub').textContent =
-        `${fmtTok(c.contextTokens)} / ${fmtTok(c.maxContextTokens)} · 缓存 ${c.cacheHitPct}%${c.tokPerSec ? ` · ${c.tokPerSec} tok/s` : ''}`;
-    }
-
-    document.getElementById('todayVal').textContent = fmtTok(t.totalTokens);
-    document.getElementById('todayHit').textContent = `缓存命中 ${t.cacheHitPct || 0}%`;
-    document.getElementById('todaySub').textContent =
-      `${t.conversations || 0} 会话 · ${t.rounds || 0} 轮${t.topModel ? ` · 主力 ${t.topModel}` : ''}`;
-
-    document.getElementById('convCount').textContent = `共 ${st.totalConversations} 个会话`;
-    const listEl = document.getElementById('convList');
-    listEl.innerHTML = (st.conversations || []).slice(0, 20).map((item) => {
-      const sel = item.id === selectedConvId ? ' selected' : '';
-      const statusBadge = item.waitState
-        ? `<span class="badge wait">待确认 · ${esc(item.waitState.label)}</span>`
-        : item.isThinking
-          ? `<span class="badge live">思考中</span>`
-          : `<span class="badge">${esc(item.modelShort || item.modelLabel)}</span>`;
-      return `<div class="conv-item${sel}" data-id="${esc(item.id)}">
-        <div class="conv-top">
-          <div class="conv-name">${esc(item.projectName)} · ${esc(item.title)}</div>
-          ${statusBadge}
-        </div>
-        <div class="conv-meta">
-          <span>上下文 ${item.contextPct}% (${fmtTok(item.contextTokens)}/${fmtTok(item.maxContextTokens)})</span>
-          <span>累计 ${fmtTok(item.totalTokens)}</span>
-          <span>缓存 ${item.cacheHitPct}%</span>
-          <span>${item.rounds} 轮 / ${item.steps} 步</span>
-          ${item.tokPerSec ? `<span>${item.tokPerSec} tok/s</span>` : ''}
-          ${item.totalCostUSD > 0 ? `<span>参考 $${item.totalCostUSD.toFixed(2)}</span>` : ''}
-        </div>
-      </div>`;
-    }).join('');
-
-    listEl.querySelectorAll('.conv-item').forEach((node) => {
-      node.addEventListener('click', () => {
-        selectedConvId = node.dataset.id || '';
-        listEl.querySelectorAll('.conv-item').forEach((x) => x.classList.toggle('selected', x === node));
-        void loadBreakdown(selectedConvId);
-      });
-    });
-  }
-
-  async function loadBreakdown(convId) {
-    try {
-      const bd = await apiGet(`/api/context-breakdown?convId=${encodeURIComponent(convId)}`);
-      if (!bd.ok) return;
-      const c = bd.conversation;
-      document.getElementById('bdTitle').textContent = `上下文拆解：${c.projectName} · ${c.title.slice(0, 36)}`;
-      document.getElementById('bdMeta').textContent = `${c.modelLabel} · ${c.contextPct}% (${fmtTok(c.contextTokens)})`;
-      const rows = (bd.categories || []).map((cat) => `
-        <div class="breakdown-row">
-          <div class="breakdown-label">${esc(cat.label)}</div>
-          <div class="breakdown-bar"><div class="bar-fill" style="width:${Math.max(2, cat.pct)}%"></div></div>
-          <div class="breakdown-val">${cat.pct}% (${fmtTok(cat.estTokens)})</div>
-        </div>
-      `).join('');
-      const tools = (bd.topTools || []).length
-        ? `<div style="margin-top:8px;font-size:12px;color:var(--muted)">高频工具：${bd.topTools.slice(0, 8).map((x) => `<b>${esc(x.name)}</b>×${x.count}`).join(' · ')}</div>`
-        : '';
-      document.getElementById('bdBody').innerHTML = rows + tools;
-    } catch {}
-  }
-
-  async function loadDaily(force = false) {
-    try {
-      const d = await apiGet(`/api/daily-tokens?days=126&refresh=${force ? '1' : '0'}`);
-      lastDaily = d;
-      document.getElementById('hmSummary').textContent =
-        `连续活跃 ${d.streakDays} 天 · 历史累计 ${fmtTok(d.allTime.totalTokens)}（缓存命中 ${d.allTime.cacheHitPct}%）`;
-      const maxTok = Math.max(1, ...d.days.map((x) => x.totalTokens));
-      const grid = document.getElementById('hmGrid');
-      grid.innerHTML = d.days.map((day) => {
-        const r = day.totalTokens / maxTok;
-        const lv = day.totalTokens === 0 ? '' : r > 0.72 ? ' l4' : r > 0.42 ? ' l3' : r > 0.16 ? ' l2' : ' l1';
-        return `<div class="hm-cell${lv}" data-tip="${esc(day.date)} (${esc(day.weekday)}): ${fmtTok(day.totalTokens)} tokens · 缓存 ${day.cacheHitPct}% · ${day.rounds} 轮${day.topModel ? ' · ' + esc(day.topModel) : ''}"></div>`;
-      }).join('');
-      grid.querySelectorAll('.hm-cell').forEach((cell) => {
-        cell.addEventListener('mouseenter', () => {
-          document.getElementById('hmHoverTip').textContent = cell.dataset.tip || '';
-        });
-      });
-      renderDailyTable();
-    } catch {}
-  }
-
-  function renderDailyTable() {
-    if (!lastDaily) return;
-    const rows = [...lastDaily.days].slice(-dailyRange).reverse();
-    document.getElementById('dailyTableBody').innerHTML = rows.map((day) => `
-      <tr>
-        <td>${esc(day.date)}${day.isToday ? ' <span class="badge">今天</span>' : ''}</td>
-        <td>${esc(day.weekday)}</td>
-        <td class="num">${fmtTok(day.totalTokens)}</td>
-        <td class="num">${day.cacheHitPct}%</td>
-        <td class="num">${day.rounds} / ${day.steps}</td>
-        <td>${esc(day.topModel || '-')}</td>
-      </tr>
-    `).join('');
-  }
-
-  async function loadHandoff() {
-    const el = document.getElementById('handoffText');
-    el.textContent = '正在整理上下文交接提示词…';
-    try {
-      const res = await apiGet(`/api/handoff-summary?convId=${encodeURIComponent(selectedConvId || '')}`);
-      if (!res.ok) {
-        el.textContent = res.error || '暂无可整理会话';
-        return;
+      const result = await fetch(url, {headers:{'X-Observer-Token':token}, signal:entry.controller.signal});
+      if (!result.ok) throw Error('HTTP ' + result.status);
+      const data = await result.json();
+      if (pending.get(scope) !== entry) return;
+      if (!data.ok) throw Error(data.error || '暂无可用记录');
+      show(data);
+    } catch (error) {
+      if (pending.get(scope) === entry) report(error.name === 'AbortError' ? '请求超时' : error.message);
+    } finally {
+      clearTimeout(timeout);
+      if (pending.get(scope) === entry) {
+        pending.delete(scope);
+        syncBusy();
+        if (scope === 'status' && tab === 'overview' && !document.hidden) {
+          const active = status?.isThinking || status?.waitingAlerts?.length || status?.hydratingRemaining;
+          timer = setTimeout(() => loadStatus(false), active ? 2000 : 6000);
+        }
       }
-      document.getElementById('handoffTitle').textContent = `Smart Handoff · ${res.projectName}`;
-      el.textContent = res.markdown;
-    } catch (err) {
-      el.textContent = `生成失败: ${err.message}`;
     }
   }
-
-  const initHash = (location.hash || '').replace(/^#/, '');
-  if (['overview', 'heatmap', 'handoff'].includes(initHash)) {
-    switchTab(initHash);
+  function quota(prefix, remaining, reset) {
+    const valid = Number.isFinite(remaining);
+    const value = byId(prefix+'Val'), bar = byId(prefix+'Bar');
+    value.textContent = percent(remaining);
+    value.classList.toggle('low', valid && remaining < 20);
+    byId(prefix+'Tag').textContent = valid ? '已用 '+percent(Math.round((100-remaining)*10)/10) : '暂无数据';
+    bar.style.width = width(remaining);
+    bar.className = 'bar-fill ' + (!valid ? '' : remaining < 20 ? 'warn' : 'good');
+    byId(prefix+'Sub').textContent = valid ? countdown(reset) : '等待 Claude 写入新记录';
   }
-  void loadStatus(true);
-  setInterval(() => void loadStatus(false), 3000);
+  function paintMetrics() {
+    const {quota:q,activeConv:c,today:t} = status;
+    quota('fh',q?.available ? q.fiveHourRemainingPct : null,q?.fiveHourResetEstMs);
+    quota('wk',q?.available ? q.weeklyRemainingPct : null,q?.weeklyResetEstMs);
+    byId('ctxVal').textContent = percent(c?.contextPct);
+    byId('ctxModel').textContent = c?.modelShort || c?.modelLabel || '暂无会话';
+    byId('ctxModel').title = c?.modelLabel || '';
+    byId('ctxBar').style.width = width(c?.contextPct);
+    byId('ctxBar').className = 'bar-fill' + (c?.contextPct >= 80 ? ' warn' : '');
+    byId('ctxSub').textContent = c ? tokens(c.contextTokens)+' / '+tokens(c.maxContextTokens)+' · 缓存 '+percent(c.cacheHitPct)
+      + (c.tokPerSec ? ' · '+c.tokPerSec+' tok/s' : '') : '等待会话开始';
+    byId('todayVal').textContent = tokens(t?.totalTokens);
+    byId('todayHit').textContent = '缓存 '+percent(t?.cacheHitPct);
+    byId('todaySub').textContent = t ? t.conversations+' 个会话 · '+t.rounds+' 轮'+(t.topModel ? ' · '+t.topModel : '') : '暂无用量记录';
+  }
+  function selection() {
+    byId('follow').setAttribute('aria-pressed',String(!pinned));
+    byId('follow').textContent = pinned ? '跟随当前会话' : '正在跟随';
+    byId('follow').disabled = !pinned;
+    byId('openHandoff').disabled = !selected;
+    for (const button of list.querySelectorAll('button')) button.setAttribute('aria-pressed',String(button.dataset.id === selected));
+  }
+  function renderList() {
+    const query = byId('search').value.trim().toLowerCase();
+    const rows = (status?.conversations || []).filter(item => !query ||
+      [item.projectName,item.title,item.modelLabel,item.modelShort].join(' ').toLowerCase().includes(query));
+    byId('convCount').textContent = query ? rows.length+' 个匹配' : '显示 '+rows.length+' / '+(status?.totalConversations || 0);
+    const ids = new Set(rows.map(row => row.id));
+    for (const [id,{node}] of sessionRows) {
+      if (!ids.has(id)) { node.remove(); sessionRows.delete(id); }
+    }
+    if (!sessionRows.size) list.replaceChildren();
+    for (const [index,item] of rows.entries()) {
+      const saved = sessionRows.get(item.id);
+      const node = saved?.node || el('button','conv-item');
+      if (list.children[index] !== node) list.insertBefore(node,list.children[index] || null);
+      const signature = JSON.stringify(item);
+      if (saved?.signature === signature) continue;
+      sessionRows.set(item.id,{node,signature});
+      node.dataset.id = item.id;
+      const heading = el('div','conv-top'), name = el('span','conv-name',item.title || '未命名会话');
+      name.title = name.textContent;
+      const badge = item.waitState ? el('span','badge wait','待确认') :
+        item.isThinking ? el('span','badge live','思考中') : el('span','badge', item.modelShort || item.modelLabel || 'Claude');
+      badge.title = item.waitState?.label || item.modelLabel || '';
+      heading.append(name,badge);
+      const meta = el('div','conv-meta');
+      const details = ['上下文 '+percent(item.contextPct),'累计 '+tokens(item.totalTokens),'缓存 '+percent(item.cacheHitPct),
+        item.rounds+' 轮 / '+item.steps+' 步'];
+      if (item.tokPerSec) details.push(item.tokPerSec+' tok/s');
+      if (item.totalCostUSD > 0) details.push('参考 $'+item.totalCostUSD.toFixed(2));
+      for (const segment of details) meta.append(el('span','',segment));
+      node.replaceChildren(el('div','project',item.projectName || 'Claude'),heading,meta);
+    }
+    if (!rows.length) list.append(el('p','meta',query ? '没有匹配的会话' : '还没有可显示的会话记录'));
+    selection();
+  }
+  byId('search').addEventListener('input',renderList);
+  list.addEventListener('click',event => {
+    const button = event.target.closest('button[data-id]');
+    if (!button) return;
+    selected = button.dataset.id;
+    pinned = true;
+    selection();
+    breakdown(true);
+  });
+  byId('follow').onclick = () => {
+    pinned = false;
+    selected = status?.activeConv?.id || '';
+    selection();
+    breakdown(true);
+  };
+  function breakdown(force) {
+    const id = selected, title = byId('bdTitle'), meta = byId('bdMeta'), body = byId('bdBody');
+    const item = status?.conversations?.find(c => c.id === id) || (status?.activeConv?.id === id ? status.activeConv : null);
+    if (!id) {
+      cancel('breakdown');
+      breakdownKey = '';
+      title.textContent = meta.textContent = '';
+      delete body.dataset.id;
+      body.textContent = '暂无上下文记录';
+      return;
+    }
+    const key = JSON.stringify([id,item?.lastActivityAt,item?.contextTokens,item?.steps,item?.totalTokens]);
+    if (!force && breakdownKey === key) return;
+    if (body.dataset.id !== id) {
+      body.dataset.id = id;
+      title.textContent = item?.title || '所选会话';
+      meta.textContent = '';
+      body.textContent = '正在分析上下文…';
+    }
+    breakdownKey = key;
+    void request('breakdown','/api/context-breakdown?convId='+encodeURIComponent(id),false,data => {
+      const c = data.conversation;
+      title.textContent = [c.projectName,c.title].filter(Boolean).join(' · ');
+      meta.textContent = [c.modelLabel,'上下文 '+percent(c.contextPct),tokens(c.contextTokens)+' tokens'].join(' · ');
+      const content = document.createDocumentFragment();
+      for (const cat of data.categories || []) {
+        const row = el('div','breakdown-row'), track = el('div','breakdown-bar'), fill = el('div','bar-fill');
+        fill.style.width = width(cat.pct);
+        track.append(fill);
+        row.append(el('span','',cat.label),track,el('span','breakdown-val',percent(cat.pct)+' · '+tokens(cat.estTokens)));
+        content.append(row);
+      }
+      if (data.topTools?.length) content.append(el('p','tool-line','常用工具  '+data.topTools.slice(0,8).map(x=>x.name+' × '+x.count).join(' · ')));
+      body.replaceChildren(content);
+    },error => {
+      breakdownKey = '';
+      body.textContent = error;
+    });
+  }
+
+  function loadStatus(force) {
+    clearTimeout(timer);
+    const reuse = !force && !status?.isThinking && !status?.waitingAlerts?.length && Date.now()-lastFull<45000;
+    const version = reuse ? status?.version || 0 : 0;
+    return request('status','/api/status?refresh='+(force?'1':'0')+'&sinceVersion='+version,force,data => {
+      if (!data.unchanged) {
+        status = data;
+        lastFull = Date.now();
+        if (!pinned) selected = data.activeConv?.id || '';
+        renderList();
+      }
+      if (!status) return;
+      const note = status.hydratingRemaining ? ' · 正在补全 '+status.hydratingRemaining+' 条记录' : '';
+      const state = status.waitingAlerts?.length ? '等待确认' : status.isThinking ? 'Claude 正在思考' : '已连接本机';
+      sub.textContent = state+' · 更新于 '+clock.format(Date.now())+note;
+      sub.dataset.live = '';
+      paintMetrics();
+      breakdown(force);
+    },error => {
+      sub.removeAttribute('data-live');
+      sub.textContent = '连接中断，'+error+'。将自动重试';
+    });
+  }
+  function loadDaily(force) {
+    return request('daily','/api/daily-tokens?days=126&refresh='+(force?'1':'0'),force,data => {
+      lastDaily = data;
+      sub.textContent = '本地记录 · 更新于 '+clock.format(Date.now());
+      byId('hmSummary').textContent = '连续活跃 '+data.streakDays+' 天 · 历史累计 '+tokens(data.allTime.totalTokens)+' tokens · 缓存 '+percent(data.allTime.cacheHitPct);
+      const max = Math.max(1,...data.days.map(day=>day.totalTokens));
+      const fragment = document.createDocumentFragment();
+      fragment.append(el('span','axis',''));
+      for (const day of data.days.slice(0,7)) fragment.append(el('span','axis',day.weekday));
+      for (const [index,day] of data.days.entries()) {
+        if (index%7===0) fragment.append(el('span','axis',index%21===0 ? day.date.slice(5).replace('-','/') : ''));
+        const ratio = day.totalTokens/max;
+        const level = !day.totalTokens ? '' : ratio>.72 ? ' l4' : ratio>.42 ? ' l3' : ratio>.16 ? ' l2' : ' l1';
+        const cell = el('button','hm-cell'+level);
+        cell.title = day.date+' '+day.weekday+' · '+tokens(day.totalTokens)+' tokens · 缓存 '+percent(day.cacheHitPct)+' · '+day.rounds+' 轮'+(day.topModel?' · '+day.topModel:'');
+        cell.setAttribute('aria-label',cell.title);
+        cell.tabIndex = index===data.days.length-1 ? 0 : -1;
+        fragment.append(cell);
+      }
+      byId('hmGrid').replaceChildren(fragment);
+      renderTable();
+    },error => { sub.textContent = '读取失败，'+error; });
+  }
+  for (const event of ['pointerover','focusin','click']) {
+    byId('hmGrid').addEventListener(event,e => {
+      if (e.target.title) byId('hmHoverTip').textContent = e.target.title;
+    });
+  }
+  byId('hmGrid').addEventListener('keydown',event => {
+    const step = {ArrowLeft:-7, ArrowRight:7, ArrowUp:-1, ArrowDown:1}[event.key];
+    if (!step) return;
+    const cells = [...byId('hmGrid').querySelectorAll('button')];
+    const next = cells[cells.indexOf(event.target)+step];
+    event.preventDefault();
+    if (!next) return;
+    for (const cell of cells) cell.tabIndex = cell===next ? 0 : -1;
+    next.focus();
+  });
+  function renderTable() {
+    if (!lastDaily) return;
+    const content = document.createDocumentFragment();
+    for (const day of lastDaily.days.slice(-dailyRange).reverse()) {
+      const row = el('tr');
+      const fields = [day.date,day.weekday,tokens(day.totalTokens),percent(day.cacheHitPct),day.rounds+' / '+day.steps,day.topModel || '—'];
+      fields.forEach((value,i)=>row.append(el('td',i>=2 && i<=4 ? 'num':'',value)));
+      content.append(row);
+    }
+    byId('dailyTableBody').replaceChildren(content);
+  }
+  document.querySelectorAll('.day-range').forEach(button => {
+    button.setAttribute('aria-pressed',String(Number(button.dataset.days)===dailyRange));
+    button.onclick = () => {
+      dailyRange = Number(button.dataset.days);
+      for (const other of document.querySelectorAll('.day-range')) {
+        other.classList.toggle('primary',other===button);
+        other.setAttribute('aria-pressed',String(other===button));
+      }
+      renderTable();
+    };
+  });
+
+  function loadHandoff(force) {
+    handoff = '';
+    copyButton.disabled = true;
+    const output = byId('handoffText');
+    byId('handoffTitle').textContent = '交接提示词';
+    output.textContent = '正在整理所选会话…';
+    return request('handoff','/api/handoff-summary?convId='+encodeURIComponent(selected),force,data => {
+      byId('handoffTitle').textContent = '交接提示词 · '+(data.projectName || 'Claude');
+      sub.textContent = '本地生成 · '+clock.format(Date.now());
+      handoff = typeof data.markdown==='string' ? data.markdown : '';
+      output.textContent = handoff || '当前会话暂无可整理的内容';
+      copyButton.disabled = !handoff;
+    },error => {
+      sub.textContent = '生成失败';
+      output.textContent = error;
+    });
+  }
+  byId('btnRegenHandoff').onclick = () => loadHandoff(true);
+  copyButton.onclick = async () => {
+    if (!handoff) return;
+    try { await navigator.clipboard.writeText(handoff); toast('已复制交接提示词'); }
+    catch { toast('复制失败，请手动选择文本复制'); }
+  };
+  function refresh(force=false) {
+    if (document.hidden) return;
+    if (tab === 'heatmap') return loadDaily(force);
+    if (tab === 'handoff') return loadHandoff(force);
+    return loadStatus(force);
+  }
+  function switchTab(next) {
+    if (next===tab) return;
+    pause();
+    tab = next;
+    sub.removeAttribute('data-live');
+    sub.textContent = '正在读取本地记录…';
+    for (const candidate of tabs) byId('tab-'+candidate).hidden = candidate!==next;
+    for (const button of document.querySelectorAll('[data-tab]')) {
+      button.setAttribute('aria-pressed',String(button.dataset.tab===next));
+    }
+    if (tab === 'overview') breakdownKey = '';
+    if (tab !== 'handoff') {
+      handoff = '';
+      copyButton.disabled = true;
+      byId('handoffText').textContent = '';
+    }
+    void refresh();
+  }
+  byId('btnRefresh').onclick = () => refresh(true);
+  byId('openHandoff').onclick = () => { switchTab('handoff'); byId('handoffTitle').scrollIntoView({block:'nearest'}); };
+  for (const button of document.querySelectorAll('[data-tab]')) button.onclick = () => switchTab(button.dataset.tab);
+  document.addEventListener('visibilitychange',() => {
+    if (document.hidden) {
+      if (pending.has('breakdown')) breakdownKey = '';
+      pause();
+    } else if (tab!=='handoff' || !handoff) void refresh();
+  });
+  const requested = location.hash.slice(1);
+  switchTab(tabs.includes(requested) ? requested : 'overview');
 })();
 </script>
 </body>

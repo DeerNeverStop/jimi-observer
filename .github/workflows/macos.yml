@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: ${{ matrix.runner == 'macos-15' && '26' || '22' }}
       - name: Build and check the universal native widget
         id: build
         run: |
@@ -42,7 +42,7 @@ jobs:
       - name: Exercise clean installation, registration, health checks and removal
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          npm install --global @openai/codex@0.163.0
+          npm install --global @openai/codex@0.177.4
           node macos/install-smoke.cjs
       - name: Package the macOS download
         if: matrix.runner == 'macos-15'

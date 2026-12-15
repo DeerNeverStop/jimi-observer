@@ -2,19 +2,20 @@
   "name": "jimi-companion",
   "displayName": "基米 · 编程搭档",
   "description": "右键窗口里的角色，和 AI 聊聊你选中的代码。",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "jimi-observer",
   "private": true,
   "engines": { "vscode": "^1.135.0" },
   "categories": ["Other"],
   "extensionKind": ["ui"],
   "main": "./src/extension.cjs",
-  "activationEvents": ["*"],
+  "activationEvents": ["onStartupFinished"],
   "capabilities": { "untrustedWorkspaces": { "supported": true } },
   "icon": "widget/codex.png",
   "contributes": {
     "commands": [
       { "command": "jimi.wake", "category": "基米", "title": "唤醒 AI 娘" },
+      { "command": "jimi.toggleRageMode", "category": "基米", "title": "切换暴躁模式" },
       { "command": "jimi.pickModel", "category": "基米", "title": "选择模型" },
       { "command": "jimi.openOverview", "category": "基米", "title": "打开桌面用量观察台" },
       { "command": "jimi.enableWorkbench", "category": "基米", "title": "启用窗内角色（会修改 VS Code 安装文件）" },
@@ -34,6 +35,12 @@
           "type": "boolean",
           "default": true,
           "description": "默认在窗口右下角显示角色。隐藏后可从状态栏或命令面板唤醒。"
+        },
+        "jimi.rageMode": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "在「帮我看看」里连续等模型 20 秒时，角色会用粗口催你离开。"
         }
       }
     },
@@ -43,11 +50,12 @@
       "jimi-companion-gemini": { "description": "Gemini 猫娘", "default": { "fontPath": "./widget/characters.woff", "fontCharacter": "\ue003" } }
     }
   },
+  "devDependencies": {"sharp": "0.35.6"},
   "scripts": {
     "test": "node --test tests/*.test.cjs",
     "vscode:prepublish": "node scripts/prepare.cjs",
     "vscode:uninstall": "node ./src/uninstall.cjs",
-    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-star-activation --out jimi-companion.vsix"
+    "package": "npx --yes @vscode/vsce@4.1.1 package --no-dependencies --out jimi-companion.vsix"
   },
   "files": ["src/*.cjs", "webview/*.html", "characters/*/dialogue.js", "characters/*/frames/*.png", "native/widget/*.cs", "native/widget/*.ps1", "native/widget/*.xaml", "native/macos/*.swift", "native/assets/sounds/*.wav", "widget/characters.woff", "widget/*.png", "README.md", "NOTICES.md", "LICENSE", "LICENSES/*.txt"],
   "repository": {

@@ -13,8 +13,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The documented minimum and the newest Node.js 22 release.
-        node: ['22.13.0', '22']
+        # Minimum supported runtime, existing 22.x installs, and the current LTS.
+        node: ['22.13.0', '22', '26']
+        include:
+          - node: '22'
+            python: '3.13'
+          - node: '26'
+            python: '3.15'
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -30,18 +35,26 @@ jobs:
       # PowerShell passes the globs through unchanged and node --test expands them.
       - name: Run project tests, including the Windows-only ones
         run: node --test --test-concurrency=2 tests/*.test.cjs gemini-observer/tests/*.test.cjs claude-observer/tests/*.test.cjs codex-observer/tests/*.test.cjs vscode-observer/tests/*.test.cjs 对白改稿/dialogue.test.cjs macos/*.test.cjs
+      - name: Exercise shared feedback preferences and VS Code notification geometry
+        if: matrix.node == '22'
+        shell: powershell
+        run: |
+          $env:JIMI_OBSERVER_HOME = Join-Path $env:RUNNER_TEMP 'jimi-widget-fixture'
+          $env:ANTIGRAVITY_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'jimi-companion-fixture'
+          & ./codex-observer/tests/widget-feedback.ps1
+          & ./vscode-observer/tests/notifications.ps1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.node == '22'
+        if: matrix.python
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.python }}
       - name: Check that the published dialogue matches the workbook
-        if: matrix.node == '22'
+        if: matrix.python
         run: python -B -X utf8 对白改稿/sync.py --check
       - name: Install the Python test dependencies
-        if: matrix.node == '22'
-        run: python -m pip install --disable-pip-version-check pytest PySide6
+        if: matrix.python
+        run: python -m pip install --disable-pip-version-check pytest PySide6-Essentials
       - name: Run the Python tests
-        if: matrix.node == '22'
+        if: matrix.python
         run: python -B -X utf8 -m pytest -q 对白改稿/test_sync.py claude-observer/tests/feedback_test.py claude-observer/tests/quota_widget_test.py
       - name: Package the Windows download
         if: matrix.node == '22'
@@ -54,7 +67,11 @@ jobs:
           $unpacked = Join-Path $env:RUNNER_TEMP 'windows-unpacked'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $archive = Join-Path $dist "jimi-observer-windows-$version.zip"
-          git archive --format=zip --prefix=jimi-observer/ -o $archive HEAD
+          # Build with the same image encoder as the VSIX. No npm packages are shipped.
+          npm install --prefix vscode-observer --no-save --package-lock=false --no-audit --no-fund
+          $stage = Join-Path $env:RUNNER_TEMP 'jimi-stage/jimi-observer'
+          node scripts/stage-windows.cjs $stage --compact
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,'Optimal',$true,[Text.Encoding]::UTF8)
           Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
           $root = Join-Path $unpacked 'jimi-observer'
           foreach ($name in '一键安装全部插件.bat', '一键卸载全部插件.bat', '一键同步台词.bat', '对白改稿/三角色台词总表.xlsx') {
@@ -62,6 +79,7 @@ jobs:
           }
           # cmd.exe needs CRLF in batch files with labels; .gitattributes provides it.
           if (-not ([IO.File]::ReadAllText((Join-Path $root '一键同步台词.bat')).Contains("`r`n"))) { throw 'batch files lost CRLF line endings' }
+          python -B -X utf8 (Join-Path $root '对白改稿/sync.py') --check
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
           $sums = Join-Path $dist 'SHA256SUMS.txt'
           Set-Content -LiteralPath $sums -Encoding utf8NoBOM -Value "$hash  $(Split-Path -Leaf $archive)"

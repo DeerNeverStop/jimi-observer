@@ -14,6 +14,12 @@ const MAX_LINE_JSON_PARSE = 2 * 1024 * 1024;
 // A turn only ends with an assistant end_turn; until then silence means a long generation or a running tool.
 const MODEL_REPLY_GRACE_MS = 3 * 60 * 1000;
 const RUNNING_TOOL_GRACE_MS = 10 * 60 * 1000;
+const INTERRUPTED_GRACE_MS = 30 * 60 * 1000;
+const ACTIVE_WINDOW_MS = Math.max(INTERRUPTED_GRACE_MS, RUNNING_TOOL_GRACE_MS, MODEL_REPLY_GRACE_MS);
+
+function activityTime(entry, desktop) {
+  return Math.max(entry.lastEventAtMs || 0, entry.mtimeMs || 0, desktop?.lastActivityAt || 0);
+}
 const INTERACTIVE_TOOL_RE = /^(AskUserQuestion|ExitPlanMode|EnterPlanMode)$/i;
 // Built-in tools that never show a permission prompt, whatever the permission mode.
 const NO_PROMPT_TOOL_RE = /^(Agent|Task|TaskOutput|TaskStop|TaskCreate|TaskGet|TaskList|TaskUpdate|BashOutput|KillShell|KillBash|Read|Glob|Grep|LS|NotebookRead|TodoRead|TodoWrite|ToolSearch|ListMcpResourcesTool|ReadMcpResourceTool|SendMessage|Monitor|LSP)$/i;
@@ -1039,7 +1045,7 @@ class ClaudeTelemetryEngine {
 
   refreshIndex(force = false, options = {}) {
     const now = Date.now();
-    if (!force && now - this.lastScanAt < 1200) return false;
+    if (!force && now - this.lastScanAt < (options.summaryOnly ? 850 : 1200)) return false;
     this.lastScanAt = now;
 
     this.refreshModelCatalog();
@@ -1175,16 +1181,12 @@ class ClaudeTelemetryEngine {
     const latestCacheHitPct =
       latestPrompt > 0 ? Math.round((entry.latestCacheReadTokens / latestPrompt) * 1000) / 10 : cacheHitPct;
 
-    const lastActivityAt = Math.max(
-      entry.lastEventAtMs || 0,
-      entry.mtimeMs || 0,
-      desktopMeta?.lastActivityAt || 0
-    );
+    const lastActivityAt = activityTime(entry, desktopMeta);
     const ageMs = now - lastActivityAt;
 
     let waitState = null;
     const pendingList = Object.values(entry.pendingToolCalls || {});
-    if (desktopMeta?.interruptedAwaitingPerson && ageMs < 30 * 60 * 1000) {
+    if (desktopMeta?.interruptedAwaitingPerson && ageMs < INTERRUPTED_GRACE_MS) {
       const topTool = pendingList.length ? pendingList[pendingList.length - 1] : null;
       const cls = classifyToolWaitKind(topTool?.name || '');
       waitState = {
@@ -1269,14 +1271,41 @@ class ClaudeTelemetryEngine {
   }
 
   getStatus(options = {}) {
-    this.refreshIndex(Boolean(options.force), { noBackfill: Boolean(options.noBackfill) });
+    this.refreshIndex(Boolean(options.force), { noBackfill: Boolean(options.noBackfill), summaryOnly:options.summaryOnly });
     const now = Date.now();
     const quota = this.readPlanUsage();
     const convs = [];
     const waitingAlerts = [];
-
+    let count = 0, latest = null, focused = null, lastActivity = -Infinity, lastFocus = 0, focusedActivity = -Infinity;
+    const recentLimit = options.summaryOnly ? 0 : Number.isSafeInteger(options.recentLimit)
+      ? clamp(options.recentLimit,0,60) : 60;
+    const candidates = [], older = [];
+    let requested = null;
     for (const entry of this.fileCache.values()) {
       if (entry.totalTokens === 0 && entry.rounds === 0) continue;
+      count++;
+      // Only a recent turn can be thinking or waiting. Rank older chats with
+      // timestamps before constructing summaries that the UI would discard.
+      const desktop = this.desktopByCliId.get(entry.id);
+      const at = activityTime(entry, desktop);
+      if (at > lastActivity) { latest = entry; lastActivity = at; }
+      const focus = !desktop?.isArchived && desktop?.lastFocusedAt;
+      if (focus > 0 && (focus > lastFocus || (focus === lastFocus && at > focusedActivity))) {
+        focused = entry;
+        lastFocus = focus;
+        focusedActivity = at;
+      }
+      if (now - at < ACTIVE_WINDOW_MS) candidates.push(entry);
+      else if (recentLimit) older.push({entry,at});
+      if (options.convId && options.convId === entry.id) requested = entry;
+    }
+    if (candidates.length < recentLimit) {
+      older.sort((a,b) => b.at-a.at);
+      for (const {entry} of older.slice(0,recentLimit-candidates.length)) candidates.push(entry);
+    }
+    // These three can win even if their log isn't in the visible history.
+    for (const item of [latest, focused, requested]) if (item && !candidates.includes(item)) candidates.push(item);
+    for (const entry of candidates) {
       const summary = this._buildConversationSummary(entry, now);
       convs.push(summary);
       if (summary.waitState) waitingAlerts.push(summary.waitState);
@@ -1301,6 +1330,19 @@ class ClaudeTelemetryEngine {
 
     const daily = this.getDailyTokens({ days: 14, noRefresh: true });
 
+    // activeConv can point at a busy CLI or a background conversation. Only the
+    // desktop's most recently focused chat can start a foreground reminder.
+    let watchedTurnId = null;
+    const isThinking = convs.some(c => c.isThinking);
+    if (!waitingAlerts.length && isThinking) {
+      const desktop = [...this.desktopByCliId.values()].filter(c => !c.isArchived)
+        .sort((a, b) => b.lastFocusedAt - a.lastFocusedAt);
+      if (desktop.length === 1 || (desktop.length > 1 && desktop[0].lastFocusedAt > desktop[1].lastFocusedAt)) {
+        const chat = convs.find(c => c.id === desktop[0].cliSessionId);
+        if (chat?.isThinking) watchedTurnId = JSON.stringify([chat.id, chat.rounds, chat.turnEndedAt || 0]);
+      }
+    }
+
     return {
       ok: true,
       ts: now,
@@ -1311,11 +1353,12 @@ class ClaudeTelemetryEngine {
       defaultModel: this.lookupModel(this.modelCatalogCache.defaultModel),
       quota,
       activeConv,
-      isThinking: Boolean(convs.some((c) => c.isThinking)),
+      watchedTurnId,
+      isThinking,
       waitingAlerts,
       today: daily.today,
-      conversations: convs.slice(0, 60),
-      totalConversations: convs.length
+      ...(options.summaryOnly ? {} : {conversations: convs.slice(0, recentLimit)}),
+      totalConversations: count
     };
   }
 

@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Threading;
 
 namespace CodexObserver
 {
@@ -500,7 +501,7 @@ namespace CodexObserver
 
                 using (var pipe = new NamedPipeClientStream(".", "jimi-panel-" + key, PipeDirection.InOut, PipeOptions.Asynchronous))
                 {
-                    pipe.Connect(120);
+                    pipe.Connect(16);
                     byte[] outBytes = Encoding.UTF8.GetBytes(json);
                     pipe.Write(outBytes, 0, outBytes.Length);
                     pipe.Flush();
@@ -526,6 +527,7 @@ namespace CodexObserver
 
         public static void OpenPanelAsync(string overviewScript, string nodePath, string host, string threadId, Action onFailed)
         {
+            var dispatcher = Dispatcher.CurrentDispatcher;
             ThreadPool.QueueUserWorkItem(delegate {
                 try
                 {
@@ -545,7 +547,7 @@ namespace CodexObserver
                 }
                 catch
                 {
-                    if (onFailed != null) onFailed();
+                    if (onFailed != null && !dispatcher.HasShutdownStarted) dispatcher.BeginInvoke(onFailed);
                 }
             });
         }
@@ -556,7 +558,10 @@ namespace CodexObserver
         private readonly object sync = new object();
         private string latest;
         private readonly Queue<string> events;
+        readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+        int queued;
         public Action WakeCallback;
+        public Action WakeAction { get { return NotifyWake; } }
         public ParentStream() {}
         public ParentStream(bool ordered) { if (ordered) events = new Queue<string>(); }
         public volatile bool Closed;
@@ -570,11 +575,14 @@ namespace CodexObserver
 
         private void NotifyWake()
         {
-            var cb = WakeCallback;
-            if (cb != null)
-            {
-                try { cb(); } catch { }
-            }
+            // A PowerShell delegate has no runspace on the input thread. Dispatch the delegate itself,
+            // coalescing a burst of messages and window events into one pass on the owner thread.
+            if (WakeCallback == null || dispatcher.HasShutdownStarted || Interlocked.Exchange(ref queued, 1) != 0) return;
+            dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate {
+                Interlocked.Exchange(ref queued, 0);
+                var cb = WakeCallback;
+                if (cb != null && !dispatcher.HasShutdownStarted) cb();
+            }));
         }
 
         private void ReadUntilClosed()
@@ -776,6 +784,7 @@ namespace CodexObserver
         // Short lines for every event the desktop companion asks for. Used only
         // when dialogue.js is missing an event or cannot be read at all.
         private static readonly string[][] Fallback = {
+            new[] { "rage", "\u8fd8\u76ef\u4e2a\u5c41\uff01\u6eda\u53bb\u5e72\u70b9\u522b\u7684\uff01" },
             new[] { "opening", "\u6211\u5728\u8fd9\u513f\u770b\u7740\u3002" }, new[] { "idle", "\u5f85\u673a\u4e2d\u3002" },
             new[] { "working", "\u6b63\u5728\u5e72\u6d3b\u3002" }, new[] { "focus", "\u4e0a\u4e0b\u6587\u5feb\u6ee1\u4e86\u3002" },
             new[] { "done", "\u8fd9\u4e00\u8f6e\u505a\u5b8c\u4e86\u3002" }, new[] { "interrupted", "\u8fd9\u4e00\u8f6e\u4e2d\u65ad\u4e86\u3002" },

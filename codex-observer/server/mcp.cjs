@@ -16,40 +16,33 @@ const tools = [
   { name: 'get_status', description: '读取当前 Codex 聊天的上下文、累计 Token 和最近上报的额度。可指定其他本机会话 ID。', inputSchema: statusSchema },
   { name: 'open_dashboard', description: '打开本机观察面板的 Codex 页。单独安装时直接返回当前聊天的用量摘要。', inputSchema: { type: 'object', additionalProperties: false, properties: {} } }
 ].map(tool => ({ ...tool, annotations: { readOnlyHint: true, openWorldHint: false } }));
-const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const protocol = require('./protocol.cjs').createProtocol({name: manifest.name, version: manifest.version}, {tools: {}});
 const telemetry = createTelemetry();
-let widgetEnsured = false, closing = false;
+let widgetEnsured = false;
 
-function reply(id, body) {
-  if (!closing) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...body }) + '\n');
+function send(message) {
+  if (!process.stdout.destroyed) process.stdout.write(JSON.stringify(message) + '\n');
 }
 
 async function receive(line) {
   let msg;
   try { msg = JSON.parse(line); }
-  catch { return reply(null, {error: {code: -32700, message: 'Parse error'}}); }
+  catch { return send({jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}}); }
   if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
-    return reply(msg?.id ?? null, {error: {code: -32600, message: 'Invalid request'}});
+    return send({jsonrpc: '2.0', id: msg?.id ?? null, error: {code: -32600, message: 'Invalid request'}});
   }
   if (msg.id === undefined) return; // Notifications do not receive responses.
-  const result = value => reply(msg.id, {result: value});
-  const fail = (code, message) => reply(msg.id, {error: {code, message}});
+  const rpc = protocol(msg);
+  const result = value => send(rpc.reply(value));
+  const fail = (code, message) => send(rpc.fail(code, message));
+  if (rpc.response) send(rpc.response);
+  if (!widgetEnsured && !rpc.response?.error && (msg.method === 'initialize' || rpc.modern)) {
+    widgetEnsured = true;
+    ensureWidgetDaemon();
+  }
+  if (rpc.response) return;
   try {
     switch (msg.method) {
-      case 'initialize': {
-        const requested = msg.params?.protocolVersion;
-        result({
-          protocolVersion: versions.includes(requested) ? requested : versions[0],
-          capabilities: {tools: {}},
-          serverInfo: {name: manifest.name, version: manifest.version}
-        });
-        if (!widgetEnsured) {
-          widgetEnsured = true;
-          ensureWidgetDaemon();
-        }
-        return;
-      }
-      case 'ping': return result({});
       case 'tools/list': return result({ tools });
       case 'tools/call': {
         const {name, arguments: args = {}} = msg.params || {};
@@ -59,12 +52,12 @@ async function receive(line) {
         if (name === 'get_status') {
           if (Object.keys(args).some(key => key !== 'sessionId') ||
               ('sessionId' in args && (typeof args.sessionId !== 'string' || !args.sessionId.length || args.sessionId.length > 128))) return fail(-32602, 'Invalid sessionId');
-          const {selection, selected} = await telemetry.snapshot({sessionId: args.sessionId, threadId});
+          const {selection, selected} = await telemetry.snapshot({sessionId: args.sessionId, threadId, summaryOnly: true});
           return result({content: [{type: 'text', text: JSON.stringify({selection, selected})}]});
         }
         if (name === 'open_dashboard' && !Object.keys(args).length) {
           if (await openSharedOverview(threadId)) return result({content: [{type: 'text', text: '已打开本机观察面板。'}]});
-          const {selected} = await telemetry.snapshot(threadId ? {threadId} : {recent: true});
+          const {selected} = await telemetry.snapshot({...(threadId ? {threadId} : {recent: true}), summaryOnly: true});
           const sampled = value => Number.isFinite(value) ? value + '%' : '暂无采样';
           const text = selected ? [
             '模型 ' + (selected.model || '暂无采样'),
@@ -83,14 +76,9 @@ async function receive(line) {
   }
 }
 
-async function close() {
-  if (closing) return;
-  closing = true;
-}
-
+// Pending async snapshots may finish after the caller closes stdin.
 const input = createInterface({input: process.stdin, crlfDelay: Infinity});
 input.on('line', line => { if (line.trim()) void receive(line); });
-input.once('close', close);
 process.stdout.on('error', () => { input.close(); process.stdin.destroy(); });
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
   input.close();

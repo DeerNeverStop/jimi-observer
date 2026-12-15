@@ -1,6 +1,7 @@
 'use strict';
 
 const {conversationHtml} = require('./conversation-view.cjs');
+const {watchRage} = require('./rage.cjs');
 const {PROVIDER_DEFS, providerForModel, discoverLocalCliModels} = require('./local-models.cjs');
 
 function personaForModel(model) {
@@ -22,7 +23,9 @@ function selectionQuestion({selections, file = '', languageId = '', lines = []})
   const span = i => lines[i] ? '第 ' + (lines[i][0] === lines[i][1] ? lines[i][0] : lines[i].join('-')) + ' 行' : '';
   const code = text => {
     if (!languageId) return text;
-    const fence = '`'.repeat(Math.max(3, ...(text.match(/`{3,}/g) || []).map(run => run.length + 1)));
+    let width = 3;
+    for (const run of text.matchAll(/`{3,}/g)) width = Math.max(width, run[0].length + 1);
+    const fence = '`'.repeat(width);
     return fence + languageId + '\n' + text + (text.endsWith('\n') ? '' : '\n') + fence;
   };
   const single = selections.length === 1;
@@ -120,16 +123,20 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
   const messages = [];
   let model = initialModel;
   let active, closed = false, error = '', refreshTimer;
-  let cachedGroups = [];
+  let cachedGroups = hooks.initialGroups || [], groupRevision = 0;
+  const reminder = hooks.rageMode && watchRage(vscode, panel, hooks.rageMode);
 
   function providerLabel() {
     return [model.name || model.id, vendorDisplayLabel(model)].filter(Boolean).join(' · ');
   }
 
   async function refreshGroups() {
-    if (!hooks.getGroupsForModel) return;
+    if (!hooks.getGroupsForModel || closed) return;
+    const revision = ++groupRevision;
     try {
-      cachedGroups = await hooks.getGroupsForModel(model);
+      const groups = await hooks.getGroupsForModel(model);
+      if (closed || revision !== groupRevision) return;
+      cachedGroups = groups;
       publish();
     } catch {}
   }
@@ -141,8 +148,10 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
     const state = {
       type: 'state',
       model: providerLabel(),
+      role: personaForModel(model) || 'codex',
       groups: cachedGroups,
       busy: !!active,
+      rageEnabled: hooks.rageMode?.enabled() === true,
       error,
       messages: messages.map(({role, text, notSent}) => notSent ? {role, text, notSent} : {role, text})
     };
@@ -169,6 +178,7 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
     if (!active) return;
     const running = active;
     active = undefined;
+    reminder?.setRequestRole(null);
     running.cancel.cancel();
     running.cancel.dispose();
     error = '已停止回复。';
@@ -176,16 +186,15 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
   }
 
   async function switchPanelModel(selectionKey) {
-    if (closed || !hooks.resolveByKey) return;
+    if (closed || active || !hooks.resolveByKey) return;
     const picked = await hooks.resolveByKey(selectionKey, true);
-    if (!picked || closed) return;
+    if (!picked || closed || active) return;
     if (model !== picked) {
       model = picked;
       // Different models have distinct tokenizers and context limits; recompute on next turn.
       for (const msg of messages) delete msg.tokens;
     }
     await refreshGroups();
-    publish();
   }
 
   async function send(text) {
@@ -225,6 +234,7 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
         }
         request.push(piece);
       }
+      reminder?.setRequestRole(personaForModel(turnModel) || 'codex');
       const response = await turnModel.sendRequest(request, {}, token);
       if (active !== run) return;
       for await (const chunk of response.text) {
@@ -235,7 +245,8 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
           messages.push(run.answer);
         }
         run.answer.text += chunk;
-        if (!refreshTimer) refreshTimer = setTimeout(publishDelta, 45);
+        if (run.sent === undefined) publishDelta();
+        else if (!refreshTimer) refreshTimer = setTimeout(publishDelta, 32);
       }
       if (active === run && !run.answer) throw new Error('模型没有返回文本。');
     } catch (failure) {
@@ -243,18 +254,33 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
         error = failure?.message || '模型暂时无法回复。';
       }
     } finally {
-      if (active === run) { run.cancel.dispose(); active = undefined; publish(); }
+      if (active === run) {
+        reminder?.setRequestRole(null);
+        run.cancel.dispose(); active = undefined; publish();
+      }
     }
   }
 
   panel.refreshModelGroups = refreshGroups;
+  panel.refreshRageMode = () => reminder?.refresh();
   const listener = panel.webview.onDidReceiveMessage(message => {
-    if (message?.type === 'ready') {
-      publish();
-      void refreshGroups();
-    }
+    if (message?.type === 'ready') publish();
     if (message?.type === 'resync') publish();
     if (message?.type === 'stop') stop();
+    if (message?.type === 'copy' && Number.isInteger(message.index) && Number.isInteger(message.id)) {
+      const answer = messages[message.index];
+      const text = message.code ?? answer?.text;
+      if (answer?.role !== 'assistant' || typeof text !== 'string' || !text || !answer.text.includes(text)) return;
+      const done = ok => {
+        if (!closed) void Promise.resolve(panel.webview.postMessage({type: 'copyResult', id: message.id, ok})).catch(() => {});
+      };
+      Promise.resolve().then(() => vscode.env.clipboard.writeText(text)).then(() => done(true), () => done(false));
+    }
+    if (message?.type === 'setRageMode' && typeof message.enabled === 'boolean') {
+      if (hooks.rageMode) void hooks.rageMode.setEnabled(message.enabled).then(() => {
+        if (!closed) reminder.refresh();
+      });
+    }
     if (message?.type === 'send') void send(message.text);
     if (message?.type === 'selectModel' && typeof message.key === 'string') {
       void switchPanelModel(message.key);
@@ -265,15 +291,16 @@ function openConversation(vscode, initialModel, initialQuestion, panels, hooks =
     panels.delete(panel);
     clearTimeout(refreshTimer);
     listener.dispose();
+    reminder?.dispose();
     stop();
   });
   panel.webview.html = conversationHtml(vscode, panel.webview);
-  void refreshGroups();
   return send(initialQuestion);
 }
 
 function createChat(vscode, {
   onModel = () => {},
+  rageMode,
   getRememberedModelId = () => null,
   localProviders = false,
   twoStepPicker = false,
@@ -286,7 +313,19 @@ function createChat(vscode, {
   let selected = null, needsChoice = false, disposed = false;
   let selectedHandle, selectedPeers = 0, catalogRevision = 0, selectedRevision = 0;
 
-  async function listAllModels() {
+  let pendingCatalog, pendingRestore;
+  function listAllModels() {
+    if (disposed) return Promise.resolve([]);
+    if (pendingCatalog?.revision === catalogRevision) return pendingCatalog.promise;
+    const revision = catalogRevision;
+    const promise = enumerate().finally(() => {
+      if (pendingCatalog?.promise === promise) pendingCatalog = undefined;
+    });
+    pendingCatalog = {revision, promise};
+    return promise;
+  }
+
+  async function enumerate() {
     let lmModels = [];
     try {
       lmModels = (await vscode.lm.selectChatModels()) || [];
@@ -311,6 +350,7 @@ function createChat(vscode, {
 
   function remember(model, peers = 1, revision = catalogRevision) {
     if (disposed) return;
+    pendingRestore = undefined;
     needsChoice = false;
     if (!model && !selected) return;
     selectedHandle = model;
@@ -419,6 +459,18 @@ function createChat(vscode, {
   }
 
   function resolveSelection(models) {
+    if (pendingRestore) {
+      const exact = models.filter(model => sameModel(model, pendingRestore));
+      const candidates = exact.length ? exact : models.filter(model => model.vendor === pendingRestore.vendor && model.id === pendingRestore.id);
+      if (candidates.length === 1) {
+        selectedHandle = candidates[0];
+        selectedPeers = 1;
+        selectedRevision = catalogRevision;
+        pendingRestore = undefined;
+        return selectedHandle;
+      }
+      return undefined;
+    }
     const matches = models.filter(model => sameModel(model, selected));
     if (matches.includes(selectedHandle)) return selectedHandle;
     if (matches.length === 1 && selectedPeers === 1) return matches[0];
@@ -431,7 +483,7 @@ function createChat(vscode, {
   const changes = vscode.lm.onDidChangeChatModels(async () => {
     const revision = ++catalogRevision;
     const previous = selected;
-    if (!previous) { syncOpenPanels(); return; }
+    if (!previous || pendingRestore) { syncOpenPanels(); return; }
     try {
       const models = await listAllModels();
       if (disposed || selected !== previous || revision !== catalogRevision) return;
@@ -469,16 +521,13 @@ function createChat(vscode, {
     return hit.model;
   }
 
-  async function restoreSavedModel(savedSpec) {
-    if (disposed || !savedSpec || typeof savedSpec !== 'object') return false;
-    const offeredRevision = catalogRevision;
-    const models = await listAllModels();
-    if (disposed) return false;
-    const entries = buildCatalogEntries(models);
-    const hit = entries.find(e => sameModel(e.model, savedSpec)) ||
-      entries.find(e => e.model.vendor === savedSpec.vendor && e.model.id === savedSpec.id);
-    if (!hit) return false;
-    remember(hit.model, hit.peers, offeredRevision);
+  function restoreSavedModel(savedSpec) {
+    // Paint the saved role immediately. Resolve the API handle only after a user action.
+    if (disposed || !savedSpec || typeof savedSpec.id !== 'string' || typeof savedSpec.vendor !== 'string') return false;
+    const persona = PROVIDER_DEFS.find(def => def.id === providerForModel(savedSpec))?.persona;
+    remember({...savedSpec, isLocalCli: savedSpec.vendor.endsWith('-cli'), persona});
+    pendingRestore = savedSpec;
+    selectedHandle = undefined;
     return true;
   }
 
@@ -495,6 +544,8 @@ function createChat(vscode, {
     const model = matched || await choose(models, false);
     if (!model || disposed) return;
     const answer = openConversation(vscode, model, question, panels, {
+      rageMode,
+      initialGroups: groupCatalogEntries(buildCatalogEntries(models), model),
       getGroupsForModel,
       resolveByKey: (key, syncGlobal) => selectModelByKey(key, syncGlobal)
     });
@@ -504,6 +555,7 @@ function createChat(vscode, {
   return {
     async pickModel() { await choose(await listAllModels(), true); return selected; },
     getModel: () => selected,
+    refreshRageMode() { for (const panel of panels) panel.refreshRageMode(); },
     followNative: () => remember(null),
     getModelGroups: () => getGroupsForModel(selected),
     selectModelByKey: key => selectModelByKey(key, true),

@@ -79,13 +79,13 @@ function createProviders() {
     let raw;
     if (host === 'codex') {
       codex ||= engine('codex').createTelemetry({home: process.env.CODEX_HOME || path.join(os.homedir(), '.codex')});
-      raw = codex.snapshot(thread ? {threadId:thread} : {recent:true});
+      raw = codex.snapshot({summaryOnly:true, ...(thread ? {threadId:thread} : {recent:true})});
     } else if (host === 'claude') {
       const lib = engine('claude');
-      raw = await localStatus(read(path.join(lib.resolveObserverStateDir(), 'server_info.json')), '/api/status', 'X-Observer-Token');
+      raw = await localStatus(read(path.join(lib.resolveObserverStateDir(), 'server_info.json')), '/api/status?summary=1', 'X-Observer-Token');
       if (!raw) {
         claude ||= new lib.ClaudeTelemetryEngine({readOnly:true});
-        raw = claude.getStatus({noBackfill:true});
+        raw = claude.getStatus({noBackfill:true, summaryOnly:true});
       }
     } else if (host !== 'gemini') {
       throw new Error('未知宿主');

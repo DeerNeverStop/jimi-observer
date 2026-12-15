@@ -116,3 +116,36 @@ test('Desktop samples and expiry reach a polling widget even with unchanged conv
   assert.deepEqual(prefs.customQuotes, ['这句是我写的']);
   assert.equal(prefs.bubbleAutoHideSec, 0);
 });
+
+test('a watched turn belongs to the focused Desktop chat, ends on interruption, and restarts on a new prompt', t => {
+  const { ClaudeTelemetryEngine } = require('../server/telemetry.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-watched-turn-'));
+  const project = path.join(root, 'projects', 'project');
+  const desktop = path.join(root, 'claude-code-sessions');
+  fs.mkdirSync(project, {recursive: true});
+  fs.mkdirSync(desktop);
+  const engine = new ClaudeTelemetryEngine({claudeCodeDir: root, desktopDataDirs: [root], stateDir: root, readOnly: true});
+  t.after(() => { engine.dispose(); fs.rmSync(root, {recursive: true, force: true}); });
+  const append = (id, type, message) => fs.appendFileSync(path.join(project, id + '.jsonl'),
+    JSON.stringify({type, timestamp: new Date().toISOString(), message: {role: type, ...message}}) + '\n');
+  const focus = (id, lastFocusedAt) => fs.writeFileSync(path.join(desktop, 'local_' + id + '.json'),
+    JSON.stringify({cliSessionId: id, lastFocusedAt}));
+  const watched = () => engine.getStatus({force: true}).watchedTurnId;
+
+  append('a', 'user', {content: '做第一题'});
+  assert.equal(watched(), null); // CLI running, with no matching desktop window
+  focus('a', 10);
+  const firstTurn = watched();
+  assert.ok(firstTurn);
+  assert.equal(watched(), firstTurn);
+  focus('b', 20);
+  assert.equal(watched(), null); // switched to another tab, even without a transcript in that tab
+  fs.unlinkSync(path.join(desktop, 'local_b.json'));
+  append('a', 'user', {content: '[Request interrupted by user]'});
+  assert.equal(watched(), null);
+  append('a', 'user', {content: '做第二题'});
+  assert.ok(watched());
+  assert.notEqual(watched(), firstTurn);
+  append('a', 'assistant', {stop_reason: 'end_turn', content: [{type: 'text', text: '完成'}]});
+  assert.equal(watched(), null);
+});

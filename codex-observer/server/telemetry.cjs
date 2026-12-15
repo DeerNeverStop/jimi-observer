@@ -371,6 +371,7 @@ function createTelemetry(options = {}) {
   const known = new Map();
   const states = new Map();
   const headers = new Map();
+  const changed = new Set();
   let indexedAt = -Infinity, scannedAt = -Infinity, list = [], entries = [], account = null, bound = null;
   function header(entry) {
     const cached = headers.get(entry.file);
@@ -389,6 +390,42 @@ function createTelemetry(options = {}) {
     ({ list, entries } = ordered(known));
     for (const file of headers.keys()) if (!known.has(file)) headers.delete(file);
     for (const file of states.keys()) if (!known.has(file)) states.delete(file);
+  }
+  // Only the visible widget subscribes. Keep a bounded batch of actual file changes so
+  // resuming an older thread does not need to wait for the next directory scan.
+  function watch(onChange) {
+    if (!['win32','darwin'].includes(process.platform)) return null;
+    let watcher;
+    const close = () => { watcher?.close(); watcher = null; changed.clear(); };
+    try {
+      watcher = fs.watch(root, {persistent:false, recursive:true}, (_event, relative) => {
+        if (!watcher) return;
+        if (!relative || changed.size >= 128) {
+          changed.clear();
+          indexedAt = scannedAt = -Infinity;
+        } else {
+          const file = path.resolve(root, relative);
+          const rel = path.relative(root, file);
+          if (rel.startsWith('..') || path.isAbsolute(rel) || !ROLLOUT.test(path.basename(file))) return;
+          changed.add(file);
+        }
+        onChange();
+      });
+      watcher.on('error', () => { close(); indexedAt = scannedAt = -Infinity; onChange(); });
+      // A previously hidden host may have switched to a chat outside the hot set.
+      indexedAt = scannedAt = -Infinity;
+      return close;
+    } catch { close(); return null; }
+  }
+  function updateChanged() {
+    if (!changed.size) return;
+    for (const file of changed) {
+      const item = rolloutEntry(file, path.basename(file));
+      if (item) known.set(file, item);
+      else { known.delete(file); states.delete(file); headers.delete(file); }
+    }
+    changed.clear();
+    ({list, entries} = ordered(known));
   }
   function lookup(id, now, rescan = true) {
     let found = entries.find(e => e.id === id);
@@ -425,9 +462,10 @@ function createTelemetry(options = {}) {
     bound = candidate?.id ?? null;
     return candidate;
   }
-  function snapshot({ sessionId, threadId, recent = false } = {}) {
+  function snapshot({ sessionId, threadId, recent = false, summaryOnly = false } = {}) {
     const now = Date.now();
     if (now - indexedAt >= refreshMs) refresh(now, false);
+    updateChanged();
     const envThread = options.threadId ?? process.env.CODEX_THREAD_ID;
     let selection = 'recent';
     let entry;
@@ -448,15 +486,16 @@ function createTelemetry(options = {}) {
     }
     const main = [];
     for (const item of entries) {
+      if (summaryOnly && selection !== 'recent') break;
       item.meta = header(item);
       if (item.meta?.child === false) main.push(item);
-      if (main.length >= RECENT_COUNT) break;
+      if (main.length >= (summaryOnly ? 1 : RECENT_COUNT)) break;
     }
     if (selection === 'recent') entry = recentEntry(main, now);
     const state = entry ? stateOf(entry) : null;
     // The newest rollout carries the latest account-wide quota sample.
     for (const item of entries.slice(0, 3)) {
-      stateOf(item);
+      if (item !== entry) stateOf(item);
       if (account) break;
     }
     let selected = null;
@@ -465,6 +504,7 @@ function createTelemetry(options = {}) {
       selected = {
         id: entry.id, updatedAt: timestamp(state.mtimeMs), model: state.model,
         status: state.status === 'working' && now - state.mtimeMs > STALE_MS ? 'unknown' : state.status,
+        turnId: (typeof state.turnId === 'string' && state.turnId) || state.turnStartedAt || null,
         turnOutcome: state.turnOutcome, turnOutcomeAt: state.turnOutcomeAt,
         usage: { ...state.usage }, sampledAt: state.sampledAt,
         context: { used: state.used, window: state.window, percent },
@@ -474,13 +514,13 @@ function createTelemetry(options = {}) {
       };
       if (!main.includes(entry)) main.unshift(entry);
     }
-    const sessions = main.map(e => {
+    const sessions = summaryOnly ? [] : main.map(e => {
       const cached = states.get(e.file);
       return { id: e.id, updatedAt: timestamp(Math.max(e.stat.mtimeMs, cached?.mtimeMs ?? 0)), model: cached?.model ?? null };
     });
     return { sessions, selected, selection };
   }
-  return { snapshot };
+  return { snapshot, watch };
 }
 
 module.exports = { createTelemetry };

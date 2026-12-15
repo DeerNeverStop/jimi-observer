@@ -24,9 +24,10 @@ const MCP_LOG_PATH = path.join(STATE_DIR, 'mcp.log');
 const WIDGET_STOP_PATH = path.join(STATE_DIR, 'widget_stop.json');
 
 const SERVER_NAME = 'claude-observer';
-const SERVER_VERSION = '1.1.0';
-const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
-const KNOWN_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const SERVER_VERSION = '1.2.0';
+const {createProtocol} = require(fs.existsSync(path.join(__dirname, 'protocol.cjs'))
+  ? './protocol.cjs' : '../../codex-observer/server/protocol.cjs');
+const protocol = createProtocol({name: SERVER_NAME, version: SERVER_VERSION}, {tools: {}, resources: {}});
 const APP_URI = 'ui://claude-observer/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 
@@ -430,7 +431,7 @@ function fmtTokens(n) {
 function handleToolCall(name, args = {}) {
   const engine = getEngine();
   if (name === 'claude_observer_status') {
-    const st = engine.getStatus({ force: true, convId: args.convId || '', noBackfill: true });
+    const st = engine.getStatus({force:true, convId:args.convId || '', noBackfill:true, recentLimit:args.includeRecent === false ? 0 : 8});
     const q = st.quota || {};
     const c = st.activeConv;
     const t = st.today || {};
@@ -576,82 +577,32 @@ function handleRpcMessage(msg) {
     return;
   }
 
+  const {modern, response, reply, fail} = protocol(msg);
+  if (response) sendMessage(response);
+  if (!response?.error && (method === 'initialize' || modern)) {
+    if (method === 'initialize') appendLog(`initialize client=${params?.clientInfo?.name || 'unknown'} proto=${response.result.protocolVersion}`);
+    ensureManagedWidgetRunning();
+  }
+  if (response) return;
   try {
-    if (method === 'initialize') {
-      const clientProto =
-        params && typeof params.protocolVersion === 'string' ? params.protocolVersion : SUPPORTED_PROTOCOL_VERSION;
-      appendLog(`initialize client=${params?.clientInfo?.name || 'unknown'} proto=${clientProto}`);
-      ensureManagedWidgetRunning();
-      sendMessage({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          // Echo a version this server was built against; otherwise offer the newest one it knows.
-          protocolVersion: KNOWN_PROTOCOL_VERSIONS.includes(clientProto) ? clientProto : KNOWN_PROTOCOL_VERSIONS[0],
-          capabilities: { tools: {}, resources: {} },
-          serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
-        }
-      });
-      return;
-    }
-
-    if (method === 'ping') {
-      sendMessage({ jsonrpc: '2.0', id, result: {} });
-      return;
-    }
-
-    if (method === 'tools/list') {
-      sendMessage({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
-      return;
-    }
-
-    if (method === 'resources/list') {
-      sendMessage({ jsonrpc: '2.0', id, result: { resources: RESOURCES } });
-      return;
-    }
-
-    if (method === 'resources/read') {
-      const uri = params?.uri || '';
-      if (uri === APP_URI) {
-        sendMessage({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            contents: [
-              {
-                uri: APP_URI,
-                mimeType: APP_MIME,
-                text: buildMcpAppHtml(),
-                _meta: { ui: { prefersBorder: false } }
-              }
-            ]
-          }
-        });
-        return;
+    switch (method) {
+      case 'tools/list': return sendMessage(reply({tools: TOOLS}));
+      case 'resources/list': return sendMessage(reply({resources: RESOURCES}));
+      case 'resources/templates/list': return sendMessage(reply({resourceTemplates: []}));
+      case 'resources/read':
+        if (params?.uri !== APP_URI) return sendMessage(fail(-32002, 'Unknown resource'));
+        return sendMessage(reply({contents: [{
+          uri: APP_URI, mimeType: APP_MIME, text: buildMcpAppHtml(), _meta: {ui: {prefersBorder: false}}
+        }]}));
+      case 'tools/call': {
+        const args = params?.arguments ?? {};
+        if (typeof args !== 'object' || Array.isArray(args)) return sendMessage(fail(-32602, 'Invalid arguments'));
+        return sendMessage(reply(handleToolCall(params?.name || '', args)));
       }
-      sendMessage({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource: ${uri}` } });
-      return;
+      default: return sendMessage(fail(-32601, `Method not found: ${method}`));
     }
-
-    if (method === 'tools/call') {
-      const toolName = params?.name || '';
-      const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-      const result = handleToolCall(toolName, toolArgs);
-      sendMessage({ jsonrpc: '2.0', id, result });
-      return;
-    }
-
-    sendMessage({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` }
-    });
   } catch (err) {
-    sendMessage({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32603, message: err && err.message ? err.message : 'Internal error' }
-    });
+    sendMessage(fail(-32603, err?.message || 'Internal error'));
   }
 }
 
@@ -668,7 +619,7 @@ process.stdin.on('data', (chunk) => {
       const parsed = JSON.parse(line);
       handleRpcMessage(parsed);
     } catch {
-      // ignore malformed input
+      sendMessage({jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}});
     }
   }
 });

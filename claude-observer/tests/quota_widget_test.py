@@ -90,6 +90,70 @@ class QuotaWidgetTest(unittest.TestCase):
         self.assertEqual(self.body(), lines[0])
         return lines
 
+    def test_rage_requires_a_continuously_watched_turn_and_yields_to_review(self):
+        with tempfile.NamedTemporaryFile() as temporary:
+            marker = Path(temporary.name)
+        self.addCleanup(marker.unlink, missing_ok=True)
+        self.w._rage_marker = marker
+        self.enterContext(patch.object(cw, "rage_mode_file", return_value=marker))
+        self.host.is_foreground = True
+        self.host_visible(True)
+        self.w._track_timer.stop()
+        self.w._anim_timer.stop()
+        poll = {"ok": True, "activeConv": {"id": "a"}, "isThinking": True, "watchedTurnId": "a/1"}
+        def observe(start, end):
+            for sec in range(start, end + 1):
+                with patch.object(cw.time, "monotonic", return_value=sec):
+                    self.w._on_status_received(poll)
+
+        observe(0, 24)
+        self.assertNotEqual(self.w._ambient_scene, "rage")
+        settings = cw.SettingsDialog(self.w.prefs, self.w._dark)
+        self.addCleanup(settings.deleteLater)
+        self.assertFalse(settings.chk_rage.isChecked())
+        settings.chk_rage.setChecked(True)
+        settings._on_save()
+        self.assertTrue(marker.is_file())
+        observe(25, 42)
+        self.host.is_foreground = False
+        self.w._tick_window_follow()
+        self.host.is_foreground = True
+        self.w._tick_window_follow()
+        observe(43, 62)
+        self.assertNotEqual(self.w._ambient_scene, "rage")
+        observe(63, 63)
+        first = self.body()
+        self.assertEqual(first, self.expected.next("rage")[0])
+        observe(64, 122)
+        self.assertEqual(self.body(), first)
+        observe(123, 123)
+        self.assertEqual(self.body(), self.expected.next("rage")[0])
+        poll["watchedTurnId"] = "a/2"
+        observe(124, 143)
+        self.assertFalse(self.w.bubble.isVisible())
+        poll["waitingAlerts"] = [{"kind": "question", "label": "请回答"}]
+        observe(144, 180)
+        self.assertEqual(self.body(), "请回答")
+        poll["waitingAlerts"] = []
+        self.w.bubble.hide()
+        observe(181, 201)
+        self.assertEqual(self.body(), self.expected.next("rage")[0])
+        settings = cw.SettingsDialog(self.w.prefs, self.w._dark)
+        self.addCleanup(settings.deleteLater)
+        self.assertTrue(settings.chk_rage.isChecked())
+        settings.chk_rage.setChecked(False)
+        settings._on_save()
+        observe(202, 202)
+        self.assertFalse(self.w.bubble.isVisible())
+        marker.touch()
+        observe(203, 220)
+        self.w._on_status_received(None)
+        observe(221, 239)
+        self.assertFalse(self.w.bubble.isVisible())
+        poll.update(watchedTurnId=None, isThinking=False)
+        observe(240, 245)
+        self.assertIsNone(self.w._rage_turn)
+
     def test_opening_quota_clicks_and_reentry(self):
         self.status(19.9, 70)
         self.assertFalse(self.w.bubble.isVisible())
@@ -708,6 +772,43 @@ bubble.close()
         self.assertEqual(self.calls.call_count, 3)
         self.assertEqual(self.w._poke_motion.sample(time.monotonic()), (1,1,1,1,0,0))
 
+    def test_working_animation_matches_codex_gemini_bounce_and_keeps_docked_edges(self):
+        self.w._opening_pending = False
+        self.host_visible(True)
+        self.w._motion = True
+        self.status(50, 80, conv_id="W", thinking=True)
+        self.assertEqual(self.w._effective_expr(), "think")
+        self.assertTrue(self.w._is_working_motion())
+        self.assertEqual(self.w._anim_timer.interval(), 33)
+
+        # Verify exact 0.68s keyframes: 0.0 -> (1, 1), 0.35 -> squish, 0.70 -> stretch
+        sx0, sy0 = cw.working_motion_sample(0.0, 116)
+        sx1, sy1 = cw.working_motion_sample(0.35, 116)
+        sx2, sy2 = cw.working_motion_sample(0.70, 116)
+        self.assertEqual((sx0, sy0), (1.0, 1.0))
+        self.assertAlmostEqual(sx1, 1.02)
+        self.assertAlmostEqual(sy1, 0.98 - 1.0 / 116)
+        self.assertAlmostEqual(sx2, 0.99)
+        self.assertAlmostEqual(sy2, 1.02 + 2.0 / 116)
+
+        point = QtCore.QPointF
+        for size in (72, 116, 220):
+            self.w.prefs["size"] = size
+            self.w._resize_for_prefs()
+            half = size / 2
+            for dpr in (1.0, 1.25, 2.0):
+                for u in (0.0, 0.18, 0.35, 0.52, 0.70, 0.85, 0.99):
+                    self.w._work_phase = u
+                    tr = self.w._portrait_transform(size, 0.0, dpr)
+                    rt = tr.map(point(half, -half))
+                    rb = tr.map(point(half, half))
+                    lb = tr.map(point(-half, half))
+                    lt = tr.map(point(-half, -half))
+                    gutter = 1 / dpr - 1e-7
+                    self.assertGreaterEqual(min(lt.x(), lb.x()), 1 / dpr)
+                    self.assertGreaterEqual(min(rt.x(), rb.x()), self.w.width() + gutter)
+                    self.assertGreaterEqual(min(lb.y(), rb.y()), self.w.height() + gutter)
+
     def test_never_topmost_and_yields_to_topmost_and_covering_windows(self):
         import subprocess
         program = r"""
@@ -786,17 +887,84 @@ finally:
         subprocess.run([sys.executable, "-c", program], env=env, check=True,
                        cwd=Path(__file__).resolve().parents[1] / "widget", timeout=15)
 
+    def wait_for_handoff(self):
+        end = time.monotonic() + 4.
+        while self.w._handoff_pending and time.monotonic() < end:
+            QtTest.QTest.qWait(10)
+        self.assertFalse(self.w._handoff_pending)
+
+    def test_handoff_does_not_block_the_ui_or_overwrite_after_a_switch(self):
+        self.w.status = {"activeConv": {"id": "original"}}
+        gui = threading.current_thread()
+        started, release = threading.Event(), threading.Event()
+        threads = []
+
+        def slow(path):
+            threads.append(threading.current_thread())
+            started.set()
+            release.wait(1.)
+            return {"ok": True, "markdown": "stale"}
+
+        self.w.bridge.get_json.side_effect = slow
+        QtWidgets.QApplication.clipboard().setText("keep")
+        self.w.copy_smart_handoff()
+        self.assertTrue(started.wait(1.))
+        self.assertIsNot(threads[0], gui)
+        self.w.copy_smart_handoff()
+        self.w.status = {"activeConv": {"id": "new"}}
+        release.set()
+        self.wait_for_handoff()
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(QtWidgets.QApplication.clipboard().text(), "keep")
+
+    def test_preview_frame_cache_is_bounded_and_freed_when_hidden(self):
+        frames = cw.PortraitFrames()
+        self.assertEqual(len(frames), 0)
+        for pose in cw.FRAMES:
+            self.assertFalse(frames[pose].isNull(), pose)
+            self.assertLessEqual(len(frames), 4)
+        self.host_visible(True)
+        self.assertFalse(self.w._frames["idle"].isNull())
+        self.host_visible(False)
+        self.assertFalse(self.w._frames)
+
+    def test_shared_poll_sleeps_while_covered_and_wakes_on_visibility_or_sound(self):
+        self.w.feedback.shared = True
+        settings = {"completionSound": False}
+        self.w.feedback.gemini = lambda: settings
+        self.tracker.fully_covered = False
+        self.w._poll_timer.start(2500)
+        self.host_visible(True)
+        self.w._trigger_async_poll.reset_mock()
+        self.tracker.fully_covered = True
+        self.w._sync_poll_interval()
+        self.assertTrue(self.w._poll_suspended)
+        self.assertFalse(self.w._poll_timer.isActive())
+        self.tracker.fully_covered = False
+        self.w._sync_poll_interval()
+        self.w._trigger_async_poll.assert_called_once()
+        self.assertTrue(self.w._poll_timer.isActive())
+        self.host_visible(False)
+        self.assertFalse(self.w._poll_timer.isActive())
+        settings["completionSound"] = True
+        self.w._check_completion_at = 0.
+        self.w._sync_poll_interval()
+        self.assertTrue(self.w._poll_timer.isActive())
+        self.assertEqual(self.w._poll_timer.interval(), 12000)
+
     def test_handoff_copy_without_a_session_explains_instead_of_raising(self):
         self.w._opening_pending = False
         self.host_visible(True)
         self.w.status = {"ok": True, "activeConv": None}
         self.w.bridge.get_json.return_value = {"ok": False, "error": "暂无会话"}
         self.w.copy_smart_handoff()
+        self.wait_for_handoff()
         self.assertTrue(self.w.bridge.get_json.call_args[0][0].endswith("convId="))
         self.assertIn("暂时没有可交接的会话", self.body())
         self.w.status = {"ok": True, "activeConv": {"id": "abc"}}
         self.w.bridge.get_json.return_value = {"ok": True, "markdown": "# 交接", "projectName": "demo"}
         self.w.copy_smart_handoff()
+        self.wait_for_handoff()
         self.assertTrue(self.w.bridge.get_json.call_args[0][0].endswith("convId=abc"))
         self.assertEqual(QtWidgets.QApplication.clipboard().text(), "# 交接")
         self.assertIn("demo", self.body())

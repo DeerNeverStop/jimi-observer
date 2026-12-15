@@ -2,14 +2,17 @@
 $soundDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../assets/sounds'))
 $configDir = if ($env:ANTIGRAVITY_CONFIG_DIR) { $env:ANTIGRAVITY_CONFIG_DIR } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.gemini/config' }
 $petDir = Join-Path $configDir 'plugins/jimi-observer-sidecar'
-$soundPrefsFile = Join-Path $petDir 'hud_prefs.json'
+$sidecarPrefsFile = Join-Path $petDir 'hud_prefs.json'
+$legacyPrefsFile = Join-Path $configDir 'plugins/gemini-neko-cockpit/hud_prefs.json'
+$soundPrefsFile = $sidecarPrefsFile
 $audio = [CodexObserver.FeedbackAudio]::new($soundDir)
 $fx = @{ Enabled = $true; Volume = .78; Set = 'boing'; Completion = $false
     Motion='full'; BubbleSeconds=8; BubbleScale=1.0
     Stamp = $null; PressDuration = 0.0; PressStart = $null }
 function Read-FeedbackPreferences {
+    $soundPrefsFile = if ([IO.File]::Exists($sidecarPrefsFile)) { $sidecarPrefsFile } elseif ([IO.File]::Exists($legacyPrefsFile)) { $legacyPrefsFile } else { $sidecarPrefsFile }
     $s = [IO.FileInfo]::new($soundPrefsFile)
-    $stamp = if ($s.Exists) { '{0}/{1}' -f $s.Length,$s.LastWriteTimeUtc.Ticks } else { 'missing' }
+    $stamp = if ($s.Exists) { '{0}/{1}/{2}' -f $soundPrefsFile,$s.Length,$s.LastWriteTimeUtc.Ticks } else { 'missing' }
     if ($fx.Stamp -ceq $stamp) { return }
     try { $prefs = if ($s.Exists) { [IO.File]::ReadAllText($soundPrefsFile) | ConvertFrom-Json } else { $null } }
     catch { return }

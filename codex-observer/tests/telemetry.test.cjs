@@ -71,6 +71,7 @@ test('tracks completion and interruption separately and clears the previous outc
   const file = rollout(mainId, event('task_started', { turn_id: 'one' }));
   const telemetry = create();
   const current = () => telemetry.snapshot().selected;
+  assert.equal(current().turnId, 'one');
   assert.equal(current().turnOutcome, null);
   fs.appendFileSync(file, event('task_complete', { turn_id: 'one' }));
   assert.equal(current().turnOutcome, 'completed');
@@ -78,11 +79,14 @@ test('tracks completion and interruption separately and clears the previous outc
   fs.appendFileSync(file, event('turn_started', { turn_id: 'two' }) + event('turn_complete', { turn_id: 'one' }));
   assert.equal(current().turnOutcome, null);
   assert.equal(current().status, 'working');
+  assert.equal(current().turnId, 'two');
   assert.equal(current().turnOutcomeAt, null);
   fs.appendFileSync(file, event('turn_aborted', { turn_id: 'two' }));
   assert.equal(current().turnOutcome, 'aborted');
   assert.equal(current().turnOutcomeAt, at);
   assert.equal(current().status, 'idle');
+  fs.appendFileSync(file, event('task_started', {}));
+  assert.equal(current().turnId, at, 'legacy start events keep a stable identity');
 });
 
 test('preserves partial UTF-8 records, ignores unrelated rows, and handles truncation', t => {

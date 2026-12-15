@@ -5,6 +5,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
 
+const {createProtocol} = require(fs.existsSync(path.join(__dirname, 'protocol.cjs'))
+  ? './protocol.cjs' : '../codex-observer/server/protocol.cjs');
+const {name, version} = require('./plugin.json');
+const protocol = createProtocol({name, version}, {tools: {}, resources: {}});
+
 const URI = 'ui://jimi-observer/companion.html';
 const MIME = 'text/html;profile=mcp-app';
 const poseNames = ['idle', 'xd', 'grin', 'wait', 'eat', 'dizzy', 'dead', 'revived'];
@@ -46,7 +51,7 @@ function buildView() {
   const sounds = Object.fromEntries(soundNames.map(name => [name, b64('sounds/' + name + '.wav')]));
   const replacements = {
     STYLES: text('app/view.css'), DIALOGUE: text('hud/dialogue.js'), SCRIPT: text('app/view.js'),
-    ASSETS: JSON.stringify({skins, sounds, defaults}).replace(/</g, '\\u003c'),
+    ASSETS: JSON.stringify({skins, sounds, defaults, version}).replace(/</g, '\\u003c'),
   };
   cachedHtml = text('app/view.html').replace(/\/\*\{(STYLES|DIALOGUE|SCRIPT|ASSETS)\}\*\//g, (_, key) => replacements[key]);
   return cachedHtml;
@@ -126,16 +131,10 @@ function dispatch(message, dir = __dirname) {
   if (!Object.hasOwn(message, 'id')) return null;
   const {id, method} = message;
   const params = message.params && typeof message.params === 'object' ? message.params : {};
-  const reply = result => ({jsonrpc: '2.0', id, result});
-  const fail = (code, message) => ({jsonrpc: '2.0', id, error: {code, message}});
+  const {reply, fail, response} = protocol(message);
   if (message.jsonrpc !== '2.0') return fail(-32600, 'Invalid Request');
+  if (response) return response;
   switch (method) {
-    case 'initialize': {
-      const supported = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-      const protocolVersion = supported.includes(params.protocolVersion) ? params.protocolVersion : supported[0];
-      return reply({protocolVersion, capabilities: {tools: {}, resources: {}}, serverInfo: {name: 'jimi-observer-sidecar', version: '1.0.0'}});
-    }
-    case 'ping': return reply({});
     case 'tools/list': return reply({tools});
     case 'resources/list': return reply({resources: [{uri: URI, name: 'companion', title: '基米小屋', mimeType: MIME, _meta: resourceMeta}]});
     case 'resources/templates/list': return reply({resourceTemplates: []});

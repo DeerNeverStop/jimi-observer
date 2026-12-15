@@ -15,7 +15,7 @@ const windows = process.platform === 'win32';
 const mac = process.platform === 'darwin';
 const runtimeFiles = [
   'LICENSE', 'LICENSES/antigravity-observer-MIT.txt', 'ASSET-NOTICES.md',
-  '.codex-plugin/plugin.json', '.mcp.json', 'server/mcp.cjs', 'server/telemetry.cjs',
+  '.codex-plugin/plugin.json', '.mcp.json', 'server/mcp.cjs', 'server/protocol.cjs', 'server/telemetry.cjs',
   'server/widget.cjs', 'server/macos.cjs', 'server/overview.cjs', 'server/quota-revival.js',
   'widget/observer.ps1', 'widget/observer.xaml', 'widget/DesktopWindow.cs', 'widget/SpriteMotion.cs', 'widget/dialogue.js',
   'widget/FeedbackAudio.cs', 'widget/feedback.ps1',

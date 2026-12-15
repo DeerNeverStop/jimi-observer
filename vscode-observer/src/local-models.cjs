@@ -31,7 +31,7 @@ function providerForModel(model) {
 
 function parseCmdShim(cmdFile) {
   try {
-    const raw = fs.readFileSync(cmdFile, 'utf8');
+    const raw = readPrefix(cmdFile, 64 * 1024);
     const dir = path.dirname(cmdFile);
     const m = /"%_prog%"\s+"%dp0%\\([^"]+)"/i.exec(raw) || /"%dp0%\\([^"]+\.(?:c?js|mjs))"/i.exec(raw);
     if (!m) return null;
@@ -49,7 +49,7 @@ function parseCmdShim(cmdFile) {
 
 function splitPathEnv(env = process.env) {
   const raw = env.PATH || env.Path || '';
-  const dirs = raw.split(path.delimiter).map(s => s.trim()).filter(Boolean);
+  const dirs = raw.split(path.delimiter).map(s => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
   const home = os.homedir();
   if (process.platform === 'win32') {
     const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
@@ -101,7 +101,7 @@ function resolveCodexRunner(env = process.env, homeDir = os.homedir()) {
   const cfgFile = path.join(codexHome, 'config.toml');
   try {
     if (fs.existsSync(cfgFile)) {
-      const raw = fs.readFileSync(cfgFile, 'utf8');
+      const raw = readPrefix(cfgFile, 256 * 1024, true);
       const m = /^\s*CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/m.exec(raw);
       if (m && fs.existsSync(m[1])) {
         return { command: m[1], prefixArgs: [], useElectronNode: false };
@@ -177,6 +177,7 @@ function killProcessTree(child) {
   if (process.platform === 'win32' && child.pid) {
     try {
       const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      killer.on('error', () => { try { child.kill(); } catch {} });
       killer.unref?.();
       return;
     } catch {}
@@ -237,7 +238,13 @@ function spawnCliStream(runner, cliArgs, stdinText, token, parseLine, finalizeFa
 
   let cancelSub = null;
   let cancelPoll = null;
-  const onCancel = () => killProcessTree(child);
+  let cancelled = false;
+  const onCancel = () => {
+    if (cancelled || finished) return;
+    cancelled = true;
+    killProcessTree(child);
+    wake();
+  };
   if (token) {
     if (token.isCancellationRequested) onCancel();
     else if (typeof token.onCancellationRequested === 'function') {
@@ -251,7 +258,7 @@ function spawnCliStream(runner, cliArgs, stdinText, token, parseLine, finalizeFa
   }
 
   child.stderr.on('data', chunk => {
-    if (stderrBuf.length < 8192) stderrBuf += chunk.toString('utf8');
+    stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-8192);
   });
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -271,13 +278,15 @@ function spawnCliStream(runner, cliArgs, stdinText, token, parseLine, finalizeFa
     rl.close();
     if (cancelSub?.dispose) cancelSub.dispose();
     if (cancelPoll) clearInterval(cancelPoll);
-    if (!emittedAny && finalizeFallback) {
+    // Always let the command release temporary output, including after an early cancellation.
+    if (finalizeFallback) {
       try {
-        const fb = finalizeFallback();
-        if (fb) push(fb);
+        const needText = !emittedAny && !cancelled && !streamError && code === 0;
+        const fb = finalizeFallback(needText);
+        if (needText && fb) push(fb);
       } catch {}
     }
-    if (!emittedAny && !streamError && code !== 0 && !token?.isCancellationRequested) {
+    if (!streamError && code !== 0 && !token?.isCancellationRequested) {
       const cleanErr = stderrBuf.trim().split(/\r?\n/).slice(-4).join(' ').slice(0, 260);
       streamError = new Error(cleanErr || `模型命令退出（状态码 ${code}）`);
     }
@@ -285,19 +294,23 @@ function spawnCliStream(runner, cliArgs, stdinText, token, parseLine, finalizeFa
     wake();
   });
 
-  try {
-    child.stdin.write(stdinText, 'utf8');
-    child.stdin.end();
-  } catch {}
+  // A CLI can exit before reading a large selection. EPIPE is asynchronous.
+  child.stdin.on('error', err => {
+    if (err.code !== 'EPIPE' && !cancelled) streamError ??= err;
+  });
+  if (!cancelled) child.stdin.end(stdinText, 'utf8');
 
   return (async function* () {
-    while (true) {
-      while (queue.length) yield queue.shift();
-      if (finished) break;
-      await new Promise(r => { notify = r; });
+    try {
+      while (!cancelled) {
+        while (queue.length && !cancelled) yield queue.shift();
+        if (finished || cancelled) break;
+        await new Promise(r => { notify = r; });
+      }
+      if (streamError && !cancelled && !token?.isCancellationRequested) throw streamError;
+    } finally {
+      if (!finished) onCancel();
     }
-    while (queue.length) yield queue.shift();
-    if (streamError && !token?.isCancellationRequested) throw streamError;
   })();
 }
 
@@ -328,8 +341,9 @@ function createCliModelHandle({ id, name, kind, runner, maxInputTokens }) {
       if (kind === 'codex') {
         const outTmp = path.join(os.tmpdir(), `jimi-codex-${process.pid}-${crypto.randomBytes(6).toString('hex')}.txt`);
         const seenLengths = new Map();
+        let legacyDelta = '';
         const args = [
-          'exec', '-m', id, '-s', 'read-only',
+          'exec', ...(id === 'codex-default' ? [] : ['-m', id]), '-s', 'read-only',
           '--skip-git-repo-check', '--ephemeral', '--color', 'never',
           '--json', '-o', outTmp, '-'
         ];
@@ -341,25 +355,28 @@ function createCliModelHandle({ id, name, kind, runner, maxInputTokens }) {
           (line, push, onError) => {
             if (!line.trim().startsWith('{')) return;
             const ev = JSON.parse(line);
-            if (ev.type === 'error' && ev.message) {
-              onError(ev.message);
+            if (ev.type === 'turn.failed' || (ev.type === 'error' && ev.message)) {
+              onError(ev.error?.message || ev.message || 'Codex 未能完成请求');
               return;
             }
             if ((ev.type === 'item.updated' || ev.type === 'item.completed') &&
                 ev.item?.type === 'agent_message' && typeof ev.item.text === 'string') {
               const itemId = ev.item.id || 'default';
-              const prev = seenLengths.get(itemId) || 0;
-              if (ev.item.text.length > prev) {
-                push(ev.item.text.slice(prev));
-                seenLengths.set(itemId, ev.item.text.length);
-              }
+              let prev = seenLengths.get(itemId) || 0;
+              // Some CLIs interleave text deltas and full item snapshots.
+              if (legacyDelta && ev.item.text.startsWith(legacyDelta, prev)) prev += legacyDelta.length;
+              legacyDelta = '';
+              if (ev.item.text.length > prev) push(ev.item.text.slice(prev));
+              if (!ev.item.id && ev.type === 'item.completed') seenLengths.delete(itemId);
+              else seenLengths.set(itemId, Math.max(prev, ev.item.text.length));
             } else if (ev.msg?.type === 'agent_message_delta' && typeof ev.msg.delta === 'string') {
+              legacyDelta += ev.msg.delta;
               push(ev.msg.delta);
             }
           },
-          () => {
+          needText => {
             try {
-              if (!fs.existsSync(outTmp)) return '';
+              if (!needText || !fs.existsSync(outTmp)) return '';
               const content = fs.readFileSync(outTmp, 'utf8');
               return content;
             } finally {
@@ -367,15 +384,7 @@ function createCliModelHandle({ id, name, kind, runner, maxInputTokens }) {
             }
           }
         );
-        return {
-          text: (async function* () {
-            try {
-              for await (const chunk of text) yield chunk;
-            } finally {
-              fs.rmSync(outTmp, { force: true });
-            }
-          })()
-        };
+        return { text };
       }
 
       if (kind === 'claude') {
@@ -428,8 +437,8 @@ function createCliModelHandle({ id, name, kind, runner, maxInputTokens }) {
             return;
           }
           const ev = JSON.parse(trimmed);
-          if (ev.type === 'error' && (ev.message || ev.error?.message)) {
-            onError(ev.message || ev.error.message);
+          if ((ev.type === 'error' && ev.severity !== 'warning') || (ev.type === 'result' && ev.status === 'error')) {
+            onError(ev.error?.message || ev.message || 'Gemini 未能完成请求');
           } else if (ev.type === 'message' && ev.role === 'assistant' && typeof ev.content === 'string') {
             push(ev.content);
           }
@@ -441,52 +450,52 @@ function createCliModelHandle({ id, name, kind, runner, maxInputTokens }) {
   };
 }
 
+function readPrefix(file, limit, allowPartial = false) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size > limit && !allowPartial) return '';
+    const buf = Buffer.allocUnsafe(Math.min(size, limit));
+    return buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0)).replace(/^\uFEFF/, '');
+  } finally { fs.closeSync(fd); }
+}
+
 function readCodexModelEntries(codexHome) {
-  const entries = [];
-  const seen = new Set();
-  const add = (id, name) => {
-    const slug = String(id || '').trim();
-    if (!slug || seen.has(slug) || /auto-review/i.test(slug)) return;
-    seen.add(slug);
-    entries.push({ id: slug, name: formatCodexDisplayName(slug, name) });
-  };
-
-  let configuredModel = '';
+  let configured = '', models = [];
   try {
-    const cfgPath = path.join(codexHome, 'config.toml');
-    if (fs.existsSync(cfgPath)) {
-      const m = /^\s*model\s*=\s*['"]([^'"]+)['"]/m.exec(fs.readFileSync(cfgPath, 'utf8'));
-      if (m) configuredModel = m[1].trim();
-    }
+    const cfg = readPrefix(path.join(codexHome, 'config.toml'), 256 * 1024, true);
+    // A model inside [profiles.*] only applies to that profile.
+    configured = /^\s*model\s*=\s*['"]([^'"\r\n]+)['"]/m.exec(cfg.split(/^\s*\[/m, 1)[0])?.[1]?.trim() || '';
+  } catch {}
+  try {
+    const catalog = JSON.parse(readPrefix(path.join(codexHome, 'models_cache.json'), 8 * 1024 * 1024));
+    if (Array.isArray(catalog?.models)) models = catalog.models;
   } catch {}
 
-  const rawList = [];
-  try {
-    const cachePath = path.join(codexHome, 'models_cache.json');
-    if (fs.existsSync(cachePath)) {
-      const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      if (Array.isArray(parsed?.models)) {
-        for (const item of parsed.models) {
-          if (item?.slug) rawList.push({ id: item.slug, name: item.display_name || item.slug });
-        }
-      }
+  // Prefer the current CLI's ranking. Old caches only supplied slugs.
+  const rank = m => Number.isFinite(m.priority) ? m.priority : Infinity;
+  const release = id => /^gpt-(\d+)(?:\.(\d+))?/i.exec(id);
+  const visible = models.filter(m => typeof m?.slug === 'string' && (!m.visibility || m.visibility === 'list'));
+  visible.sort((a,b) => {
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    if (Number.isFinite(rank(a))) return 0;
+    const x = release(a.slug), y = release(b.slug);
+    return (Number(y?.[1]) || 0) - (Number(x?.[1]) || 0) || (Number(y?.[2]) || 0) - (Number(x?.[2]) || 0) ||
+      Number(/-astra$/.test(b.slug)) - Number(/-astra$/.test(a.slug));
+  });
+  if (configured && !models.some(m => m?.slug === configured)) visible.unshift({slug: configured});
+  const entries = new Map();
+  for (const m of visible) {
+    const id = m.slug.trim();
+    if (!id || id.startsWith('-') || /auto-review/i.test(id) || entries.has(id)) continue;
+    const entry = {id, name: formatCodexDisplayName(id, m.display_name)};
+    const percent = m.effective_context_window_percent;
+    if (Number.isSafeInteger(m.context_window) && m.context_window > 0) {
+      entry.maxInputTokens = Math.floor(m.context_window * (percent > 0 && percent <= 100 ? percent : 95) / 100);
     }
-  } catch {}
-
-  // Prioritize flagship 6.2 Astra / Sol and user's configured default first
-  const priorityIds = ['gpt-6.2-astra', 'gpt-6.2-sol', configuredModel].filter(Boolean);
-  for (const pid of priorityIds) {
-    const hit = rawList.find(m => m.id === pid);
-    if (hit) add(hit.id, hit.name);
-    else if (pid === configuredModel) add(pid, formatCodexDisplayName(pid));
+    entries.set(id, entry);
   }
-  for (const item of rawList) add(item.id, item.name);
-  if (!entries.length) {
-    add('gpt-6.2-astra', 'GPT-6.2-Astra');
-    add('gpt-6.2-sol', 'GPT-6.2-Sol');
-    add('gpt-6.1-sol', 'GPT-6.1-Sol');
-  }
-  return entries;
+  return entries.size ? [...entries.values()] : [{id:'codex-default', name:'Codex 默认模型'}];
 }
 
 function readClaudeModelEntries(homeDir = os.homedir(), env = process.env) {
@@ -494,7 +503,7 @@ function readClaudeModelEntries(homeDir = os.homedir(), env = process.env) {
   const seen = new Set();
   const add = (id, label) => {
     const slug = String(id || '').trim();
-    if (!slug || seen.has(slug)) return;
+    if (!slug || slug.startsWith('-') || seen.has(slug)) return;
     seen.add(slug);
     entries.push({ id: slug, name: label || formatClaudeDisplayName(slug) });
   };
@@ -502,9 +511,9 @@ function readClaudeModelEntries(homeDir = os.homedir(), env = process.env) {
   let settingsModel = '';
   const fromSettings = [];
   try {
-    const settingsPath = path.join(homeDir, '.claude', 'settings.json');
+    const settingsPath = path.join(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), 'settings.json');
     if (fs.existsSync(settingsPath)) {
-      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      const parsed = JSON.parse(readPrefix(settingsPath, 512 * 1024));
       if (typeof parsed?.model === 'string') settingsModel = parsed.model.trim();
       if (parsed?.modelSettings && typeof parsed.modelSettings === 'object') {
         fromSettings.push(...Object.keys(parsed.modelSettings));
@@ -515,38 +524,36 @@ function readClaudeModelEntries(homeDir = os.homedir(), env = process.env) {
   const observed = [];
   try {
     const stateDir = env.CLAUDE_OBSERVER_DATA_DIR || (process.platform === 'darwin'
-      ? path.join(homeDir, 'Library', 'Application Support', 'claude-observer')
+      ? path.join(homeDir, 'Library', 'Application Support', 'ClaudeObserver')
       : path.join(env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'), 'claude-observer'));
     const cacheFile = path.join(stateDir, 'index_cache.json');
     if (fs.existsSync(cacheFile)) {
-      const raw = fs.readFileSync(cacheFile, 'utf8').slice(0, 512 * 1024);
+      const raw = readPrefix(cacheFile, 512 * 1024, true);
       const matches = raw.match(/"claude-[a-z0-9.-]{2,40}"/gi) || [];
       for (const token of matches) observed.push(token.slice(1, -1));
     }
   } catch {}
 
+  if (settingsModel) add(settingsModel);
   for (const id of fromSettings) add(id);
   for (const id of observed) add(id);
   for (const [id, name] of [
-    ['claude-opus-5-5', 'Claude Opus 5.5'],
-    ['claude-sonnet-5-5', 'Claude Sonnet 5.5'],
-    ['claude-sonnet-4-6', 'Claude Sonnet 4.6'],
-    ['claude-haiku-4-5', 'Claude Haiku 4.5'],
     ['opus', 'Claude Opus (默认最新)'],
     ['sonnet', 'Claude Sonnet (默认最新)'],
     ['haiku', 'Claude Haiku (快速)']
   ]) {
     add(id, name);
   }
-  if (settingsModel && !seen.has(settingsModel)) add(settingsModel);
   return entries;
 }
 
 let geminiCachedList = null;
 let geminiRefreshing = false;
+let geminiRetryAt = 0;
 
 function refreshGeminiModelsInBackground(runner) {
-  if (geminiRefreshing || !runner) return;
+  if (geminiRefreshing || !runner || Date.now() < geminiRetryAt) return;
+  geminiRetryAt = Date.now() + 60000;
   geminiRefreshing = true;
   const env = { ...process.env };
   if (runner.useElectronNode) env.ELECTRON_RUN_AS_NODE = '1';
@@ -554,7 +561,8 @@ function refreshGeminiModelsInBackground(runner) {
   execFile(runner.command, [...runner.prefixArgs, '--list-models'], {
     env,
     windowsHide: true,
-    timeout: 8000
+    cwd: os.tmpdir(),
+    timeout: 12000
   }, (err, stdout) => {
     geminiRefreshing = false;
     if (err || typeof stdout !== 'string') return;
@@ -572,6 +580,8 @@ function refreshGeminiModelsInBackground(runner) {
       // Put explicit concrete models ahead of 'auto' so the user immediately sees versioned models
       parsed.sort((a, b) => (a.id === 'auto') - (b.id === 'auto'));
       geminiCachedList = parsed;
+      geminiRetryAt = Date.now() + 10 * 60000;
+      discoveryCache.until = 0;
     }
   });
 }
@@ -590,7 +600,7 @@ function readGeminiModelEntries(runner) {
 let discoveryCache = { until: 0, key: '', handles: [] };
 
 function discoverLocalCliModels({ extensionPath = '', homeDir = os.homedir(), env = process.env } = {}) {
-  const cacheKey = `${extensionPath}|${homeDir}`;
+  const cacheKey = [extensionPath, homeDir, env.CODEX_HOME, env.CLAUDE_CONFIG_DIR, env.CLAUDE_OBSERVER_DATA_DIR, env.PATH || env.Path].join('|');
   const now = Date.now();
   if (discoveryCache.key === cacheKey && now < discoveryCache.until) {
     return discoveryCache.handles;
@@ -606,7 +616,7 @@ function discoverLocalCliModels({ extensionPath = '', homeDir = os.homedir(), en
         name: item.name,
         kind: 'codex',
         runner: codexRunner,
-        maxInputTokens: 258000
+        maxInputTokens: item.maxInputTokens || 258000
       }));
     }
   }

@@ -23,6 +23,12 @@ function activate(context) {
   let lastKnownRole = 'codex';
   let sleeping = context.workspaceState.get('companionHidden', false);
   let explicitlyAwake = false;
+  const companionVisible = () => !sleeping && (explicitlyAwake || vscode.workspace.getConfiguration('jimi').get('showCompanion', true));
+  const rageMode = {
+    enabled: () => vscode.workspace.getConfiguration('jimi').get('rageMode', false),
+    awake: companionVisible,
+    setEnabled: value => handle(() => vscode.workspace.getConfiguration('jimi').update('rageMode', value, vscode.ConfigurationTarget.Global))
+  };
   let restoringSaved = true;
   let menuModel = null, quotaRevision = 0, hasOpenedMenu = false;
   let canReadQuota = false;
@@ -40,18 +46,19 @@ function activate(context) {
   }
 
   async function syncModelGroups() {
-    if (!chat.getModelGroups || !floating.setModelGroups) return;
+    if (!hasOpenedMenu || !chat.getModelGroups || !floating.setModelGroups) return;
+    const revision = quotaRevision;
     try {
       const groups = await chat.getModelGroups();
-      floating.setModelGroups(groups);
+      if (hasOpenedMenu && revision === quotaRevision) floating.setModelGroups(groups);
     } catch {}
   }
 
   async function refreshQuota(interactive = false) {
     if (interactive && !canReadQuota) return;
     hasOpenedMenu = true;
-    void syncModelGroups();
     const revision = ++quotaRevision;
+    if (!interactive) void syncModelGroups();
     if (!menuModel) { paintQuota('选定模型后显示'); return; }
     paintQuota('读取中…');
     let result;
@@ -84,12 +91,12 @@ function activate(context) {
     companion.setRole(source === 'default' ? null : currentRole, name, standby ? 'standby' : source);
     floating.setRole(currentRole, name, menuModel ? '读取中…' : '选定模型后显示');
     persistModelChoice(model);
-    void syncModelGroups();
-    if (hasOpenedMenu && !sleeping) void refreshQuota();
+    if (hasOpenedMenu && companionVisible()) void refreshQuota();
   }
 
   const chat = createChat(vscode, {
     onModel: update,
+    rageMode,
     getRememberedModelId: () => nativeId,
     localProviders: true,
     twoStepPicker: true,
@@ -113,16 +120,8 @@ function activate(context) {
   };
 
   const savedSpec = context.globalState?.get?.('jimiSelectedModel');
-  if (savedSpec && chat.restoreSavedModel) {
-    Promise.resolve(chat.restoreSavedModel(savedSpec))
-      .finally(() => {
-        restoringSaved = false;
-        void syncModelGroups();
-      });
-  } else {
-    restoringSaved = false;
-    void syncModelGroups();
-  }
+  if (savedSpec && chat.restoreSavedModel) chat.restoreSavedModel(savedSpec);
+  restoringSaved = false;
 
   const watcher = watchNativeModel(vscode, context, id => {
     const initial = !sawNativeReading;
@@ -136,13 +135,16 @@ function activate(context) {
   });
 
   function setVisibility() {
-    const visible = !sleeping && (explicitlyAwake || vscode.workspace.getConfiguration('jimi').get('showCompanion', true));
+    const visible = companionVisible();
+    if (!visible) { hasOpenedMenu = false; quotaRevision++; }
     companion.setAwake(visible);
     watcher.setVisible(visible);
     floating.setVisible(visible);
+    chat.refreshRageMode?.();
   }
   setVisibility();
   context.subscriptions.push(chat, watcher, floating, vscode.workspace.onDidChangeConfiguration(event => {
+    if (event.affectsConfiguration('jimi.rageMode')) chat.refreshRageMode();
     if (event.affectsConfiguration('jimi.showCompanion')) {
       explicitlyAwake = false;
       sleeping = false;
@@ -238,6 +240,7 @@ function activate(context) {
 
   for (const [command, run] of Object.entries({
     'jimi.menu': menu, 'jimi.wake': wake, 'jimi.pickModel': actions.pickModel,
+    'jimi.toggleRageMode': () => rageMode.setEnabled(!rageMode.enabled()),
     'jimi.openOverview': overview, 'jimi.restoreWorkbench': restoreWorkbench, 'jimi.enableWorkbench': enableWorkbench
   })) {
     context.subscriptions.push(vscode.commands.registerCommand(command, () => handle(run)));

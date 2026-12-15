@@ -18,25 +18,29 @@ const PROBE = [
 // `missing` collects interpreters that run but cannot import PySide6, for pyside6InstallHint().
 function findPythonWithPySide6(missing = []) {
   const windows = process.platform === 'win32';
-  const candidates = new Set();
+  const tried = new Set();
   const options = { encoding: 'utf8', timeout: 8000, windowsHide: true };
-  const add = value => { if (value && value.trim()) candidates.add(value.trim()); };
 
-  add(process.env.CLAUDE_OBSERVER_PYTHON);
-  if (process.env.VIRTUAL_ENV) add(path.join(process.env.VIRTUAL_ENV, windows ? 'Scripts/python.exe' : 'bin/python'));
-  if (process.env.CONDA_PREFIX) add(path.join(process.env.CONDA_PREFIX, windows ? 'python.exe' : 'bin/python'));
+  // Run the comparatively expensive platform discovery only if explicit interpreters failed.
+  function* candidates() {
+    yield process.env.CLAUDE_OBSERVER_PYTHON;
+    if (process.env.VIRTUAL_ENV) yield path.join(process.env.VIRTUAL_ENV, windows ? 'Scripts/python.exe' : 'bin/python');
+    if (process.env.CONDA_PREFIX) yield path.join(process.env.CONDA_PREFIX, windows ? 'python.exe' : 'bin/python');
 
-  const found = spawnSync(windows ? 'where.exe' : 'which', [windows ? 'python' : 'python3'], options);
-  if (found.status === 0) found.stdout.split(/\r?\n/).forEach(add);
-  if (windows) {
-    const launcher = spawnSync('py', ['-3', '-c', 'import sys; print(sys.executable)'], options);
-    if (launcher.status === 0) add(launcher.stdout);
-    for (const dirname of ['miniconda3', 'anaconda3']) add(path.join(os.homedir(), dirname, 'python.exe'));
+    const found = spawnSync(windows ? 'where.exe' : 'which', [windows ? 'python' : 'python3'], options);
+    if (found.status === 0) yield* found.stdout.split(/\r?\n/);
+    if (!windows) return;
+    const launcher = spawnSync('py', ['-3', '-X', 'utf8', '-c', 'import sys; print(sys.executable)'], options);
+    if (launcher.status === 0) yield launcher.stdout;
+    for (const dirname of ['miniconda3', 'anaconda3']) yield path.join(os.homedir(), dirname, 'python.exe');
   }
 
-  for (const candidate of candidates) {
-    const python = path.resolve(candidate);
-    if (!fs.existsSync(python)) continue;
+  for (const candidate of candidates()) {
+    if (!candidate?.trim()) continue;
+    const python = path.resolve(candidate.trim());
+    const key = windows ? python.toLowerCase() : python;
+    if (tried.has(key) || !fs.existsSync(python)) continue;
+    tried.add(key);
     const result = spawnSync(python, ['-c', PROBE], options);
     if (result.status === 0) {
       const sibling = path.join(path.dirname(python), 'pythonw.exe');
@@ -52,10 +56,10 @@ function pyside6InstallHint(missing = []) {
   const lines = ['未找到已安装 PySide6 的 Python 3，Claude 娘挂件需要它来显示。'];
   if (missing.length) {
     lines.push(`已找到 Python：${missing[0]}（缺少 PySide6）`, '请打开“命令提示符”运行下面这一行，完成后重新运行安装：');
-    lines.push(`  "${missing[0]}" -m pip install PySide6`);
+    lines.push(`  "${missing[0]}" -m pip install PySide6-Essentials`);
   } else {
     lines.push('请先从 https://www.python.org/downloads/ 安装 Python 3（安装时勾选 “Add python.exe to PATH”），');
-    lines.push('再打开“命令提示符”运行下面这一行，完成后重新运行安装：', '  python -m pip install PySide6');
+    lines.push('再打开“命令提示符”运行下面这一行，完成后重新运行安装：', '  python -m pip install PySide6-Essentials');
   }
   lines.push('如果电脑上有多个 Python，可设置环境变量 CLAUDE_OBSERVER_PYTHON 指向要使用的 python.exe。');
   return lines.join('\n');

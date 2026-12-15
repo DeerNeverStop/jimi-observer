@@ -104,8 +104,14 @@ try {
     }
     . (Join-Path $PSScriptRoot 'feedback.ps1')
     Read-FeedbackPreferences
+    if (!$VSCode) {
+        $prefsHome = if ($env:JIMI_OBSERVER_HOME) { $env:JIMI_OBSERVER_HOME } else { Join-Path $env:LOCALAPPDATA 'JimiObserver' }
+        $rageFile = Join-Path $prefsHome 'preferences/codex-rage.enabled'
+    }
     [CodexObserver.DesktopWindow]::EnablePerMonitorDpi()
 
+    # Use a software surface for the small transparent companion. Do not reserve a GPU context when hidden.
+    [Windows.Media.RenderOptions]::ProcessRenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
     $viewFile = Join-Path $PSScriptRoot 'observer.xaml'
     $view = [Windows.Markup.XamlReader]::Parse([IO.File]::ReadAllText($viewFile))
     $sprite = $view.FindName('Sprite')
@@ -137,9 +143,16 @@ try {
             $stream.Dispose()
         }
     }
-    if (!$VSCode) {
-        foreach ($pose in 'idle','think','proud','shy','focus','playful','dizzy','dead','revived') {
+    function Get-Portrait([string]$pose) {
+        if (!$VSCode -and !$frames.ContainsKey($pose)) {
             $frames[$pose] = Read-PortraitImage (Join-Path $PSScriptRoot "../assets/frames/$pose.png")
+        }
+        return $frames[$pose]
+    }
+    if (!$VSCode) {
+        [void](Get-Portrait 'idle')
+        if ($Check) {
+            foreach ($pose in 'think','proud','shy','focus','playful','dizzy','dead','revived') { [void](Get-Portrait $pose) }
         }
     }
 
@@ -153,6 +166,7 @@ try {
         ExhaustedSeen = $false; PendingRevivalUntil = [datetime]::MinValue; FastTrackUntil = [datetime]::MinValue
         HostCheckNext = [datetime]::UtcNow.AddSeconds(25); HostMissingCount = 0
         X = $null; Y = $null; Scale = $null; LastVisible = $null
+        RageEnabled = $false; RageDue = $null; RageChecked = $null; RageSampleUntil = [datetime]::MinValue; TurnId = ''
     }
     $styles = @{
         unknown = @('idle',  '待采样', '#9BAAA7')
@@ -204,11 +218,11 @@ try {
         $ui.BubbleUntil = if ($ui.HoverBubble -or $fx.BubbleSeconds -le 0) { [datetime]::MaxValue } else { $now.AddSeconds($fx.BubbleSeconds) }
         [CodexObserver.SpriteMotion]::Bubble($bubble,$speechText,$opening,(Test-FullMotion))
         if ($pose -and (!$ui.Quota -or $pose -eq 'revived')) {
-            $sprite.Source = $frames[$pose]
+            $sprite.Source = Get-Portrait $pose
             $ui.FaceUntil = $now.AddSeconds(1.8)
         } else {
             $ui.FaceUntil = [datetime]::MinValue
-            $sprite.Source = $frames[$ui.Pose]
+            $sprite.Source = Get-Portrait $ui.Pose
         }
     }
 
@@ -219,7 +233,7 @@ try {
         $ui.BubbleUntil = [datetime]::MinValue
         $ui.FaceUntil = [datetime]::MinValue
         $ui.ManualSpeech = $false
-        $sprite.Source = $frames[$ui.Pose]
+        $sprite.Source = Get-Portrait $ui.Pose
     }
 
     function Set-BubbleDirection([bool]$flipX,[bool]$flipY) {
@@ -252,6 +266,7 @@ try {
     }
     function Reset-Interaction {
         Cancel-Press
+        $ui.RageDue = $ui.RageChecked = $null
         $particles.Children.Clear()
         $ui.PendingRevivalUntil = [datetime]::MinValue
         Clear-Speech
@@ -260,6 +275,7 @@ try {
     function Update-DisplayPreferences([datetime]$now) {
         if ($now -ge $ui.PrefsNext) {
             Read-FeedbackPreferences
+            if (!$VSCode) { $ui.RageEnabled = [IO.File]::Exists($rageFile) }
             $ui.PrefsNext = $now.AddMilliseconds(500)
             if ($ui.DisplayScale -ne $fx.BubbleScale) {
                 $ui.DisplayScale=$fx.BubbleScale
@@ -277,23 +293,54 @@ try {
         }
     }
 
+    function Reset-RageWatch {
+        $ui.RageDue = $ui.RageChecked = $null
+        if ($ui.Topic -eq 'rage') { Clear-Speech }
+    }
+
+    function Update-RageWatch([datetime]$now, [bool]$hostActive, [bool]$canSpeak) {
+        if (!$ui.RageEnabled -or !$hostActive -or $ui.State -ne 'working' -or !$ui.SessionId -or !$ui.TurnId -or
+            $now -ge $ui.RageSampleUntil -or $ui.Quota -eq 'quotaEmpty') {
+            Reset-RageWatch
+            return
+        }
+        # The tick normally runs at least every 1.2s. A sleep or long stall breaks a continuous visit.
+        if (!$ui.RageChecked -or $now -lt $ui.RageChecked -or ($now - $ui.RageChecked).TotalSeconds -gt 5) {
+            $ui.RageDue = $now.AddSeconds(20)
+        }
+        $ui.RageChecked = $now
+        if ($canSpeak -and $now -ge $ui.RageDue) {
+            Start-Topic 'rage' $false
+            $ui.RageDue = $now.AddSeconds(60)
+        }
+    }
+
     function Update-AutomaticSpeech {
-        if ($ui.LastVisible -ne $true -or $portrait.Visibility -ne 'Visible') { return }
+        if ($ui.LastVisible -ne $true -or $portrait.Visibility -ne 'Visible') {
+            if (!$VSCode) { Reset-RageWatch }
+            return
+        }
         $now = [datetime]::UtcNow
         if (!$VSCode) { Update-DisplayPreferences $now }
         if ($now -ge $ui.BubbleUntil -and !$ui.HoverBubble) { $bubble.Visibility = 'Collapsed' }
-        if ($now -ge $ui.FaceUntil) { $sprite.Source = $frames[$ui.Pose] }
+        if ($now -ge $ui.FaceUntil) { $sprite.Source = Get-Portrait $ui.Pose }
         $hostActive = $Check -or $(if ($VSCode) { $anchor.IsForeground } else { [CodexObserver.DesktopWindow]::IsHostForeground })
         $ambient = if ($view.IsVisible -and $hostActive -and $ui.FullMotion -and !$ui.Quota -and !$ui.Pressed -and
                 $now -ge $ui.MotionUntil -and $now -ge $ui.FaceUntil -and $ui.State -in 'idle','working') { $ui.State } else { '' }
         $motion.Ambient($ambient)
+        $reading = $bubble.Visibility -eq 'Visible' -and $now -lt $ui.BubbleUntil
+        if (!$VSCode) {
+            $quotaPending = $ui.Quota -and $ui.Quota -ne $ui.AnnouncedQuota
+            $canSpeak = $ui.Opened -and $ui.QuotaFresh -and !$quotaPending -and $now -ge $ui.PendingRevivalUntil -and
+                !$ui.Pressed -and (!$reading -or ($ui.Topic -eq 'rage' -and !$ui.HoverBubble))
+            Update-RageWatch $now $hostActive $canSpeak
+        }
         if (-not $ui.Opened) {
             $ui.Opened = $true
             Start-Topic 'opening' $false
             return
         }
         if (-not $ui.QuotaFresh) { return }
-        $reading = $bubble.Visibility -eq 'Visible' -and $now -lt $ui.BubbleUntil
         if ($reading -and ($ui.Topic -in 'opening','quotaRevived' -or $ui.ManualSpeech)) { return }
         if ($now -lt $ui.PendingRevivalUntil) {
             $ui.PendingRevivalUntil = [datetime]::MinValue
@@ -307,6 +354,10 @@ try {
     function Set-ObservedStatus($message) {
         $state = [string]$message.state
         if (-not $styles.ContainsKey($state)) { $state = 'unknown' }
+        $turn = [string]$message.turnId
+        if ($state -ne 'working' -or !$turn -or $turn -ne $ui.TurnId) { Reset-RageWatch }
+        $ui.TurnId = $turn
+        $ui.RageSampleUntil = [datetime]::UtcNow.AddSeconds(10)
         $previousState = $ui.State
         $previousVoice = $ui.Voice
         $previousQuota = $ui.Quota
@@ -349,7 +400,7 @@ try {
         $readingRevival = $ui.Topic -eq 'quotaRevived' -and $positive -and [datetime]::UtcNow -lt $ui.FaceUntil
         if ($previousQuota -ne $ui.Quota -and -not $readingRevival) {
             $ui.FaceUntil = [datetime]::MinValue
-            $sprite.Source = $frames[$ui.Pose]
+            $sprite.Source = Get-Portrait $ui.Pose
         }
         $sessionId = [string]$message.sessionId
         $sessionChanged = $sessionId -ne $ui.SessionId
@@ -362,7 +413,7 @@ try {
         } elseif ($ui.Topic -in 'quotaLow','quotaEmpty' -and $ui.Topic -ne $ui.Quota) {
             # A recovered or exhausted balance invalidates both halves of the old warning.
             Clear-Speech
-        } elseif ($ui.Topic -and $ui.Topic -notin 'opening','poke','playful','quotaRevived' -and $previousVoice -ne $ui.Voice) {
+        } elseif ($ui.Topic -and $ui.Topic -notin 'opening','poke','playful','quotaRevived','rage' -and $previousVoice -ne $ui.Voice) {
             # A completion reaction may return to idle while the user reads its first line.
             if (-not ($ui.Topic -eq 'done' -and $state -eq 'idle')) { Reset-Topic }
         }
@@ -388,17 +439,33 @@ try {
         }
     }
 
-    $uiDispatcher = [Windows.Threading.Dispatcher]::CurrentDispatcher
     function Open-Dashboard {
         if ($OverviewScript) {
             if (-not [IO.File]::Exists($OverviewScript)) { Show-Speech '暂时无法打开本机面板。' ''; return }
             $nodeExe = if ($NodePath) { $NodePath } else { (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
-            $onFail = [Action]{ [void]$uiDispatcher.BeginInvoke([Action]{ Show-Speech '暂时无法打开本机面板。' '' }) }
+            $onFail = [Action]{ Show-Speech '暂时无法打开本机面板。' '' }
             [CodexObserver.DesktopWindow]::OpenPanelAsync($OverviewScript, $nodeExe, 'codex', $ui.SessionId, $onFail)
             return
         }
         Show-Speech ('当前状态 · ' + $stateText.Text) ''
         $modelText.Visibility = $contextText.Visibility = 'Visible'
+    }
+
+    function Switch-StandaloneRage {
+        try {
+            if ([IO.File]::Exists($rageFile)) {
+                [IO.File]::Delete($rageFile)
+                $ui.RageEnabled = $false
+            } else {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($rageFile))
+                [IO.File]::WriteAllText($rageFile, '')
+                $ui.RageEnabled = $true
+            }
+            Reset-RageWatch
+            Show-Speech $(if ($ui.RageEnabled) { '暴躁模式已开启。' } else { '暴躁模式已关闭。' }) ''
+        } catch {
+            Show-Speech '未能保存暴躁模式设置。' ''
+        }
     }
 
     if ($VSCode) {
@@ -413,6 +480,7 @@ try {
         Set-ObservedStatus @{}
         $sprite.Source = $frames.idle
         $portrait.ToolTip = '单击听白龙娘说话，8 秒内再点可接话。三连戳听她回嘴，右键看用量，中键收起。'
+        if (!$OverviewScript) { $portrait.ToolTip += ' Shift + 右键切换暴躁模式。' }
     }
     $portrait.add_MouseDown({
         param($sender, $event)
@@ -431,7 +499,9 @@ try {
             }
             'Right' {
                 Reset-Interaction
-                if ($VSCode) { Open-EditorMenu ($event.GetPosition($view.Content)) } else { Open-Dashboard }
+                if ($VSCode) { Open-EditorMenu ($event.GetPosition($view.Content)) }
+                elseif (!$OverviewScript -and [CodexObserver.DesktopWindow]::IsShiftDown) { Switch-StandaloneRage }
+                else { Open-Dashboard }
             }
             'Middle' {
                 Reset-Interaction
@@ -456,11 +526,11 @@ try {
         }
         $protected = $ui.Quota -or ($ui.Topic -eq 'quotaRevived' -and [datetime]::UtcNow -lt $ui.FaceUntil)
         if ($ui.Combo -and !$protected) { Start-Topic 'playful'; $ui.FaceUntil = [datetime]::UtcNow.AddSeconds(2.2) }
-        elseif ($protected -and $ui.Topic -eq 'quotaRevived') { $sprite.Source=$frames.revived }
+        elseif ($protected -and $ui.Topic -eq 'quotaRevived') { $sprite.Source=Get-Portrait 'revived' }
         else {
             Respond-ToTap
             if (-not $ui.Quota -and $ui.Topic -notin 'focus','done','quotaRevived','playful') {
-                $sprite.Source = $frames.shy
+                $sprite.Source = Get-Portrait 'shy'
                 $ui.FaceUntil = [datetime]::UtcNow.AddSeconds(1.15)
             }
         }
@@ -609,7 +679,7 @@ try {
         Reset-Interaction
         # The model line can ellipsize; the dialogue, including wrapped Mandarin, must fit.
         $modelText.Text = 'a' * 100
-        foreach ($topic in 'idle','working','focus','done','interrupted','unknown','poke','playful','opening','quotaLow','quotaEmpty','quotaRevived') {
+        foreach ($topic in 'idle','working','focus','done','interrupted','unknown','poke','playful','opening','quotaLow','quotaEmpty','quotaRevived','rage') {
             $pairs = Invoke-Dialogue pool $topic
             if ($pairs.Count -lt 1) { throw "Widget dialogue missing: $topic" }
             foreach ($pair in $pairs) {
@@ -672,7 +742,7 @@ try {
         $corner = New-Object CodexObserver.DesktopWindow+Point
         $dpiScale = 1.0
         if ($VSCode) {
-            Update-EditorBinding
+            if ($editor.Focused) { Update-EditorBinding }
             $show = $editor.Focused -and $editor.Role -and [CodexObserver.DesktopWindow]::TryGetBoundCorner($anchor.Bound, [ref]$corner, [ref]$dpiScale)
             if ($show) {
                 Update-DisplayPreferences ([datetime]::UtcNow)
@@ -707,6 +777,10 @@ try {
             if ($view.IsVisible) {
                 $view.Hide()
                 Reset-Interaction
+                if (!$VSCode) {
+                    $sprite.Source = $frames.idle
+                    foreach ($pose in @($frames.Keys)) { if ($pose -ne 'idle') { $frames.Remove($pose) } }
+                }
                 [CodexObserver.DesktopWindow]::TrimMemory()
             }
             if ($VSCode) { Send-EditorVisibility $false }
@@ -727,7 +801,11 @@ try {
                     }
                 }
             }
-            $idleMs = if ($VSCode -and $editor.Focused -and $editor.Marker) { 90 } elseif ($hooksActive) { 1500 } else { 420 }
+            # Focus changes wake the dispatcher through stdin. No UI Automation scans while in the background.
+            $idleMs = if ($VSCode -and !$editor.Focused) { 2500 }
+                elseif ($VSCode -and $editor.Marker) { 90 }
+                elseif ($hooksActive) { 3200 }
+                else { 420 }
             if ($timer.Interval.TotalMilliseconds -ne $idleMs) { $timer.Interval = [timespan]::FromMilliseconds($idleMs) }
             return
         }
@@ -759,19 +837,10 @@ try {
         if ($timer.Interval.TotalMilliseconds -ne $activeMs) { $timer.Interval = [timespan]::FromMilliseconds($activeMs) }
     }
 
-    $wakeState = @{ Queued = $false }
-    $bridge.WakeCallback = [Action]{
-        if (-not $wakeState.Queued) {
-            $wakeState.Queued = $true
-            [void]$dispatcher.BeginInvoke([Action]{
-                $wakeState.Queued = $false
-                Sync-CompanionTick
-            })
-        }
-    }
+    $bridge.WakeCallback = [Action]{ Sync-CompanionTick }
     $bridge.Start()
     if (-not $VSCode) {
-        $hooksActive = [CodexObserver.DesktopWindow]::StartWinEventHooks([Action]{ Sync-CompanionTick })
+        $hooksActive = [CodexObserver.DesktopWindow]::StartWinEventHooks($bridge.WakeAction)
     }
     $timer.add_Tick({ Sync-CompanionTick })
     Sync-CompanionTick

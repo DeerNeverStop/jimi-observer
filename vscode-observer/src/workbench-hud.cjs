@@ -136,10 +136,18 @@ const HUD_CLIENT_SOURCE = `(function () {
   }
 
   function b64ToArrayBuffer(b64) {
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(b64).buffer;
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return bytes.buffer;
+  }
+
+  function releaseAudio() {
+    const ctx = audioCtx;
+    audioCtx = null;
+    decodedBuffers.clear();
+    if (ctx) ctx.close()?.catch(() => {});
   }
 
   async function playSoundKey(key, delayMs) {
@@ -152,6 +160,7 @@ const HUD_CLIENT_SOURCE = `(function () {
     if (!buffer) {
       try {
         buffer = await ctx.decodeAudioData(b64ToArrayBuffer(b64));
+        if (ctx !== audioCtx) return;
         decodedBuffers.set(b64, buffer);
       } catch { return; }
     }
@@ -176,7 +185,7 @@ const HUD_CLIENT_SOURCE = `(function () {
     const style = el('style');
     style.id = STYLE_ID;
     style.textContent = [
-      '#' + ROOT_ID + ' { position: fixed; right: 14px; bottom: 22px; z-index: 95; pointer-events: none; user-select: none; -webkit-user-select: none; font-family: var(--vscode-font-family, "Microsoft YaHei UI", "Segoe UI", sans-serif); transition: opacity 0.18s ease; }',
+      '#' + ROOT_ID + ' { position: fixed; right: 0px; bottom: 22px; z-index: 120; pointer-events: none; user-select: none; -webkit-user-select: none; font-family: var(--vscode-font-family, "Microsoft YaHei UI", "Segoe UI", sans-serif); transition: opacity 0.18s ease; }',
       '#' + ROOT_ID + '.menu-open { z-index: 2560; }',
       '#' + ROOT_ID + '.is-hidden { display: none !important; }',
       '#' + ROOT_ID + '.is-yielding { opacity: 0; pointer-events: none !important; }',
@@ -184,7 +193,7 @@ const HUD_CLIENT_SOURCE = `(function () {
       '#' + ROOT_ID + '.is-toast-dim { opacity: 0.22; }',
       '#' + ROOT_ID + '.is-toast-dim .jm-hit, #' + ROOT_ID + '.is-toast-dim .jm-bubble-ellipse, #' + ROOT_ID + '.is-toast-dim .jm-tab { pointer-events: none !important; }',
       '#' + ROOT_ID + ' .jm-stage { position: relative; width: 116px; height: 116px; pointer-events: none; }',
-      '#' + ROOT_ID + ' .jm-hit { position: absolute; inset: 0; pointer-events: auto; cursor: pointer; overflow: visible; }',
+      '#' + ROOT_ID + ' .jm-hit { position: absolute; inset: 0; pointer-events: auto; cursor: pointer; clip-path: inset(-48px 0px 0px -48px); }',
       '#' + ROOT_ID + '.is-collapsed .jm-hit, #' + ROOT_ID + '.is-collapsed .jm-bubble { display: none !important; }',
       '#' + ROOT_ID + ' .jm-press { width: 100%; height: 100%; transform-origin: 100% 100%; transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1); }',
       '#' + ROOT_ID + ' .jm-hit.is-pressed .jm-press { transform: scaleX(1.06) scaleY(0.87) !important; transition: transform 0.07s ease-out !important; }',
@@ -193,11 +202,11 @@ const HUD_CLIENT_SOURCE = `(function () {
       '#' + ROOT_ID + '.is-unfocused .jm-anim, #' + ROOT_ID + '.no-motion .jm-anim { animation: none !important; }',
       '#' + ROOT_ID + '[data-motion="poke"] .jm-anim { animation: jmPoke 0.38s ease-out !important; }',
       '#' + ROOT_ID + '[data-motion="combo"] .jm-anim { animation: jmCombo 0.55s ease-in-out 4 !important; }',
-      '@keyframes jmFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.4px) scaleY(1.018); } }',
-      '@keyframes jmPoke { 0% { transform: scale(1.04, 0.94) rotate(-2deg); } 45% { transform: scale(0.97, 1.04) rotate(2deg); } 100% { transform: scale(1, 1) rotate(0deg); } }',
-      '@keyframes jmCombo { 0%, 100% { transform: rotate(-1deg); } 50% { transform: translateY(-3px) rotate(1.5deg) scaleY(1.026); } }',
-      '#' + ROOT_ID + ' .jm-sprite { width: 100%; height: 100%; object-fit: contain; object-position: bottom right; display: block; pointer-events: none; -webkit-user-drag: none; }',
-      '#' + ROOT_ID + ' .jm-tab { display: none; position: absolute; right: 0; bottom: 8px; width: 30px; height: 30px; border-radius: 9px; pointer-events: auto; cursor: pointer; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: var(--vscode-button-foreground, #fff); background: var(--vscode-statusBarItem-prominentBackground, rgba(84, 65, 136, 0.88)); border: 1px solid var(--vscode-contrastBorder, rgba(169, 153, 203, 0.55)); box-shadow: 0 3px 10px rgba(0, 0, 0, 0.26); opacity: 0.82; transition: opacity 0.15s ease, transform 0.15s ease; }',
+      '@keyframes jmFloat { 0%, 100% { transform: scaleY(1); } 50% { transform: scaleY(1.022); } }',
+      '@keyframes jmPoke { 0% { transform: translate(4%, 0) scale(1.04, 0.94) rotate(-2deg); } 45% { transform: translate(0, 4%) scale(0.97, 1.04) rotate(2deg); } 100% { transform: translate(0, 0) scale(1, 1) rotate(0deg); } }',
+      '@keyframes jmCombo { 0%, 100% { transform: translate(2%, 0) rotate(-1deg); } 50% { transform: translate(0, 3%) rotate(1.5deg) scaleY(1.03); } }',
+      '#' + ROOT_ID + ' .jm-sprite { position: absolute; right: -1px; bottom: -1px; width: calc(100% + 1px); height: calc(100% + 1px); object-fit: contain; object-position: bottom right; display: block; pointer-events: none; -webkit-user-drag: none; }',
+      '#' + ROOT_ID + ' .jm-tab { display: none; position: absolute; right: 4px; bottom: 4px; width: 30px; height: 30px; border-radius: 9px; pointer-events: auto; cursor: pointer; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: var(--vscode-button-foreground, #fff); background: var(--vscode-statusBarItem-prominentBackground, rgba(84, 65, 136, 0.88)); border: 1px solid var(--vscode-contrastBorder, rgba(169, 153, 203, 0.55)); box-shadow: 0 3px 10px rgba(0, 0, 0, 0.26); opacity: 0.82; transition: opacity 0.15s ease, transform 0.15s ease; }',
       '#' + ROOT_ID + ' .jm-tab:hover { opacity: 1; transform: scale(1.06); }',
       '#' + ROOT_ID + '.is-collapsed .jm-tab { display: flex; }',
       '#' + ROOT_ID + ' .jm-bubble { position: absolute; right: 8px; bottom: 112px; width: 222px; height: 152px; pointer-events: none; transform-origin: 76% 96%; transform: scale(var(--jm-bscale, 1)); }',
@@ -221,16 +230,18 @@ const HUD_CLIENT_SOURCE = `(function () {
       '#' + ROOT_ID + ' .jm-item { display: flex; align-items: center; justify-content: space-between; width: 100%; text-align: left; background: transparent; color: inherit; border: 0; border-radius: 6px; padding: 6px 9px; font: inherit; font-size: 12.5px; cursor: pointer; box-sizing: border-box; }',
       '#' + ROOT_ID + ' .jm-item:hover, #' + ROOT_ID + ' .jm-item.is-open { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.35)); color: var(--vscode-menu-selectionForeground, inherit); }',
       '#' + ROOT_ID + ' .jm-arrow { opacity: 0.72; font-size: 11px; margin-left: 8px; }',
-      '#' + ROOT_ID + ' .jm-cascade { position: absolute; right: calc(100% + 6px); bottom: 0; display: flex; align-items: stretch; background: var(--vscode-menu-background, #1f2230); color: var(--vscode-menu-foreground, #f3f4f6); border: 1px solid var(--vscode-menu-border, rgba(169, 153, 203, 0.38)); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); overflow: hidden; z-index: 2570; }',
+      '#' + ROOT_ID + ' .jm-cascade { position: absolute; right: calc(100% + 6px); bottom: 0; height: min(268px, calc(100vh - 64px)); display: flex; align-items: stretch; background: var(--vscode-menu-background, #1f2230); color: var(--vscode-menu-foreground, #f3f4f6); border: 1px solid var(--vscode-menu-border, rgba(169, 153, 203, 0.38)); border-radius: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); z-index: 2570; }',
+      '#' + ROOT_ID + ' .jm-cascade::after { content: ""; position: absolute; top: 0; bottom: 0; right: -10px; width: 12px; }',
       '#' + ROOT_ID + ' .jm-cascade.is-hidden { display: none !important; }',
       '#' + ROOT_ID + ' .jm-cascade.is-stacked { right: 0; bottom: calc(100% + 6px); }',
-      '#' + ROOT_ID + ' .jm-providers { width: 126px; padding: 6px; border-right: 1px solid var(--vscode-menu-separatorBackground, rgba(148, 163, 184, 0.22)); display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
+      '#' + ROOT_ID + ' .jm-cascade.is-stacked::after { top: auto; left: 0; right: 0; bottom: -10px; width: auto; height: 12px; }',
+      '#' + ROOT_ID + ' .jm-providers { width: 126px; height: 100%; overflow-y: auto; flex-shrink: 0; padding: 6px; border-right: 1px solid var(--vscode-menu-separatorBackground, rgba(148, 163, 184, 0.22)); border-radius: 9px 0 0 9px; display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
       '#' + ROOT_ID + ' .jm-prov-btn { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; border-radius: 6px; padding: 6px 8px; background: transparent; color: inherit; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; text-align: left; }',
       '#' + ROOT_ID + ' .jm-prov-btn:hover, #' + ROOT_ID + ' .jm-prov-btn.is-active { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.35)); color: var(--vscode-menu-selectionForeground, inherit); }',
       '#' + ROOT_ID + ' .jm-prov-dot { width: 6px; height: 6px; border-radius: 50%; background: #a78bfa; margin-right: 6px; flex-shrink: 0; opacity: 0; }',
       '#' + ROOT_ID + ' .jm-prov-btn.is-current .jm-prov-dot { opacity: 1; }',
       '#' + ROOT_ID + ' .jm-prov-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
-      '#' + ROOT_ID + ' .jm-models { width: 214px; max-height: 268px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
+      '#' + ROOT_ID + ' .jm-models { width: 214px; height: 100%; overflow-y: auto; flex-shrink: 0; padding: 6px; border-radius: 0 9px 9px 0; display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; }',
       '#' + ROOT_ID + ' .jm-model-btn { display: flex; flex-direction: column; align-items: flex-start; width: 100%; border: 0; border-radius: 6px; padding: 5px 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; text-align: left; }',
       '#' + ROOT_ID + ' .jm-model-btn:hover, #' + ROOT_ID + ' .jm-model-btn.is-current { background: var(--vscode-menu-selectionBackground, rgba(109, 40, 217, 0.32)); color: var(--vscode-menu-selectionForeground, inherit); }',
       '#' + ROOT_ID + ' .jm-model-top { display: flex; align-items: center; width: 100%; gap: 5px; font-size: 12px; font-weight: 600; }',
@@ -246,18 +257,44 @@ const HUD_CLIENT_SOURCE = `(function () {
     document.body.appendChild(root);
     observer = new MutationObserver(records => {
       // The companion's own sprite, bubble and menu updates must never wake it up again.
-      if (domTimer || records.every(record => root.contains(record.target))) return;
+      if (records.every(record => root.contains(record.target))) return;
+      if (records.some(record => record.type === 'childList')) resizeTargetsDirty = true;
+      if (domTimer) return;
       domTimer = setTimeout(() => {
         domTimer = null;
+        if (resizeTargetsDirty) {
+          resizeTargetsDirty = false;
+          refreshResizeTargets();
+        }
         syncVisibility();
       }, 35);
     });
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(() => {
+        if (observing) syncDockPosition();
+      });
+    }
     wakeScan();
     syncVisibility();
   }
 
-  // Follow workbench changes (notifications, status bar) only while a character is on screen.
+  // Follow workbench changes (notifications, status bar, sidebars) only while a character is on screen.
   // Disconnected or hidden, the page stays idle apart from a slow search for the editor's anchor.
+  function refreshResizeTargets() {
+    if (!resizeObserver || !observing) return;
+    resizeObserver.disconnect();
+    for (const sel of [
+      '.monaco-workbench .part.editor',
+      '.monaco-workbench .part.panel',
+      '.monaco-workbench .part.auxiliarybar',
+      '.monaco-workbench .part.sidebar',
+      '.monaco-workbench .part.statusbar'
+    ]) {
+      const node = document.querySelector(sel);
+      if (node) resizeObserver.observe(node);
+    }
+  }
+
   function setObserving(on) {
     if (!observer || on === observing) return;
     observing = on;
@@ -268,8 +305,10 @@ const HUD_CLIENT_SOURCE = `(function () {
         attributes: true,
         attributeFilter: ['id', 'class', 'style']
       });
+      refreshResizeTargets();
     } else {
       observer.disconnect();
+      if (resizeObserver) resizeObserver.disconnect();
       clearTimeout(domTimer);
       domTimer = null;
     }
@@ -335,7 +374,11 @@ const HUD_CLIENT_SOURCE = `(function () {
 
   let domTimer = null;
   let observer = null;
+  let resizeObserver = null;
+  let resizeTargetsDirty = false;
   let observing = false;
+  let dockRightInset = 0;
+  let dockBottomInset = 22;
   let toastTimer = null;
   let scanTimer = null;
   let fastScanUntil = 0;
@@ -352,6 +395,9 @@ const HUD_CLIENT_SOURCE = `(function () {
     modelGroups: []
   };
   let activeProviderId = '';
+  let renderedGroupsSig = '';
+  let cascadeCloseTimer = null;
+  let provHoverTimer = null;
   const roleAssets = new Map();
   let dialogue = createDialogueEngine(null);
   let openedRoleGreeting = '';
@@ -452,7 +498,24 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
   }
 
+  function cancelCloseCascade() {
+    clearTimeout(cascadeCloseTimer);
+    cascadeCloseTimer = null;
+  }
+
+  function scheduleCloseCascade() {
+    cancelCloseCascade();
+    if (cascade.classList.contains('is-hidden')) return;
+    cascadeCloseTimer = setTimeout(() => {
+      cascadeCloseTimer = null;
+      closeCascade();
+    }, 220);
+  }
+
   function closeCascade() {
+    cancelCloseCascade();
+    clearTimeout(provHoverTimer);
+    provHoverTimer = null;
     cascade.classList.toggle('is-hidden', true);
     btnPick.classList.toggle('is-open', false);
   }
@@ -465,6 +528,7 @@ const HUD_CLIENT_SOURCE = `(function () {
 
   function renderCascadeModels(group) {
     modelsCol.replaceChildren();
+    modelsCol.scrollTop = 0;
     if (!group || !Array.isArray(group.models) || !group.models.length) {
       const empty = el('div', 'jm-model-sub', '暂无可用模型');
       empty.style.padding = '8px';
@@ -493,8 +557,14 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
   }
 
-  function renderCascade() {
+  function renderCascade(opts) {
+    const preserveScroll = Boolean(opts && opts.preserveScroll);
+    const prevModelsScroll = preserveScroll ? modelsCol.scrollTop : 0;
+    const prevProvScroll = preserveScroll ? providersCol.scrollTop : 0;
+    clearTimeout(provHoverTimer);
+    provHoverTimer = null;
     const groups = Array.isArray(state.modelGroups) ? state.modelGroups : [];
+    renderedGroupsSig = JSON.stringify(groups);
     providersCol.replaceChildren();
     modelsCol.replaceChildren();
     if (!groups.length) return false;
@@ -520,10 +590,28 @@ const HUD_CLIENT_SOURCE = `(function () {
       pbtn.type = 'button';
       pbtn.dataset.gid = g.id;
       pbtn.append(el('span', 'jm-prov-dot'), el('span', 'jm-prov-label', g.label), el('span', 'jm-arrow', '▸'));
-      pbtn.addEventListener('mouseenter', () => selectProvider(g.id));
+      pbtn.addEventListener('mouseenter', () => {
+        clearTimeout(provHoverTimer);
+        provHoverTimer = setTimeout(() => {
+          provHoverTimer = null;
+          if (activeProviderId !== g.id) selectProvider(g.id);
+        }, 75);
+      });
+      pbtn.addEventListener('mouseleave', () => {
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
+      });
+      pbtn.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
+        if (activeProviderId !== g.id) selectProvider(g.id);
+      });
       pbtn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
+        clearTimeout(provHoverTimer);
+        provHoverTimer = null;
         selectProvider(g.id);
       });
       providersCol.appendChild(pbtn);
@@ -534,6 +622,10 @@ const HUD_CLIENT_SOURCE = `(function () {
     followBtn.type = 'button';
     followBtn.append(el('span', 'jm-prov-dot'), el('span', 'jm-prov-label', '跟随默认'));
     followBtn.title = '沿用 VS Code 记住的模型';
+    followBtn.addEventListener('mouseenter', () => {
+      clearTimeout(provHoverTimer);
+      provHoverTimer = null;
+    });
     followBtn.addEventListener('click', e => {
       e.preventDefault();
       e.stopPropagation();
@@ -543,11 +635,16 @@ const HUD_CLIENT_SOURCE = `(function () {
     providersCol.appendChild(followBtn);
 
     selectProvider(activeProviderId);
-    cascade.classList.toggle('is-stacked', window.innerWidth < 720);
+    if (preserveScroll) {
+      modelsCol.scrollTop = prevModelsScroll;
+      providersCol.scrollTop = prevProvScroll;
+    }
+    cascade.classList.toggle('is-stacked', (window.innerWidth - dockRightInset) < 720);
     return true;
   }
 
   function openCascade() {
+    cancelCloseCascade();
     if (!renderCascade()) return false;
     cascade.classList.remove('is-hidden');
     btnPick.classList.add('is-open');
@@ -564,7 +661,8 @@ const HUD_CLIENT_SOURCE = `(function () {
     setMotion('', 0);
   }
 
-  function syncMenuDetails() {
+  function syncMenuDetails(opts) {
+    const groupsChanged = Boolean(opts && opts.groupsChanged);
     const modelStr = state.model && state.model.trim() ? state.model.trim() : '由 VS Code 决定';
     const active = Boolean(state.quotaAction);
     const quotaStr = state.quota && state.quota.trim()
@@ -583,21 +681,106 @@ const HUD_CLIENT_SOURCE = `(function () {
       quotaVal.textContent = quotaStr;
       quotaVal.title = quotaStr;
     }
-    if (!cascade.classList.contains('is-hidden')) {
-      renderCascade();
+    if (!cascade.classList.contains('is-hidden') && groupsChanged) {
+      renderCascade({ preserveScroll: true });
     }
   }
 
-  function syncStatusBarInset() {
-    const sb = document.querySelector('.monaco-workbench .part.statusbar');
-    let inset = 22;
-    if (sb) {
-      const r = sb.getBoundingClientRect();
-      inset = r.height > 2 ? Math.round(r.height) : 0;
-    } else {
-      inset = 0;
+  function visiblePart(selector) {
+    const node = document.querySelector(selector);
+    if (!node) return null;
+    const cs = window.getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return null;
+    const rect = node.getBoundingClientRect();
+    return rect.width > 2 && rect.height > 2 ? { node, rect, cs } : null;
+  }
+
+  // Dock flush (0px seam) into the bottom-right corner of the active editor/panel column:
+  // right against the left divider of any right-hand AI chat / auxiliary / side bar (or window right edge when closed),
+  // and bottom against the top divider of the status bar.
+  function syncDockPosition() {
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (vw <= 0 || vh <= 0) return;
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+
+    let rightEdge = vw;
+    let bottomEdge = vh;
+
+    const sb = visiblePart('.monaco-workbench .part.statusbar');
+    if (sb && sb.rect.top >= vh * 0.5) {
+      bottomEdge = Math.min(bottomEdge, sb.rect.top);
+    } else if (sb && sb.rect.top === 0 && sb.rect.height > 2 && sb.rect.height < 64 && vh > 100) {
+      bottomEdge = Math.min(bottomEdge, vh - sb.rect.height);
     }
-    if (root.style.bottom !== inset + 'px') root.style.bottom = inset + 'px';
+
+    const ed = visiblePart('.monaco-workbench .part.editor');
+    const panel = visiblePart('.monaco-workbench .part.panel');
+    const bottomPanelOpen = Boolean(
+      panel && (!ed || (panel.rect.top >= ed.rect.bottom - 8 && panel.rect.left <= ed.rect.left + 48))
+    );
+    const hostPane = bottomPanelOpen ? panel : ed;
+
+    if (hostPane && hostPane.rect.width > 80) {
+      const br = parseFloat(hostPane.cs.borderRightWidth) || 0;
+      const bb = parseFloat(hostPane.cs.borderBottomWidth) || 0;
+      rightEdge = Math.min(rightEdge, hostPane.rect.right - br);
+      bottomEdge = Math.min(bottomEdge, hostPane.rect.bottom - bb);
+
+      if (!bottomPanelOpen && ed && typeof ed.node.querySelectorAll === 'function') {
+        const groups = ed.node.querySelectorAll('.editor-group-container');
+        if (groups.length >= 2) {
+          let rightmost = null;
+          for (const g of groups) {
+            const gr = g.getBoundingClientRect();
+            if (gr.width > 80 && gr.height > 80 && (!rightmost || gr.right > rightmost.rect.right)) {
+              rightmost = { node: g, rect: gr };
+            }
+          }
+          if (
+            rightmost &&
+            rightmost.rect.left > ed.rect.left + 120 &&
+            Math.abs(rightmost.rect.right - ed.rect.right) < 8 &&
+            rightmost.node.querySelector('[id="workbench.editor.webviewEditor"]')
+          ) {
+            let splitWrap = rightmost.node;
+            for (let p = splitWrap.parentNode; p && p !== ed.node; p = p.parentNode) {
+              if (p.classList && p.classList.contains('split-view-view')) {
+                splitWrap = p;
+                break;
+              }
+            }
+            rightEdge = Math.min(rightEdge, splitWrap.getBoundingClientRect().left);
+          }
+        }
+      }
+    }
+
+    for (const sel of [
+      '.monaco-workbench .part.auxiliarybar',
+      '.monaco-workbench .part.sidebar',
+      '.monaco-workbench .part.activitybar'
+    ]) {
+      const bar = visiblePart(sel);
+      if (bar && bar.rect.left >= vw * 0.35 && bar.rect.bottom >= bottomEdge - 60) {
+        rightEdge = Math.min(rightEdge, bar.rect.left);
+      }
+    }
+
+    let nextRight = Math.max(0, Math.round((vw - rightEdge) * dpr) / dpr);
+    if (vw > 160) nextRight = Math.min(vw - 120, nextRight);
+    const nextBottom = Math.max(0, Math.round((vh - bottomEdge) * dpr) / dpr);
+
+    dockRightInset = nextRight;
+    dockBottomInset = nextBottom;
+
+    const rightCss = nextRight + 'px';
+    const bottomCss = nextBottom + 'px';
+    if (root.style.right !== rightCss) root.style.right = rightCss;
+    if (root.style.bottom !== bottomCss) root.style.bottom = bottomCss;
+    if (!cascade.classList.contains('is-hidden')) {
+      cascade.classList.toggle('is-stacked', (vw - dockRightInset) < 720);
+    }
   }
 
   function checkToastOverlap() {
@@ -618,16 +801,26 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const petLeft = vw - 14 - 116;
-    const petTop = vh - 22 - 116;
-    toastOverlaps = r.right > petLeft - 8 && r.bottom > petTop - 8;
+    const petRight = vw - dockRightInset;
+    const petLeft = petRight - 116;
+    const petBottom = vh - dockBottomInset;
+    const petTop = petBottom - 116;
+    toastOverlaps = r.right > petLeft - 8 && r.left < petRight + 8 && r.bottom > petTop - 8 && r.top < petBottom + 8;
+  }
+
+  function releaseAssets() {
+    roleAssets.clear();
+    rawSounds.clear();
+    sprite.removeAttribute('src');
+    openedRoleGreeting = '';
+    dialogue = createDialogueEngine(null);
   }
 
   function syncVisibility() {
     const yielding = shiftHeld || Date.now() < yieldUntil;
-    const logicalReady = connected && state.visible && Boolean(state.role) && roleAssets.has(state.role);
+    const logicalReady = connected && state.visible && !document.hidden && Boolean(state.role) && roleAssets.has(state.role);
     if (logicalReady) {
-      syncStatusBarInset();
+      syncDockPosition();
       checkToastOverlap();
     } else {
       toastOverlaps = false;
@@ -640,7 +833,7 @@ const HUD_CLIENT_SOURCE = `(function () {
     root.classList.toggle('is-unfocused', !document.hasFocus());
     const bubbleScale = String(soundPrefs.bubbleScale || 1);
     if (root.style.getPropertyValue('--jm-bscale') !== bubbleScale) root.style.setProperty('--jm-bscale', bubbleScale);
-    setObserving(connected && state.visible && Boolean(state.role));
+    setObserving(logicalReady);
     clearTimeout(toastTimer);
     // A fading notification does not always change an attribute; re-check while it overlaps.
     if (logicalReady && toastOverlaps) toastTimer = setTimeout(syncVisibility, 800);
@@ -648,6 +841,7 @@ const HUD_CLIENT_SOURCE = `(function () {
     if (!logicalReady || yielding) {
       closeMenu();
       resetInteraction();
+      if (!logicalReady && audioCtx) releaseAudio();
     } else if (!collapsed && openedRoleGreeting !== state.role) {
       openedRoleGreeting = state.role;
       const lines = dialogue.next('opening');
@@ -812,12 +1006,16 @@ const HUD_CLIENT_SOURCE = `(function () {
     closeMenu();
     sendEvent({ type: action, generation: state.generation });
   }
-  btnAsk.addEventListener('mouseenter', closeCascade);
-  btnHide.addEventListener('mouseenter', closeCascade);
+  menu.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); });
+  menu.addEventListener('pointerdown', e => { e.stopPropagation(); });
+  cascade.addEventListener('mouseenter', cancelCloseCascade);
+  btnAsk.addEventListener('mouseenter', scheduleCloseCascade);
+  btnHide.addEventListener('mouseenter', scheduleCloseCascade);
   btnAsk.addEventListener('click', () => chooseMenu('askSelection'));
   btnPick.addEventListener('mouseenter', () => {
+    cancelCloseCascade();
     if (Array.isArray(state.modelGroups) && state.modelGroups.length > 0) {
-      openCascade();
+      if (cascade.classList.contains('is-hidden')) openCascade();
     }
   });
   btnPick.addEventListener('click', e => {
@@ -841,6 +1039,14 @@ const HUD_CLIENT_SOURCE = `(function () {
     }
   }, true);
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+      shiftHeld = false;
+    } else if (!connected) wakeScan();
+    syncVisibility();
+  });
   window.addEventListener('focus', () => {
     if (!connected) wakeScan();
     syncVisibility();
@@ -855,14 +1061,12 @@ const HUD_CLIENT_SOURCE = `(function () {
     syncVisibility();
   });
   window.addEventListener('resize', () => {
-    if (!cascade.classList.contains('is-hidden')) {
-      cascade.classList.toggle('is-stacked', window.innerWidth < 720);
-    }
     syncVisibility();
   });
 
   function scheduleScan(delay) {
     clearTimeout(scanTimer);
+    if (document.hidden) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
       scanAnchorAndConnect();
@@ -878,7 +1082,7 @@ const HUD_CLIENT_SOURCE = `(function () {
   // The editor publishes "<extension>.jimi-dom-<port:4 hex><secret:12 hex>" as a status bar item id.
   // The separate Windows widget uses a different prefix, so the two can never be mistaken for each other.
   function scanAnchorAndConnect() {
-    if (connected || ws) return;
+    if (connected || ws || document.hidden) return;
     const idle = () => scheduleScan(Date.now() < fastScanUntil ? 800 : 5000);
     const bar = document.querySelector('.monaco-workbench .part.statusbar');
     const node = (bar || document).querySelector('[id*=".jimi-dom-"]');
@@ -929,9 +1133,12 @@ const HUD_CLIENT_SOURCE = `(function () {
           dialogue = createDialogueEngine(msg.catalog);
           updateSpriteSrc();
         }
-        syncVisibility();
+        // The first assets message precedes its state, including when waking a manually hidden HUD.
+        if (state.visible) syncVisibility();
       } else if (msg.type === 'state') {
         const prevRole = state.role;
+        const nextGroups = Array.isArray(msg.modelGroups) ? msg.modelGroups : state.modelGroups;
+        const groupsChanged = JSON.stringify(nextGroups || []) !== renderedGroupsSig;
         state = {
           generation: typeof msg.generation === 'number' ? msg.generation : state.generation,
           visible: Boolean(msg.visible),
@@ -939,7 +1146,7 @@ const HUD_CLIENT_SOURCE = `(function () {
           model: msg.model || '',
           quota: msg.quota || '',
           quotaAction: Boolean(msg.quotaAction),
-          modelGroups: Array.isArray(msg.modelGroups) ? msg.modelGroups : state.modelGroups
+          modelGroups: nextGroups
         };
         if (msg.prefs) soundPrefs = { ...soundPrefs, ...msg.prefs };
         if (prevRole !== state.role) {
@@ -950,11 +1157,13 @@ const HUD_CLIENT_SOURCE = `(function () {
           pose = 'idle';
           updateSpriteSrc();
         }
-        syncMenuDetails();
+        syncMenuDetails({ groupsChanged });
         syncVisibility();
+        if (!state.visible && msg.discardAssets) releaseAssets();
       } else if (msg.type === 'modelGroups' && Array.isArray(msg.groups)) {
+        const groupsChanged = JSON.stringify(msg.groups) !== renderedGroupsSig;
         state.modelGroups = msg.groups;
-        syncMenuDetails();
+        syncMenuDetails({ groupsChanged });
       }
     });
     const onDisconnect = () => {
@@ -962,6 +1171,7 @@ const HUD_CLIENT_SOURCE = `(function () {
       ws = null;
       if (!connected) { refused(); return; }
       connected = false;
+      releaseAssets();
       lastReportedVis = null;
       closeMenu();
       syncVisibility();
@@ -981,7 +1191,8 @@ function injectMarkup(html) {
   const cleaned = stripMarkup(html);
   const eol = cleaned.includes('\r\n') ? '\r\n' : '\n';
   const block = `\t${HUD_BEGIN}${eol}\t<script src="./${HUD_FILENAME}" defer></script>${eol}\t${HUD_END}${eol}`;
-  const idx = cleaned.lastIndexOf('</html>');
+  const bgIdx = cleaned.indexOf('<!-- vscode-background-start');
+  const idx = bgIdx !== -1 ? bgIdx : cleaned.lastIndexOf('</html>');
   if (idx === -1) return `${cleaned}${cleaned.endsWith('\n') ? '' : eol}${block}`;
   return `${cleaned.slice(0, idx)}${block}${cleaned.slice(idx)}`;
 }

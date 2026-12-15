@@ -19,6 +19,8 @@
 
 Claude 和 GPT 白龙娘贴在各自的前台窗口右下角。单击角色可以接话，1.5 秒内连点三次触发专属动作。右键、触控板双指点按或按住 Control 单击可查看该宿主的额度，按住 Option 单击或按鼠标中键可折叠、恢复。按住角色拖动可以换个位置，下次打开宿主时会回到这里。最小化宿主或切换到其他应用时挂件会隐藏。窗口定位读取公开的窗口位置和大小，安装和使用均无需授予屏幕录制、辅助功能或输入监控权限。
 
+右键 Claude 或 Codex 角色，在额度面板勾选「暴躁模式」。两个角色分别记住选择，默认关闭。模型还在运行时，连续把宿主窗口放在前台约 20 秒，角色就会用粗口赶你走。继续停留时约每 60 秒再说一句。切走窗口、折叠角色或结束本轮任务都会重新计时。
+
 音色、音量、静音和动效沿用 Antigravity 侧栏「基米小屋」里的共用偏好。Claude 挂件另外读取 `~/Library/Application Support/ClaudeObserver/widget_prefs.json`，格式与 Windows 设置窗口保存的相同，可设置大小（`size`）、静音（`soundEnabled`）、气泡停留秒数（`bubbleAutoHideSec`，0 表示停留两分钟）、轮次结束气泡（`turnEndBubbleEnabled`）、待确认提醒（`reviewAlertEnabled`）和个人语录（`customQuotes`）。个人语录会替换点按角色时的内置台词。任意一处关闭声音都会静音。
 
 Claude 和 Codex 从各自已有的本机用量记录读取数据。没有有效额度样本时面板显示缺少读数；挂件见过同一份额度耗尽并恢复才会复活。Gemini 侧栏保留角色点击、对白和手动表情预览，实际余额在 Antigravity 的 Settings → Models 中查看。

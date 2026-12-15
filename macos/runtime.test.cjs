@@ -32,7 +32,7 @@ function installed(role, files={}) {
 
 test('uninstall also clears the remembered fold, position and interrupted install stages',t=>{
   isolatedHome(t);
-  const claude=installed('claude',{'collapsed.json':'true','position.json':'{"x":0.4,"y":0.2}'});
+  const claude=installed('claude',{'collapsed.json':'true','rage.json':'true','position.json':'{"x":0.4,"y":0.2}'});
   fs.mkdirSync(path.join(claude,'.install-abc123'));
   fs.writeFileSync(path.join(claude,'.install-abc123','JimiWidget'),'partial');
   const codex=installed('codex',{'notes.txt':'not ours'});

@@ -43,7 +43,7 @@ test('Windows install stops before writing anything when Claude Desktop or PySid
   const s = sandbox(t);
   let result = s.run([], {FAKE_NO_PYSIDE:'1'});
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /"C:\\Py 3\\python\.exe" -m pip install PySide6/);
+  assert.match(result.stderr, /"C:\\Py 3\\python\.exe" -m pip install PySide6-Essentials/);
   fs.rmSync(s.env.CLAUDE_DESKTOP_DATA_DIR, {recursive:true});
   result = s.run();
   assert.notEqual(result.status, 0, 'a missing Claude Desktop must not be reported as connected');

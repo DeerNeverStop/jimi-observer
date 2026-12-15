@@ -99,3 +99,22 @@ class FeedbackTest(unittest.TestCase):
         self.local.update(pokeSound="combo_chime",soundVolume=.3)
         self.f.release()
         self.assertEqual(self.voices.play.call_args.args,(self.assets/"combo_chime.wav",.3,0))
+
+    def test_legacy_prefs_fallback_and_pruned_assets_recovery(self):
+        legacy = Path(self.temp.name) / "plugins" / "gemini-neko-cockpit" / "hud_prefs.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"soundSet": "nya", "volume": 0.5}), encoding="utf-8")
+        self.assertEqual(gemini_prefs_path(), legacy)
+
+        hub = Path(self.temp.name) / "JimiObserver"
+        active_sounds = hub / "releases" / "1.5.0-test" / "claude" / "assets" / "sounds"
+        active_sounds.mkdir(parents=True, exist_ok=True)
+        for wav in ("boing_press.wav", "nya_press.wav", "nya_release.wav"):
+            (active_sounds / wav).write_bytes((self.assets / wav).read_bytes())
+        (hub / "active.json").write_text(json.dumps({"release": "1.5.0-test"}), encoding="utf-8")
+
+        pruned_dir = Path(self.temp.name) / "pruned_sounds"
+        with patch.dict(os.environ, JIMI_OBSERVER_HOME=str(hub)):
+            fb = Feedback(pruned_dir, {}, shared=True, voices=self.voices, clock=lambda: self.seconds)
+            fb.press()
+            self.assertEqual(self.voices.play.call_args.args, (active_sounds / "nya_press.wav", 0.5))

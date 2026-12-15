@@ -212,11 +212,31 @@ function removeDerivedState() {
   return removed;
 }
 
-function stopRunningInstances() {
-  // Open Claude Desktop connections would otherwise restart the widget they see exit.
+function isClaudeDesktopRunning() {
+  if (process.platform !== 'win32') return false;
   try {
-    writeJsonAtomic(path.join(resolveObserverStateDir(), 'widget_stop.json'), { at: Date.now() });
-  } catch {}
+    const res = spawnSync('tasklist.exe', ['/FI', 'IMAGENAME eq Claude.exe', '/NH', '/FO', 'CSV'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true
+    });
+    return Boolean(res.stdout && /"Claude\.exe"/i.test(res.stdout));
+  } catch {
+    return false;
+  }
+}
+
+function stopRunningInstances({ writeStopMarker = true } = {}) {
+  // Open Claude Desktop connections would otherwise restart the widget they see exit.
+  if (writeStopMarker) {
+    try {
+      writeJsonAtomic(path.join(resolveObserverStateDir(), 'widget_stop.json'), { at: Date.now() });
+    } catch {}
+  } else {
+    try {
+      fs.rmSync(path.join(resolveObserverStateDir(), 'widget_stop.json'), { force: true });
+    } catch {}
+  }
 
   // 1. Gracefully ask HTTP server to shut down if running
   if (fs.existsSync(SERVER_INFO_PATH)) {
@@ -237,7 +257,7 @@ function stopRunningInstances() {
     }
   }
 
-  // Limit process cleanup to this installed widget. Other copies may serve a different profile.
+  // Limit process cleanup to this installed widget (including older pruned releases in the same hub).
   if (process.platform === 'win32') {
     const scripts = [WIDGET_SCRIPT_PATH];
     try {
@@ -246,15 +266,26 @@ function stopRunningInstances() {
         scripts.push(path.join(runtime.projectRoot, 'widget', 'claude_widget.py'));
       }
     } catch {}
+    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const jimiHome = path.resolve(process.env.JIMI_OBSERVER_HOME || path.join(localApp, 'JimiObserver'));
+    const releasesRoot = path.join(jimiHome, 'releases');
     const ps = [
       "$paths = ConvertFrom-Json $env:CLAUDE_OBSERVER_STOP_PATHS",
-      "$alternatives = ($paths | ForEach-Object { [regex]::Escape($_) }) -join '|'",
-      "$pattern = '(?:^|\\s)\"?(?:' + $alternatives + ')\"?(?=\\s|$)'",
-      "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match $pattern } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+      "$relRoot = [regex]::Escape($env:CLAUDE_OBSERVER_STOP_RELEASES)",
+      "$relWidget = $relRoot + '[\\\\/][^\"\\\\/\\r\\n]+[\\\\/]claude[\\\\/]widget[\\\\/]claude_widget\\.py'",
+      "$relServer = $relRoot + '[\\\\/][^\"\\\\/\\r\\n]+[\\\\/]claude[\\\\/]server[\\\\/]http_server\\.cjs'",
+      "$alternatives = (($paths | ForEach-Object { [regex]::Escape($_) }) + @($relWidget)) -join '|'",
+      "$widgetPattern = '(?:^|\\s)\"?(?:' + $alternatives + ')\"?(?=\\s|$)'",
+      "$serverPattern = '(?:^|\\s)\"?' + $relServer + '\"?(?=\\s|$)'",
+      "Get-CimInstance Win32_Process | Where-Object { ($_.Name -match '^pythonw?\\.exe$' -and $_.CommandLine -match $widgetPattern) -or ($_.Name -match '^node\\.exe$' -and $_.CommandLine -match $serverPattern) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     ].join('; ');
     spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], {
       timeout: 5000, windowsHide: true,
-      env: { ...process.env, CLAUDE_OBSERVER_STOP_PATHS: JSON.stringify([...new Set(scripts)]) }
+      env: {
+        ...process.env,
+        CLAUDE_OBSERVER_STOP_PATHS: JSON.stringify([...new Set(scripts)]),
+        CLAUDE_OBSERVER_STOP_RELEASES: releasesRoot
+      }
     });
   }
 }
@@ -565,6 +596,10 @@ async function main() {
 
   const mcpPaths = withMcp ? installMcpConfigs() : [];
   const skillPath = installSkill();
+  const manageLiveWidget = process.env.CLAUDE_OBSERVER_NO_WIDGET !== '1';
+  if (args.has('--launch') || (manageLiveWidget && withMcp)) {
+    stopRunningInstances({ writeStopMarker: false });
+  }
   writeRuntimeRecord(pyInfo);
 
   console.log('[claude-observer] 安装完成（已配置为随 Claude Desktop 自动启停模式）：');
@@ -573,8 +608,7 @@ async function main() {
   console.log('  - Claude Code Skill:', skillPath || '已有同名的其他 Skill，未覆盖');
   console.log('  - 独立开机自启项:', keepAutostart ? `保留原有快捷方式 ${oldLnk}` : '已关闭（随 Claude Desktop 启动自动拉起，退出自动回收）');
 
-  if (args.has('--launch')) {
-    stopRunningInstances();
+  if (args.has('--launch') || (manageLiveWidget && withMcp && isClaudeDesktopRunning())) {
     const child = spawn(pyInfo.pythonw, [WIDGET_SCRIPT_PATH], {
       cwd: PROJECT_ROOT,
       detached: true,

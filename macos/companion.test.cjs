@@ -5,14 +5,93 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const test=require('node:test');
-const {interact,claudePreferences,savedPlace}=require('./companion.cjs');
+const {interact,claudePreferences,savedPlace,createObservationLoop}=require('./companion.cjs');
 const {panelText}=require('../hub/mac-panel.cjs');
+test('Mac observations subscribe only while visible and coalesce changes across interrupted reads',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const pending=[], painted=[], callbacks=[];
+  let closed=0;
+  const observe=createObservationLoop(()=>new Promise(resolve=>pending.push(resolve)),v=>painted.push(v.id),
+    hint=>{callbacks.push(hint);return ()=>{closed++;};});
+  t.after(()=>observe(false));
+  observe(true);observe(true);
+  assert.equal(callbacks.length,1);
+  assert.equal(pending.length,1);
+  for(let i=0;i<200;i++) callbacks[0]();
+  observe(false);observe(true);
+  assert.equal(pending.length,1);
+  pending.shift()({id:'stale'});
+  await Promise.resolve();
+  assert.deepEqual(painted,[]);
+  assert.equal(pending.length,1);
+  pending.shift()({id:'fresh'});
+  await Promise.resolve();
+  for(let i=0;i<50;i++) callbacks[1]();
+  t.mock.timers.tick(400);
+  assert.equal(pending.length,1);
+  pending.shift()({id:'batch'});
+  await Promise.resolve();
+  assert.deepEqual(painted,['fresh','batch']);
+  callbacks[1]();observe(false);
+  assert.equal(closed,2);
+  t.mock.timers.tick(60000);
+  assert.equal(pending.length,0);
+});
+
+test('Mac observations fall back to the timer when filesystem subscriptions are unavailable',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const seen=[];
+  const observe=createObservationLoop(()=>({state:'working'}),s=>seen.push(s.state),()=>{throw Error('no watcher');});
+  t.after(()=>observe(false));
+  observe(true);
+  await Promise.resolve();
+  t.mock.timers.tick(1510);
+  await Promise.resolve();
+  assert.deepEqual(seen,['working','working']);
+  observe(false);
+  t.mock.timers.tick(5000);
+  assert.equal(seen.length,2);
+});
+
 function tempDir(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'jimi-mac-companion-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   return dir;
 }
 for (const role of ['claude','codex']) {
+  test(role+' rage waits for the same visible running turn and stops on interruption',()=>{
+    let now=0;
+    const messages=[];
+    const dialogue=require('../'+role+'-observer/widget/dialogue.js').createDialogue(()=>now);
+    const ui=interact(role,dialogue,m=>messages.push(m),()=>now);
+    let state={state:'working',sessionId:'chat',turnId:'first'};
+    const check=(time,enabled=true)=>{now=time;ui.update(state,enabled);};
+    const lines=()=>messages.filter(m=>m.type==='say' && m.rage);
+    check(0,false);check(40000,false);check(50000);check(69999);
+    assert.equal(lines().length,0);
+    check(70000);check(129999);
+    assert.equal(lines().length,1);
+    assert.ok(dialogue.pool('rage').some(([line])=>line===lines()[0].text));
+    check(130000);
+    assert.equal(lines().length,2);
+    ui.hide();
+    assert.equal(messages.at(-1).type,'dismissRage');
+    check(250000);check(269999);
+    state.turnId='second';check(270000);check(289999);
+    state.review=true;check(290000);
+    state.review=false;check(295000);check(314999);
+    check(315000,false);
+    assert.equal(lines().length,2);
+    for (const interrupted of [{turnId:null},{state:'idle'},{quotaRemainingPercent:0}]) {
+      const prior=state;
+      state={...state,...interrupted};
+      check(now+20000);check(now+60000);
+      state=prior;
+    }
+    assert.equal(lines().length,2);
+    check(now+1000);check(now+20000);
+    assert.equal(lines().length,3);
+  });
   test(role+' keeps the exhausted, revived and low poses while accepting clicks',()=>{
     let now=0;
     const messages=[];

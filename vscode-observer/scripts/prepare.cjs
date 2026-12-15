@@ -25,8 +25,12 @@ if (fs.existsSync(macSwift)) {
 }
 copy(path.join(project, 'gemini-observer', 'LICENSE'), path.join(extension, 'LICENSES', 'antigravity-observer-MIT.txt'));
 
+// Build-only resize. Keep the source artwork untouched and enough pixels for a
+// 116 DIP widget at 2x. The installed extension has no native Node dependency.
+let sharp;
+try { sharp = require('sharp'); } catch { /* Also allow an offline checkout. */ }
 const poses = {codex: ['idle', 'shy', 'playful'], claude: ['idle', 'shy', 'tsundere'], gemini: ['idle', 'xd', 'grin']};
-for (const [role, frames] of Object.entries(poses)) {
+async function prepareRole(role, frames) {
   const folder = role === 'gemini' ? 'hud' : 'widget';
   const source = path.join(project, role + '-observer');
   const target = path.join(extension, 'characters', role);
@@ -34,7 +38,14 @@ for (const [role, frames] of Object.entries(poses)) {
   const from = path.join(source, 'assets', 'frames');
   const to = path.join(target, 'frames');
   fs.mkdirSync(to, {recursive: true});
-  if (role === 'gemini') {
+  if (sharp) {
+    const {compactPng} = require('../../scripts/compact-png.cjs');
+    for (const pose of frames) {
+      const sourceFile = path.join(from, pose + (role === 'gemini' ? '.webp' : '.png'));
+      const bytes = await compactPng(sharp, fs.readFileSync(sourceFile), 256);
+      fs.writeFileSync(path.join(to, pose + '.png'), bytes);
+    }
+  } else if (role === 'gemini') {
     // WPF and Web HUD both use PNG. Convert original WebP frames losslessly when Pillow is available.
     try {
       execFileSync(process.env.PYTHON || 'python', [path.join(__dirname, 'png-frames.py'), from, to, ...frames], {stdio: 'inherit'});
@@ -45,3 +56,7 @@ for (const [role, frames] of Object.entries(poses)) {
     for (const pose of frames) copy(path.join(from, pose + '.png'), path.join(to, pose + '.png'));
   }
 }
+Promise.all(Object.entries(poses).map(([role, frames]) => prepareRole(role, frames))).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -87,11 +87,13 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
 
   function pushState() {
     if (!bridge || !bridge.isConnected()) return;
-    pushRoleAssets(role);
+    if (visible && !disposed) pushRoleAssets(role);
+    else sentRoles.clear();
     bridge.send({
       type: 'state',
       generation,
       visible: visible && !!role && !disposed,
+      discardAssets: !visible,
       role: role || '',
       model,
       quota,
@@ -113,10 +115,8 @@ function createDomFloating(vscode, context, {onPresentation, onAction, onSelectM
       let event;
       try { event = JSON.parse(raw); } catch { return; }
       if (!event || typeof event !== 'object') return;
-      if (event.type === 'hello') {
-        pushState();
-        present();
-      } else if (event.type === 'visibility' && event.generation === generation && typeof event.visible === 'boolean') {
+      // onConnect has already sent the initial state, including for older HUDs that send hello.
+      if (event.type === 'visibility' && event.generation === generation && typeof event.visible === 'boolean') {
         hudVisible = event.visible;
         present();
       } else if (visible && role && event.generation === generation) {
@@ -581,7 +581,7 @@ function createFloating(vscode, context, options = {}) {
 }
 
 function createWindowsFloating(vscode, context, options) {
-  const {onPresentation, onAction, launch = launchHost, idleMs = 120000,
+  const {onPresentation, onAction, launch = launchHost, idleMs = 45000,
     supported = process.platform === 'win32' && vscode.env.uiKind === vscode.UIKind.Desktop} = options;
   // Separate same-process editor windows without changing their titles or reading their contents.
   // 32 hex digits: never the 16 that the in-window page script reads as a port and secret.

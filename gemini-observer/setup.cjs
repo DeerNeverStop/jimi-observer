@@ -9,7 +9,7 @@ const {poseNames, soundNames, takeLock} = require('./server.cjs');
 
 const pluginId = 'jimi-observer-sidecar';
 const receipt = '.jimi-observer-files.json';
-const files = ['plugin.json','mcp_config.json','server.cjs','app/view.html','app/view.css','app/view.js',
+const files = ['plugin.json','mcp_config.json','server.cjs','protocol.cjs','app/view.html','app/view.css','app/view.js',
   'hud/dialogue.js','assets/logo.png','LICENSE','NOTICES.md','README.md','docs/companion.png',
   ...['assets/frames','assets/skins/heterochromia'].flatMap(dir => poseNames.map(key => dir+'/'+key+'.webp')),
   ...soundNames.map(key => 'assets/sounds/'+key+'.wav')];
@@ -48,7 +48,8 @@ function listFiles(dir, prefix = '') {
     entry.isDirectory() ? listFiles(path.join(dir,entry.name),prefix+entry.name+'/') : [prefix+entry.name]);
 }
 function installBytes(file) {
-  const content = fs.readFileSync(path.join(__dirname,file));
+  const source = file === 'protocol.cjs' ? '../codex-observer/server/protocol.cjs' : file;
+  const content = fs.readFileSync(path.join(__dirname,source));
   if (file !== 'mcp_config.json' || process.platform !== 'darwin') return content;
   const manifest = JSON.parse(content);
   manifest.mcpServers.companion.command = require('../macos/runtime.cjs').stableNodePath();

@@ -8,7 +8,7 @@ const {execFileSync} = require('node:child_process');
 
 const component = 'jimi-macos-runtime';
 const managed = ['JimiWidget', 'companion.cjs'];
-const remembered = ['collapsed.json', 'position.json']; // Written by companion.cjs beside itself.
+const remembered = ['collapsed.json', 'position.json', 'rage.json']; // Written by companion.cjs beside itself.
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function runtimeDir(role) {
   if (!['codex', 'claude', 'panel'].includes(role)) throw new Error('未知的挂件');

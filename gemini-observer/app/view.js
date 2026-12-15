@@ -7,23 +7,73 @@ const pictures = new Map(), audioBuffers = new Map(), requests = new Map();
 const prefs = {...art.defaults};
 let frame = 0, seq = 0, poseTimeout, lineTimeout, audio, interaction = 0, pressEnd = 0;
 let held = null, saving = Promise.resolve(), revision = 0;
-const bytes = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
+let painted = '', offscreen = false, paused = document.hidden, destroyed = false;
+function bytes(str) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(str);
+  const raw = atob(str), result = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) result[i] = raw.charCodeAt(i);
+  return result;
+}
 const openEvent = {idle:'opening', eat:'statusWorking', wait:'review', xd:'statusPoke',
   grin:'playful', dizzy:'quotaLow', dead:'quotaEmpty', revived:'quotaRevived'};
 
+function discardFrame(key) {
+  const bitmap = pictures.get(key);
+  pictures.delete(key);
+  bitmap?.then(image => image.close(), () => {});
+}
+
 async function redraw() {
   const code = ++frame;
+  if (paused || destroyed) return;
   const pose = pet.dataset.pose, skin = prefs.skin;
   const key = skin + '/' + pose;
-  if (!pictures.has(key)) {
-    const blob = new Blob([bytes(art.skins[skin][pose])], {type:'image/webp'});
-    pictures.set(key, createImageBitmap(blob));
+  if (painted === key) return;
+  let bitmap = pictures.get(key);
+  try {
+    if (!bitmap) {
+      const blob = new Blob([bytes(art.skins[skin][pose])], {type:'image/webp'});
+      bitmap = createImageBitmap(blob);
+    } else pictures.delete(key);
+    pictures.set(key, bitmap);
+    // The canvas keeps the pixels it has drawn. Avoid retaining all 16 decoded frames.
+    if (pictures.size > 4) discardFrame(pictures.keys().next().value);
+    const image = await bitmap;
+    if (code !== frame || paused || destroyed) return;
+    painter.clearRect(0,0,canvas.width,canvas.height);
+    painter.drawImage(image,0,0,canvas.width,canvas.height);
+    painted = key;
+  } catch {
+    if (pictures.get(key) === bitmap) pictures.delete(key);
+    if (code === frame) show('图片暂时没加载好，点我重试。');
   }
-  const image = await pictures.get(key);
-  if (code !== frame) return;
-  painter.clearRect(0,0,canvas.width,canvas.height);
-  painter.drawImage(image,0,0,canvas.width,canvas.height);
 }
+
+function updateVisibility() {
+  const next = destroyed || document.hidden || offscreen;
+  document.documentElement.classList.toggle('paused', next);
+  if (paused === next && !destroyed) return;
+  paused = next;
+  if (!paused) { void redraw(); return; }
+  cancel();
+  ++frame;
+  ++interaction;
+  for (const key of pictures.keys()) discardFrame(key);
+  audioBuffers.clear();
+  if (audio) {
+    void audio.close().catch(() => {});
+    audio = null;
+  }
+}
+document.addEventListener('visibilitychange', updateVisibility);
+// Hosts can keep a hidden side pane mounted with display:none.
+const observer = window.IntersectionObserver && new IntersectionObserver(([entry]) => {
+  offscreen = !entry.isIntersecting;
+  updateVisibility();
+});
+observer?.observe(document.querySelector('main'));
+updateVisibility();
+
 function setPose(pose, duration = 0) {
   clearTimeout(poseTimeout);
   pet.dataset.pose = pose;
@@ -49,14 +99,14 @@ function buffer(key) {
   return audioBuffers.get(key);
 }
 function startAudio() {
-  if (!prefs.soundEnabled || !window.AudioContext) return;
+  if (paused || !prefs.soundEnabled || !window.AudioContext) return;
   if (!audio) audio = new AudioContext();
   if (audio.state !== 'running') void audio.resume().catch(() => {});
 }
 function note(key, generation, timing) {
   if (!audio || !prefs.soundEnabled) return;
   void buffer(key).then(decoded => {
-    if (generation !== interaction || !prefs.soundEnabled || audio.state !== 'running') return;
+    if (generation !== interaction || paused || !prefs.soundEnabled || audio?.state !== 'running') return;
     const src = audio.createBufferSource(), gain = audio.createGain();
     src.buffer = decoded;
     gain.gain.value = prefs.volume;
@@ -123,12 +173,21 @@ bubble.addEventListener('click', () => show(dialogue.takeReply() || nextLine('po
 function toggle(id, other) {
   const button = el(id), section = el(id+'Panel');
   section.hidden = !section.hidden;
+  if (!section.hidden) cancel();
   button.setAttribute('aria-expanded',String(!section.hidden));
   el(other+'Panel').hidden = true;
   el(other).setAttribute('aria-expanded','false');
 }
 el('quota').onclick = () => toggle('quota','settings');
 el('settings').onclick = () => toggle('settings','quota');
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  for (const name of ['quota','settings']) if (!el(name+'Panel').hidden) {
+    el(name).click();
+    el(name).focus();
+    break;
+  }
+});
 pet.addEventListener('contextmenu',e => { e.preventDefault(); el('quota').click(); });
 el('preview').addEventListener('change', e => {
   const pose = e.target.value;
@@ -150,11 +209,17 @@ function request(method, params) {
     send({id,method,params});
   });
 }
+function renderScale(key, value) {
+  el(key+'Value').textContent = Math.round(value*100) + '%';
+  if (key === 'bubbleScale') document.documentElement.style.setProperty('--bubble-scale',String(value));
+}
+for (const key of ['volume','bubbleScale']) el(key).addEventListener('input',e=>renderScale(key,Number(e.target.value)));
 function renderPrefs() {
   for (const key of ['skin','soundSet','motionMode','volume','bubbleScale']) el(key).value = prefs[key];
   el('soundEnabled').checked = prefs.soundEnabled;
   document.documentElement.classList.toggle('full-motion',prefs.motionMode === 'full');
-  document.documentElement.style.setProperty('--bubble-scale',String(prefs.bubbleScale));
+  for (const key of ['volume','bubbleScale']) renderScale(key,prefs[key]);
+  el('volume').disabled = el('soundSet').disabled = !prefs.soundEnabled;
   void redraw();
 }
 function adopt(result) {
@@ -171,7 +236,15 @@ window.addEventListener('message', e => {
   if (e.source !== window.parent || !m || m.jsonrpc !== '2.0') return;
   if (m.method === 'ui/notifications/tool-result') return adopt(m.params);
   if (m.method === 'ui/notifications/host-context-changed') return theme(m.params);
-  if (m.method === 'ui/resource-teardown') { send({id:m.id,result:{}}); return; }
+  if (m.method === 'ui/resource-teardown') {
+    destroyed = true;
+    observer?.disconnect();
+    updateVisibility();
+    clearTimeout(lineTimeout);
+    clearTimeout(poseTimeout);
+    send({id:m.id,result:{}});
+    return;
+  }
   const p = requests.get(m.id);
   if (!p) return;
   clearTimeout(p.timer);
@@ -183,6 +256,7 @@ for (const key of ['skin','soundSet','soundEnabled','volume','motionMode','bubbl
     const target = e.target;
     const value = target.type === 'checkbox' ? target.checked : target.type === 'range' ? Number(target.value) : target.value;
     prefs[key] = value;
+    if (key === 'soundSet') audioBuffers.clear();
     const current = ++revision;
     renderPrefs();
     if (window.parent === window) return;
@@ -198,7 +272,7 @@ for (const key of ['skin','soundSet','soundEnabled','volume','motionMode','bubbl
 renderPrefs();
 show(nextLine('opening'));
 if (window.parent !== window) {
-  void request('ui/initialize',{appInfo:{name:'jimi-observer-sidecar',version:'1.0.0'},
+  void request('ui/initialize',{appInfo:{name:'jimi-observer-sidecar',version:art.version},
     appCapabilities:{},protocolVersion:'2026-01-26'}).then(result => {
     theme(result.hostContext);
     send({method:'ui/notifications/initialized',params:{}});

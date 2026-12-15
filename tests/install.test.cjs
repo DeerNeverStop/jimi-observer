@@ -23,7 +23,7 @@ function sandbox(t) {
   const env = {...process.env,JIMI_OBSERVER_HOME:temp, CODEX_HOME:path.join(temp,'codex'),
     CLAUDE_CONFIG_DIR:path.join(temp,'conversations'),CLAUDE_DESKTOP_DATA_DIR:path.join(temp,'desktop'),
     CLAUDE_OBSERVER_DATA_DIR:path.join(temp,'state'),ANTIGRAVITY_APP_DATA_DIR:path.join(temp,'ag'),ANTIGRAVITY_CONFIG_DIR:path.join(temp,'gem')};
-  const control = op => execFileSync(process.execPath,['-e','require("./setup.cjs").' + op + '()'],{cwd:path.join(__dirname,'..'),env,windowsHide:true,encoding:'utf8'});
+  const control = op => execFileSync(process.execPath,['-e','require("./setup.cjs").' + op + '()'],{cwd:path.join(__dirname,'..'),env,windowsHide:true,encoding:'utf8',stdio:'pipe'});
   t?.after(() => {
     if (fs.existsSync(path.join(temp,'overview.cjs'))) control('removeCore');
     if (path.dirname(path.resolve(temp)) === path.resolve(os.tmpdir())) fs.rmSync(temp,{recursive:true,force:true});
@@ -36,7 +36,9 @@ test('an upgrade keeps the current and previous releases and prunes older ones b
   control('installCore');
   const releases = path.join(temp,'releases');
   const current = JSON.parse(fs.readFileSync(path.join(temp,'active.json'),'utf8')).release;
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(releases,current,'.files.json'),'utf8')),Object.keys(require('../setup.cjs').files));
+  const expected = Object.keys(require('../setup.cjs').files);
+  if (fs.existsSync(path.join(releases,current,'JimiPanel.exe'))) expected.push('JimiPanel.exe','JimiPanel.exe.sha256');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(releases,current,'.files.json'),'utf8')),expected);
   const fake = name => {
     const dir = path.join(releases,name);
     fs.mkdirSync(path.join(dir,'claude','server'),{recursive:true});
@@ -48,13 +50,15 @@ test('an upgrade keeps the current and previous releases and prunes older ones b
   fs.writeFileSync(path.join(older,'.files.json'),JSON.stringify(['retired.bin','../escape.txt']));
   fs.writeFileSync(path.join(releases,'escape.txt'),'outside');
   fs.writeFileSync(path.join(custom,'my-notes.txt'),'user file');
+  fs.writeFileSync(path.join(custom,'JimiPanel.exe'),'unmanaged file');
   // Simulate that 1.4.0 was active, and that its panel can no longer be stopped.
   fs.writeFileSync(path.join(temp,'active.json'),JSON.stringify({product:'jimi-observer',version:'1.4.0',release:'1.4.0-bbbbbbbbbbbbbbbb'}));
   control('installCore');
   assert.equal(JSON.parse(fs.readFileSync(path.join(temp,'active.json'),'utf8')).previous,'1.4.0-bbbbbbbbbbbbbbbb');
   assert.equal(fs.existsSync(older),false);
   assert.equal(fs.readFileSync(path.join(previous,'overview.cjs'),'utf8'),'old');
-  assert.deepEqual(fs.readdirSync(custom),['my-notes.txt']);
+  assert.deepEqual(fs.readdirSync(custom).sort(),['JimiPanel.exe','my-notes.txt']);
+  assert.equal(fs.readFileSync(path.join(custom,'JimiPanel.exe'),'utf8'),'unmanaged file');
   assert.equal(fs.readFileSync(path.join(releases,'escape.txt'),'utf8'),'outside');
   control('installCore');
   assert.ok(fs.existsSync(previous),'a repeated install keeps the release running hosts may still use');
@@ -102,6 +106,33 @@ test('a library held by an open widget is reported and cleaned by the next remov
   await new Promise(resolve => holder.once('exit',resolve));
   assert.doesNotMatch(control('removeCore'),/正被占用/);
   assert.equal(fs.existsSync(cache),false);
+});
+
+test('Windows panel can fall back after a damaged copy, repair its own files and preserve unowned files', {skip:process.platform !== 'win32'}, t => {
+  const {temp,control} = sandbox(t);
+  control('installCore');
+  const {release} = JSON.parse(fs.readFileSync(path.join(temp,'active.json'),'utf8'));
+  const folder = path.join(temp,'releases',release);
+  const exe = path.join(folder,'JimiPanel.exe'), hash = exe + '.sha256';
+  if (!fs.existsSync(exe)) return t.skip('local .NET compiler unavailable');
+  const expected = () => require('node:crypto').createHash('sha256').update(fs.readFileSync(exe)).digest('hex');
+  assert.equal(fs.readFileSync(hash,'utf8'),expected());
+  fs.writeFileSync(exe,'interrupted write');
+  control('checkCore'); // The PowerShell fallback must load the same source.
+  control('installCore');
+  assert.equal(fs.readFileSync(hash,'utf8'),expected());
+  assert.ok(fs.statSync(exe).size > 1024);
+  fs.unlinkSync(hash);
+  control('installCore');
+  assert.equal(fs.readFileSync(hash,'utf8'),expected());
+  const manifest = path.join(folder,'.files.json');
+  const entries = JSON.parse(fs.readFileSync(manifest,'utf8'));
+  fs.writeFileSync(manifest,JSON.stringify(entries.filter(file => !file.startsWith('JimiPanel.'))));
+  fs.writeFileSync(exe,'not ours');
+  assert.throws(() => control('installCore'), /路径已被占用/);
+  assert.equal(fs.readFileSync(exe,'utf8'),'not ours');
+  control('removeCore');
+  assert.equal(fs.readFileSync(exe,'utf8'),'not ours');
 });
 
 test('user installation repairs an interrupted copy and uninstall preserves personal files', async () => {

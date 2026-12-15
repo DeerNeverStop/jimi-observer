@@ -18,20 +18,20 @@ REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}i
 HEADERS = ("角色", "触发场景", "首句或提示", "接话", "事件键", "顺序")
 HOSTS = {
     "Gemini 猫娘": ("gemini-observer/hud/dialogue.js",
-                  "opening quotaLow quotaEmpty quotaRevived poke playful review statusWaiting statusWorking statusPoke statusPlayful statusIdle"),
+                  "opening quotaLow quotaEmpty quotaRevived poke playful rage review statusWaiting statusWorking statusPoke statusPlayful statusIdle"),
     "Claude 大小姐": ("claude-observer/widget/dialogue.js",
-                    "opening quotaLow quotaEmpty quotaRevived poke playful comboTitle comboFooter quotaHint cacheHint quoteTitle quoteHint "
+                    "opening quotaLow quotaEmpty quotaRevived poke playful rage comboTitle comboFooter quotaHint cacheHint quoteTitle quoteHint "
                     "reviewTitle reviewFooter turnTitle turnNoData handoffFooter quotaTitle cacheTitle "
                     "statusWaiting statusWorking statusTired statusIdle dashboardWorking dashboardIdle"),
     "Codex 白龙娘": ("codex-observer/widget/dialogue.js",
                    "opening quotaLow quotaEmpty quotaRevived idle working focus done interrupted unknown "
-                   "poke playful panelDone panelInterrupted panelFocus panelWorking panelIdle "
+                   "poke playful rage panelDone panelInterrupted panelFocus panelWorking panelIdle "
                    "dashboardUnavailable dashboardConnecting"),
 }
 INTERACTIVE = {
-    "Gemini 猫娘": {"opening", "quotaLow", "quotaEmpty", "quotaRevived", "poke", "playful"},
-    "Claude 大小姐": {"opening", "quotaLow", "quotaEmpty", "quotaRevived", "poke", "playful"},
-    "Codex 白龙娘": set("opening quotaLow quotaEmpty quotaRevived idle working focus done interrupted unknown poke playful".split()),
+    "Gemini 猫娘": {"opening", "quotaLow", "quotaEmpty", "quotaRevived", "poke", "playful", "rage"},
+    "Claude 大小姐": {"opening", "quotaLow", "quotaEmpty", "quotaRevived", "poke", "playful", "rage"},
+    "Codex 白龙娘": set("opening quotaLow quotaEmpty quotaRevived idle working focus done interrupted unknown poke playful rage".split()),
 }
 # Values the hosts fill in. Any other {name} would be shown literally in the bubble.
 PLACEHOLDERS = {

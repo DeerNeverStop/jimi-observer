@@ -204,10 +204,10 @@ test('a window that stays in the background releases its widget host and relaunc
   const first = f.hosts[0];
   handshake(f, first);
   f.focus(false);
-  t.mock.timers.tick(60000);
+  t.mock.timers.tick(20000);
   f.focus(true);
   f.focus(false);
-  t.mock.timers.tick(119000);
+  t.mock.timers.tick(44000);
   assert.equal(first.stdin.writableEnded, false, 'short trips to another window keep the host');
   t.mock.timers.tick(2000);
   assert.equal(first.stdin.writableEnded, true);

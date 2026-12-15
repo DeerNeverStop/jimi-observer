@@ -10,6 +10,15 @@ const {createTelemetry} = require('../server/telemetry.cjs');
 const {createWidgetSampler} = require('../server/widget.cjs');
 const dialogue = require('../widget/dialogue.js').createDialogue();
 
+test('WPF rage opt-in, foreground dwell, cooldown and completion priority', {skip: process.platform !== 'win32'}, () => {
+  const ps = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const result = spawnSync(ps, ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(__dirname, 'rage.ps1')], {encoding:'utf8', timeout:20000, windowsHide:true});
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /rage scenarios passed/);
+});
+
 test('widget greetings and quota groups share the first caption with the dashboard', () => {
   for (const event of ['opening', 'quotaLow', 'quotaEmpty', 'quotaRevived']) {
     const pool = dialogue.pool(event);

@@ -8,6 +8,8 @@
 | 角色原案及形象 | **ZipZipPipe** 的《AI娘化》。作者公开允许取用，要求标注作者、不可商用。原帖提到的 CC BY-NC-SA 4.0 针对其中基于上善原作的 DeepSeek 形象。本发行包包含的是 GPT 白龙娘、Claude 大小姐与 Gemini 猫娘。[作者原帖](https://www.pixiv.net/artworks/148186519) · [作者的龙娘设定图](https://www.bilibili.com/opus/1238613841710940181) |
 | 挂件立绘与衍生图像 | Gemini 的两套基础五帧皮肤与图标来自 Antigravity Observer；新增额度差分、Claude 和 GPT 白龙娘的挂件表情按角色形象改绘，部分使用 AI 工具。预览图、角色标识、VS Code 头像和三枚字形由这些图像派生，沿用原案署名与非商用条件。商业分发这些形象需要另获相应权利人许可。[Gemini 上游资源](https://github.com/yunjuanyunshu114-byte/antigravity-observer/tree/f5059e9589a39c5c04eee1f2f033476aaa110ad3/assets) · [GPT 原设资料索引](https://github.com/shuaizenge/ai-girls/blob/main/characters/gpt/README.md) |
 
+Windows 轻量包会对部分 PNG 做颜色量化和重新编码，保留挂件表情的原始尺寸与透明度，并缩小 Claude 的应用图标。VS Code 扩展使用适合编辑器挂件大小的表情副本。源图及其署名和使用范围保持不变。
+
 保留下游署名与改编说明时，请一并附上相应许可。软件 MIT 条款适用于代码、对白及上表明确标注的内容。对于角色图像，本项目转述原作者公开的使用条件，并未取得商业许可。
 
 ## 技术参考与宿主

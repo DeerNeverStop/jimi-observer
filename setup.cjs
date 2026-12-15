@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {spawnSync} = require('node:child_process');
 const {hosts, home} = require('./hub/providers.cjs');
-const version = '1.5.0';
+const version = '1.6.0';
 const mac = process.platform === 'darwin';
 const root = __dirname;
 const launcher = path.join(home,'overview.cjs');
@@ -28,7 +28,9 @@ const claudeRuntime = [
 const files = {
   'LICENSE':'LICENSE', 'NOTICES.md':'NOTICES.md', 'LICENSES/antigravity-observer-MIT.txt':'LICENSES/antigravity-observer-MIT.txt',
   ...Object.fromEntries(['overview.cjs','providers.cjs','mac-panel.cjs','panel.xaml','panel.ps1','PanelHost.cs'].map(name => [name,'hub/' + name])),
+  ...Object.fromEntries(hosts.map(name => ['icons/' + name + '.png','vscode-observer/widget/' + name + '.png'])),
   'engines/codex.cjs':'codex-observer/server/telemetry.cjs',
+  'claude/server/protocol.cjs':'codex-observer/server/protocol.cjs',
   ...Object.fromEntries(claudeRuntime.map(file => ['claude/' + file,'claude-observer/' + file]))
 };
 function source(name) {return fs.readFileSync(path.join(root,name));}
@@ -74,7 +76,7 @@ function removeRelease(base, left) {
   const names = new Set([...Object.keys(files), ...legacyFiles, ...(Array.isArray(listed) ? listed.filter(safeName) : [])]);
   if (/^1\.[01]\./.test(path.basename(base))) for (const sound of ['boing','nya','duck']) names.add('claude/assets/sounds/' + sound + '.wav');
   const pending = left.length;
-  for (const file of names) discard(path.join(base,file),left);
+  for (const file of names) discard(path.join(base,file),left,file === 'JimiPanel.exe' ? 12 : 1);
   const cache = path.join(base,'claude','widget','__pycache__');
   if (fs.existsSync(cache)) for (const entry of fs.readdirSync(cache)) {
     if (/^(?:claude_widget|dialogue_client|win32_tracker|feedback|speech_bubble)\.cpython-\d+\.pyc$/.test(entry)) discard(path.join(cache,entry),left);
@@ -88,6 +90,43 @@ function removeRelease(base, left) {
   for (const subdir of [...dirs].sort((a,b) => b.length-a.length)) removeEmpty(path.join(base,subdir));
   removeEmpty(base);
 }
+// Compile the small WPF entry point locally. The PowerShell fallback runs the same source.
+const panelFiles = ['JimiPanel.exe','JimiPanel.exe.sha256'];
+function buildPanel(dir, previousFiles, reserveNames) {
+  const target = path.join(dir,'JimiPanel.exe');
+  const checksum = target + '.sha256';
+  const exists = fs.existsSync(target);
+  if ((exists && !previousFiles.includes('JimiPanel.exe')) ||
+      (fs.existsSync(checksum) && !previousFiles.includes('JimiPanel.exe.sha256'))) {
+    throw new Error('面板程序路径已被占用，已保留原文件。');
+  }
+  const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  // Each source change has its own release directory. Already verified builds can be reused while open.
+  if (exists && fs.existsSync(checksum) && hash(target) === fs.readFileSync(checksum,'utf8')) return true;
+  const framework = path.join(process.env.SystemRoot || 'C:\\Windows','Microsoft.NET');
+  const folder = ['Framework64','Framework'].map(name => path.join(framework,name,'v4.0.30319'))
+    .find(base => fs.existsSync(path.join(base,'csc.exe')));
+  if (!folder) return false;
+  const temp = target + '.' + crypto.randomBytes(8).toString('hex') + '.tmp.exe';
+  try {
+    const result = spawnSync(path.join(folder,'csc.exe'), [
+      '/nologo','/target:exe','/optimize+','/codepage:65001','/out:' + temp,
+      '/r:System.Web.Extensions.dll','/r:System.Xaml.dll',
+      ...['WindowsBase','PresentationCore','PresentationFramework'].map(name => '/r:' + path.join(folder,'WPF',name + '.dll')),
+      path.join(dir,'PanelHost.cs')
+    ], {windowsHide:true,timeout:20000,encoding:'utf8'});
+    if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stdout || result.stderr);
+    const digest = hash(temp);
+    // If setup is interrupted between the two renames, a retry can still identify and repair our own files.
+    reserveNames();
+    fs.renameSync(temp,target);
+    atomic(checksum,digest);
+    return true;
+  } catch (e) {
+    console.warn('本机未能预编译面板，将使用 PowerShell 加载。' + e.message.slice(-500));
+    return false;
+  } finally { fs.rmSync(temp,{force:true}); }
+}
 function installCore() {
   const old = registered();
   if (mac) require('./macos/runtime.cjs').installRuntime('panel');
@@ -97,7 +136,14 @@ function installCore() {
     const dest = path.join(dir,file), bytes = source(src);
     if (!fs.existsSync(dest) || !fs.readFileSync(dest).equals(bytes)) atomic(dest,bytes);
   }
-  const listed = JSON.stringify(Object.keys(files)), receiptFile = path.join(dir,releaseReceipt);
+  const names = Object.keys(files), receiptFile = path.join(dir,releaseReceipt);
+  if (process.platform === 'win32') {
+    let previous = [];
+    try { previous = JSON.parse(fs.readFileSync(receiptFile,'utf8')); } catch {}
+    buildPanel(dir, Array.isArray(previous) ? previous : [], () => atomic(receiptFile, JSON.stringify([...names, ...panelFiles])));
+    for (const file of panelFiles) if (fs.existsSync(path.join(dir,file))) names.push(file);
+  }
+  const listed = JSON.stringify(names);
   if (!fs.existsSync(receiptFile) || fs.readFileSync(receiptFile,'utf8') !== listed) atomic(receiptFile,listed);
   if (!fs.existsSync(key)) fs.writeFileSync(key,crypto.randomBytes(24).toString('hex'),{mode:0o600,flag:'wx'});
   if (!/^[a-f0-9]{48}$/.test(fs.readFileSync(key,'utf8').trim())) throw new Error('instance.key 格式异常。');

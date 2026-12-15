@@ -11,6 +11,17 @@ const {home, hosts, createProviders} = require('./providers.cjs');
 const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
 const panelArgs = ['-NoLogo','-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',path.join(__dirname,'panel.ps1')];
 const logFile = path.join(home,'panel.log');
+const nativePanel = path.join(__dirname,'JimiPanel.exe');
+function verifiedPanel() {
+  if (process.platform !== 'win32') return false;
+  try {
+    const expected = fs.readFileSync(nativePanel + '.sha256', 'utf8');
+    return expected === require('node:crypto').createHash('sha256').update(fs.readFileSync(nativePanel)).digest('hex');
+  } catch { return false; }
+}
+const useNative = verifiedPanel();
+const panelCommand = useNative ? nativePanel : ps;
+const panelOptions = useNative ? [] : panelArgs;
 
 // Runtime failures of the detached panel are kept in a small log; stdio stays piped so no console window appears.
 function note(text) {
@@ -48,11 +59,22 @@ function control(command) {
 }
 async function serve() {
   const data = createProviders(), pending = new Map();
-  let panel = null, index = 0, active = null, closed = false;
+  let panel = null, index = 0, active = null, closed = false, idle;
+  // While the WPF process starts, let the first layout use any snapshots that are already ready.
+  // PowerShell, AppKit and a running view can accept show requests immediately.
+  let starting = useNative ? [] : null;
+  function show(request) {
+    if (closed) return;
+    const {id, host, thread, info} = request;
+    send({kind:'show', id, host, thread, info});
+    if (info) request.initial = request.info = null;
+  }
   function send(message) {if (panel?.stdin.writable) panel.stdin.write(JSON.stringify(message) + '\n');}
   function stop() {
     if (closed) return;
     closed = true;
+    active = null;
+    clearTimeout(idle);
     clearTimeout(startup);
     for (const socket of pending.values()) socket.end('{"ok":false}');
     pending.clear();
@@ -64,7 +86,7 @@ async function serve() {
   function openPanel() {
     if (panel) return;
     const mac = process.platform === 'darwin';
-    panel = spawn(mac ? process.execPath : ps,mac ? [path.join(__dirname,'mac-panel.cjs')] : panelArgs,
+    panel = spawn(mac ? process.execPath : panelCommand,mac ? [path.join(__dirname,'mac-panel.cjs')] : panelOptions,
       {stdio:['pipe','pipe','pipe'],windowsHide:true});
     panel.stdin.on('error',() => {});
     capture(panel.stderr);
@@ -74,13 +96,21 @@ async function serve() {
     lines.on('line',async line => {
       let msg;
       try {msg = JSON.parse(line.replace(/^\uFEFF/,''));} catch {return;}
-      if (msg.op === 'shown' || msg.op === 'notShown') {
+      if (msg.op === 'ready' && starting) {
+        for (const request of starting) show(request);
+        starting = null;
+      } else if (msg.op === 'shown' || msg.op === 'notShown') {
         pending.get(msg.id)?.end(JSON.stringify(msg.op === 'shown' ? {ok:true,pid:panel.pid} : {ok:false}));
         pending.delete(msg.id);
+      } else if (msg.op === 'hidden' && msg.id === active?.id) {
+        active = null;
+        // No polling while hidden. A new open cancels the one-shot shutdown.
+        idle = setTimeout(stop,15000);
       } else if (msg.op === 'read' && active && msg.id === active.id) {
         const request = active;
         try {
-          const info = await data.snapshot(request.host,request.thread);
+          const info = await (msg.seq === 0 && request.initial || data.snapshot(request.host,request.thread));
+          request.initial = null;
           if (request === active) send({kind:'data',id:request.id,seq:msg.seq,info});
         } catch {
           if (request === active) send({kind:'failed',id:request.id,seq:msg.seq});
@@ -103,13 +133,21 @@ async function serve() {
       if (msg.op === 'stop') {socket.end('{"ok":true}'); stop(); return;}
       if (msg.op !== 'open' || !valid(msg.host,msg.thread) || closed) return socket.end('{"ok":false}');
       clearTimeout(startup);
+      clearTimeout(idle);
       openPanel();
       const id = ++index;
       pending.set(id,socket);
       const deadline = setTimeout(() => {if (pending.has(id)) stop();},9500);
       socket.once('close',() => {clearTimeout(deadline); pending.delete(id);});
       active = {id,host:msg.host,thread:hostThread(msg.host,msg.thread)};
-      send({kind:'show',...active});
+      if (starting) {
+        const request = active;
+        starting.push(request);
+        request.initial = data.snapshot(request.host, request.thread);
+        request.initial.then(info => {
+          if (starting) request.info = info;
+        }, () => {}); // The first read reports any failure, unless superseded.
+      } else show(active);
     });
   });
   const startup = setTimeout(stop,20000);
@@ -126,7 +164,7 @@ async function open(host,thread) {
     const child = spawn(process.execPath,[__filename,'--serve'],{detached:true,stdio:'ignore',windowsHide:true});
     await new Promise((resolve,reject) => child.once('spawn',resolve).once('error',reject));
     child.unref();
-    for (let i=0; i<50 && !result; i++) {await delay(100); result = await control(message);}
+    for (let i=0; i<53 && !result; i++) {await delay(Math.min(100,15 * (i+1))); result = await control(message);}
   }
   if (!result?.ok) {
     note('原生观察面板未能打开（' + host + '）。');
@@ -154,7 +192,7 @@ async function main([action,host = 'codex',flag,thread,...extra]) {
       console.log(JSON.stringify({ok:true,native:'AppKit',roles:3,singleHost:true}));
       return;
     }
-    const check = spawnSync(ps,[...panelArgs,'-Check'],{windowsHide:true,encoding:'utf8',timeout:20000});
+    const check = spawnSync(panelCommand,[...panelOptions,'-Check'],{windowsHide:true,encoding:'utf8',timeout:20000});
     if (check.error || check.status !== 0) throw new Error('原生面板自检失败。' + (check.stderr || check.error?.message || ''));
     console.log(check.stdout.trim());
     return;

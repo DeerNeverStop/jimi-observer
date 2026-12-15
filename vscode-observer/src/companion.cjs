@@ -85,4 +85,4 @@ function createCompanion(vscode, context, {command = 'jimi.menu', role = null, m
   return companion;
 }
 
-module.exports = {createCompanion};
+module.exports = {createCompanion, characters};

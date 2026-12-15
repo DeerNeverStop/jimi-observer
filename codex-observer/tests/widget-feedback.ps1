@@ -29,11 +29,18 @@ function Prefs($values) {
 try {
     $OverviewScript='fixture'
     $petDir=$fixture.FullName
-    $soundPrefsFile=Join-Path $petDir 'hud_prefs.json'
+    $sidecarPrefsFile=Join-Path $petDir 'hud_prefs.json'
+    $legacyPrefsFile=Join-Path $petDir 'legacy-prefs.json'
+    $soundPrefsFile=$sidecarPrefsFile
+    $fx.Stamp=$null
     $OverviewScript=''
     Read-FeedbackPreferences
     if (!(Test-FullMotion)) { throw 'Missing shared settings should enable full motion' }
+    [IO.File]::WriteAllText($legacyPrefsFile,'{"volume":0.25,"soundSet":"duck"}')
+    Read-FeedbackPreferences
+    if ($fx.Volume -ne .25 -or $fx.Set -ne 'duck') { throw 'Legacy preferences did not load' }
     Prefs @{motionMode='system'}
+    if ($fx.Volume -ne .78 -or $fx.Set -ne 'boing') { throw 'Sidecar preferences did not take priority' }
     if ((Test-FullMotion) -ne [Windows.SystemParameters]::ClientAreaAnimation) { throw 'Explicit system preference was ignored' }
     $OverviewScript='fixture'
     $ui.LastVisible=$true; $ui.Opened=$true

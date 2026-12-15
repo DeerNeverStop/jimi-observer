@@ -72,6 +72,21 @@ def motion_enabled() -> bool:
     return bool(enabled.value)
 
 
+def working_motion_sample(cycle: float, size: float) -> tuple[float, float]:
+    """0.68s Q-elastic working bounce matching Codex SpriteMotion and Gemini gnNekoEat."""
+    u = cycle % 1.0
+    y1 = 0.98 - 1.0 / size
+    y2 = 1.02 + 2.0 / size
+    if u < 0.35:
+        t = EASE_IN_OUT.valueForProgress(u / 0.35)
+        return 1.0 + 0.02 * t, 1.0 + (y1 - 1.0) * t
+    if u < 0.70:
+        t = EASE_IN_OUT.valueForProgress((u - 0.35) / 0.35)
+        return 1.02 - 0.03 * t, y1 + (y2 - y1) * t
+    t = EASE_IN_OUT.valueForProgress((u - 0.70) / 0.30)
+    return 0.99 + 0.01 * t, y2 + (1.0 - y2) * t
+
+
 class PokeMotion:
     """A bottom-anchored press around an independently animated portrait."""
     def __init__(self) -> None:
@@ -117,6 +132,12 @@ def integrated_suite() -> Optional[Path]:
     if releases.name.lower() == "releases" and (releases.parent / "overview.cjs").is_file():
         return releases.parent
     return None
+
+
+def rage_mode_file() -> Path:
+    local = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    root = os.environ.get("JIMI_OBSERVER_HOME") or integrated_suite() or Path(local) / "JimiObserver"
+    return Path(root) / "preferences" / "claude-rage.enabled"
 
 
 def get_state_dir() -> Path:
@@ -457,8 +478,10 @@ class LocalServerBridge:
             return False
 
         deadline = time.time() + 8.0
+        pause = 0.025
         while time.time() < deadline:
-            time.sleep(0.18)
+            time.sleep(pause)
+            pause = min(0.18, pause * 1.6)
             info = self._read_server_info()
             if info and int(info.get("ownerPid") or 0) in (0, os.getpid()) and \
                     self._probe_health(int(info["port"]), str(info["token"])):
@@ -831,6 +854,13 @@ class SettingsDialog(QtWidgets.QDialog):
         self.chk_turn_end.setChecked(bool(prefs.get("turnEndBubbleEnabled", True)))
         form.addRow("", self.chk_turn_end)
 
+        self.chk_rage = None
+        if not shared:
+            self.chk_rage = QtWidgets.QCheckBox("暴躁模式（工作时用粗口催你离开）")
+            self._rage_at_open = rage_mode_file().is_file()
+            self.chk_rage.setChecked(self._rage_at_open)
+            form.addRow("", self.chk_rage)
+
         self.spn_hide = QtWidgets.QSpinBox()
         self.spn_hide.setRange(0, 30)
         self.spn_hide.setSuffix(" 秒（0=不自动收起）")
@@ -854,6 +884,17 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("", btns)
 
     def _on_save(self) -> None:
+        if self.chk_rage is not None and self.chk_rage.isChecked() != self._rage_at_open:
+            marker = rage_mode_file()
+            try:
+                if self.chk_rage.isChecked():
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.touch(exist_ok=True)
+                else:
+                    marker.unlink(missing_ok=True)
+            except OSError as err:
+                QtWidgets.QMessageBox.warning(self, "无法保存暴躁模式", str(err))
+                return
         quotes = [ln.strip() for ln in self.txt_quotes.toPlainText().splitlines() if ln.strip()]
         patch = {
             "size": int(self.sld_size.value()),
@@ -1403,10 +1444,28 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.lbl_ho_title.setText("已复制到剪贴板 ✓")
 
 
+class PortraitFrames(dict):
+    """Decode only poses that are actually painted, without populating Qt's global pixmap cache."""
+
+    def __missing__(self, pose):
+        if pose not in FRAMES:
+            raise KeyError(pose)
+        fp = FRAMES_DIR / f"{pose}.png"
+        image = QtGui.QImage(str(fp))
+        if image.isNull() and pose != "idle":
+            return self["idle"]
+        pixmap = QtGui.QPixmap.fromImage(image)
+        if len(self) >= 4:
+            del self[next(iter(self))]
+        self[pose] = pixmap
+        return pixmap
+
+
 class ClaudeMascotWidget(QtWidgets.QWidget):
     """Frameless 0px bottom-right-tucked chibi Claude-chan fused natively to Claude Desktop."""
 
     status_fetched = QtCore.Signal(object)
+    handoff_fetched = QtCore.Signal(str, object)
     win_event_ping = QtCore.Signal()
 
     def __init__(self, bridge: LocalServerBridge) -> None:
@@ -1438,7 +1497,10 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             "customQuotes": self._default_quotes,
         }
         self.status: Optional[dict[str, Any]] = None
-        self._frames: dict[str, QtGui.QPixmap] = {}
+        self._frames = PortraitFrames()
+        self._poll_suspended = False
+        self._check_completion_at = 0.0
+        self._handoff_pending = False
         self._override_expr: str = ""
         self._override_until: float = 0.0
         self._last_claude_hwnd: int = 0
@@ -1464,6 +1526,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
 
         # 60FPS spring squish & particles
         self._phase: float = 0.0
+        self._work_phase: float = 0.0
         self._last_anim_tick = time.monotonic()
         self._scale_x: float = 1.0
         self._scale_y: float = 1.0
@@ -1474,6 +1537,10 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         # Interaction state
         self._ambient_scene = ""
         self._opening_pending = True
+        self._rage_marker = rage_mode_file()
+        self._rage_turn = None
+        self._rage_due = 0.0
+        self._rage_observed = 0.0
         self._opening_until = 0.0
         self._last_quota_band: Optional[str] = None
         self._pending_quota_scene = ""
@@ -1510,12 +1577,12 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.dashboard: Optional[DashboardWindow] = None
 
         self.status_fetched.connect(self._on_status_received)
+        self.handoff_fetched.connect(self._finish_handoff)
         self.win_event_ping.connect(self._on_win_event_ping, QtCore.Qt.ConnectionType.QueuedConnection)
 
         res = self.bridge.get_json("/api/prefs")
         if res and res.get("ok") and isinstance(res.get("prefs"), dict):
             self.prefs.update(res["prefs"])
-        self._reload_sprites()
         self._resize_for_prefs()
 
         # Real-time Win32 event hooks for 0.03ms synchronous drag & hybrid layer bonding!
@@ -1534,8 +1601,9 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._poll_timer.start(3500)
 
         self.tracker.install_event_hooks(self._on_raw_win_event)
-        self._trigger_async_poll()
         self._tick_window_follow()
+        if not self._poll_suspended:
+            self._trigger_async_poll()
 
     def _has_active_kinetic(self) -> bool:
         return bool(
@@ -1547,14 +1615,27 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             or abs(self._vel_y) > 0.001
         )
 
+    def _is_working_motion(self) -> bool:
+        return bool(
+            self._motion
+            and not self._collapsed
+            and not self._poke_motion.phase
+            and self._effective_expr() == "think"
+            and self.tracker.last_layer_mode != "sandwiched-covered"
+            and getattr(self.tracker, "fully_covered", False) is not True
+        )
+
     def _wake_animation(self) -> None:
         self._last_paint_state = ()
-        if not self.isVisible() or self._collapsed:
+        if not self.isVisible() or self._collapsed or self.tracker.fully_covered is True:
             return
         self._last_anim_tick = time.monotonic()
+        working = self._is_working_motion()
         target = 16 if (self._motion and self._has_active_kinetic()) else (
-            50 if (self._motion and (self._host_is_foreground or self._hovered)
-                   and self.tracker.last_layer_mode != "sandwiched-covered") else 1000
+            33 if working else (
+                50 if (self._motion and (self._host_is_foreground or self._hovered)
+                       and self.tracker.last_layer_mode != "sandwiched-covered") else 1000
+            )
         )
         if not self._anim_timer.isActive() or self._anim_timer.interval() != target:
             self._anim_timer.start(target)
@@ -1568,8 +1649,24 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.update()
 
     def _sync_poll_interval(self) -> None:
-        if not self._poll_timer.isActive():
+        if self._poll_stop or not (self._poll_timer.isActive() or self._poll_suspended):
             return
+        hidden = not self.isVisible() or self._collapsed or self.tracker.fully_covered is True
+        if hidden and self.feedback.shared:
+            # Check the shared sound preference while suspended without polling conversation data.
+            now = time.monotonic()
+            if self._poll_suspended and now < self._check_completion_at:
+                return
+            self._check_completion_at = now + 5.
+            if not self.feedback.gemini().get("completionSound"):
+                self._poll_timer.stop()
+                self._poll_suspended = True
+                return
+        if self._poll_suspended:
+            self._poll_suspended = False
+            self._last_version = 0
+            self._poll_timer.start(3500)
+            self._trigger_async_poll()
         busy = bool(
             self._was_thinking
             or (self.status or {}).get("isThinking")
@@ -1577,12 +1674,12 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             or self.detail_card.isVisible()
             or (self.dashboard and self.dashboard.isVisible())
         )
-        if not self.isVisible():
+        if hidden:
             target = 12000
         elif busy:
-            target = 1500
+            target = 950 if self._host_is_foreground else 1500
         elif self._host_is_foreground and self.tracker.last_layer_mode != "sandwiched-covered":
-            target = 3500
+            target = 2500
         else:
             target = 8000
         if self._poll_timer.interval() != target:
@@ -1609,27 +1706,6 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         else:
             self._wake_animation()
         super().leaveEvent(event)
-
-    def _load_pixmap_safe(self, fp: Path) -> QtGui.QPixmap:
-        pm = QtGui.QPixmap(str(fp))
-        if not pm.isNull():
-            return pm
-        try:
-            from PIL import Image
-            im = Image.open(fp).convert("RGBA")
-            raw = im.tobytes("raw", "RGBA")
-            qimg = QtGui.QImage(raw, im.width, im.height, im.width * 4, QtGui.QImage.Format.Format_RGBA8888)
-            return QtGui.QPixmap.fromImage(qimg.copy())
-        except Exception:
-            return QtGui.QPixmap()
-
-    def _reload_sprites(self) -> None:
-        self._frames = {}
-        for key in FRAMES:
-            fp = FRAMES_DIR / f"{key}.png"
-            if not fp.exists():
-                fp = FRAMES_DIR / "idle.png"
-            self._frames[key] = self._load_pixmap_safe(fp)
 
     def _resize_for_prefs(self) -> None:
         if self._collapsed:
@@ -1821,6 +1897,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
 
     def _hide_all_bound_ui(self) -> None:
         """Hide the bound windows and stop animation when the Claude host is unavailable."""
+        self._reset_rage()
         if self.isVisible():
             self._cancel_poke()
             self.feedback.suspend()
@@ -1832,6 +1909,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._anim_timer.stop()
         if self.isVisible():
             self.hide()
+            self._frames.clear()
         if self.bubble.isVisible():
             self.bubble.hide()
         if self.detail_card.isVisible():
@@ -1916,6 +1994,8 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._write_diag(None, 1.0)
                 return
 
+            if win.hwnd != self._last_claude_hwnd:
+                self._reset_rage()
             self._last_claude_hwnd = win.hwnd
             self._last_claude_pid = win.pid
             self._host_is_foreground = bool(getattr(win, "is_foreground", True))
@@ -1934,12 +2014,14 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
 
             self.tracker.sync_bonded_layer(wid, win.hwnd, win.pid, phys_x, phys_y, phys_w, phys_h, own_hwnds)
             concealed = getattr(self.tracker, "fully_covered", False) is True
+            if not self._watching_host():
+                self._reset_rage()
             desired_opacity = 0.0 if concealed else (1.0 if self._collapsed else float(self.prefs.get("opacity", 1.0)))
             if abs(self.windowOpacity() - desired_opacity) > 0.005:
                 self.setWindowOpacity(desired_opacity)
             if concealed and self.bubble.isVisible():
                 self.bubble.hide()
-            if self._collapsed:
+            if self._collapsed or concealed:
                 if self._anim_timer.isActive():
                     self._anim_timer.stop()
             elif not self._anim_timer.isActive():
@@ -1969,6 +2051,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
                 self._scale_x = self._scale_y = 1.
                 self._vel_x = self._vel_y = 0.
                 self._phase = 0.
+                self._work_phase = 0.
             self.bubble.configure(settings.get("bubbleScale", 1), self._motion)
             self._check_prefs_at = now + 1.0
         dt = now - self._last_anim_tick
@@ -1978,8 +2061,10 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             if self._poke_motion.phase:
                 self._poke_motion.sample(now)
             kinetic = self._has_active_kinetic()
+            working_bob = self._is_working_motion()
             idle_bob = (
-                not self._collapsed
+                not working_bob
+                and not self._collapsed
                 and (self._host_is_foreground or self._hovered)
                 and self.tracker.last_layer_mode != "sandwiched-covered"
             )
@@ -1995,14 +2080,20 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             else:
                 self._scale_x = self._scale_y = 1.
                 self._vel_x = self._vel_y = 0.
-            if idle_bob:
+            if working_bob:
+                self._work_phase = (self._work_phase + min(dt, .1) / .68) % 1.0
+                self._phase = 0.
+            elif idle_bob:
+                self._work_phase = 0.
                 self._phase = (self._phase + min(dt, .1) * (2 * math.pi / 4.4)) % (2 * math.pi)
             else:
+                self._work_phase = 0.
                 self._phase = 0.
         else:
             kinetic = False
+            working_bob = False
             idle_bob = False
-        target_ms = 16 if kinetic else (50 if idle_bob else 1000)
+        target_ms = 16 if kinetic else (33 if working_bob else (50 if idle_bob else 1000))
         if self._anim_timer.interval() != target_ms:
             self._anim_timer.setInterval(target_ms)
         paint_key = (
@@ -2010,6 +2101,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._hovered,
             self._effective_expr(),
             kinetic,
+            round(self._work_phase * 40) if working_bob else -1,
             round(math.cos(self._phase) * 16) if idle_bob else 16,
         )
         if kinetic or paint_key != self._last_paint_state:
@@ -2023,12 +2115,12 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             if self._poll_stop:
                 break
             since_version = 0 if self._was_thinking or (self.status or {}).get("waitingAlerts") else self._last_version
-            data = self.bridge.get_json(f"/api/status?sinceVersion={since_version}", timeout=2.5)
+            data = self.bridge.get_json(f"/api/status?summary=1&sinceVersion={since_version}", timeout=2.5)
             if not self._poll_stop:
                 self.status_fetched.emit(data)
 
     def _trigger_async_poll(self) -> None:
-        if self._polling or self._poll_stop:
+        if self._polling or self._poll_stop or self._poll_suspended:
             return
         self._polling = True
         if self._poll_thread is None or not self._poll_thread.is_alive():
@@ -2039,9 +2131,12 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
     def _on_status_received(self, data: Any) -> None:
         self._polling = False
         if not isinstance(data, dict) or not data.get("ok"):
+            self._reset_rage()
             self._sync_poll_interval()
             return
         if data.get("unchanged"):
+            # The server only returns an abbreviated response when no task is running.
+            self._reset_rage()
             self._sync_poll_interval()
             return
 
@@ -2077,6 +2172,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             self._pending_quota_scene = band if band in QUOTA_FRAMES else ""
         self._present_ambient()
 
+        self._observe_rage(data)
         is_thinking = bool(data.get("isThinking"))
         active_conv = data.get("activeConv")
         if is_thinking:
@@ -2101,10 +2197,42 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self._sync_poll_interval()
         self._last_paint_state = ()
         if self.isVisible():
-            self.update()
+            self._wake_animation()
+
+    def _watching_host(self) -> bool:
+        return (self.isVisible() and self._host_is_foreground and not self._collapsed
+                and self.tracker.last_layer_mode != "sandwiched-covered"
+                and self.tracker.fully_covered is not True and not self.detail_card.isVisible()
+                and not self._active_settings_dlg and not (self.dashboard and self.dashboard.isVisible()))
+
+    def _reset_rage(self) -> None:
+        self._rage_turn = None
+        if self._ambient_scene == "rage":
+            self._ambient_scene = ""
+            self.dialogue.clear_reply()
+            self.bubble.hide()
+
+    def _observe_rage(self, data: dict[str, Any]) -> None:
+        turn = data.get("watchedTurnId")
+        if (not turn or data.get("waitingAlerts") or quota_band(data) == "quotaEmpty"
+                or not self._watching_host() or not self._rage_marker.is_file()):
+            self._reset_rage()
+            return
+        # Only fresh status polls advance the clock. A stalled server or a sleeping
+        # PC cannot accrue foreground time while we have no observations.
+        now = time.monotonic()
+        if self._rage_turn != turn or now - self._rage_observed > 8.0:
+            self._reset_rage()
+            self._rage_turn = turn
+            self._rage_due = now + 20.0
+        self._rage_observed = now
+        replaceable = not self.bubble.isVisible() or self._ambient_scene in ("opening", "rage")
+        if now >= self._rage_due and replaceable and self._press_at is None:
+            self._show_ambient("rage")
+            self._rage_due = now + 60.0
 
     def _present_ambient(self) -> None:
-        if self._collapsed or not self.isVisible() or self.tracker.last_layer_mode == "sandwiched-covered":
+        if self._collapsed or not self.isVisible() or self.tracker.fully_covered is True or self.tracker.last_layer_mode == "sandwiched-covered":
             return
         alerts = (self.status or {}).get("waitingAlerts") or []
         if alerts and self.prefs.get("reviewAlertEnabled", True):
@@ -2294,10 +2422,31 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
         self.dashboard.open_tab(tab)
 
     def copy_smart_handoff(self) -> None:
-        # activeConv is null until a Claude Code session exists.
-        conv_id = ((self.status or {}).get("activeConv") or {}).get("id") or ""
-        res = self.bridge.get_json(f"/api/handoff-summary?convId={urllib.parse.quote(str(conv_id))}")
-        ok = bool(res and res.get("ok") and res.get("markdown"))
+        if self._poll_stop or self._handoff_pending:
+            return
+        conv_id = str(((self.status or {}).get("activeConv") or {}).get("id") or "")
+        self._handoff_pending = True
+
+        def fetch() -> None:
+            try:
+                result = self.bridge.get_json(f"/api/handoff-summary?convId={urllib.parse.quote(conv_id, safe='')}")
+            except Exception:
+                result = None
+            if not self._poll_stop:
+                try:
+                    self.handoff_fetched.emit(conv_id, result)
+                except RuntimeError:
+                    pass  # The window may have been disposed while reading the local service.
+
+        threading.Thread(target=fetch, daemon=True, name="jimi-handoff").start()
+
+    @QtCore.Slot(str, object)
+    def _finish_handoff(self, conv_id: str, res: Any) -> None:
+        self._handoff_pending = False
+        current = str(((self.status or {}).get("activeConv") or {}).get("id") or "")
+        if self._poll_stop or current != conv_id:
+            return
+        ok = isinstance(res, dict) and bool(res.get("ok") and res.get("markdown"))
         if ok:
             QtWidgets.QApplication.clipboard().setText(str(res["markdown"]))
         if self._collapsed or self._review_bubble_visible():
@@ -2430,9 +2579,16 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
     def _portrait_transform(self, size: int, now: float, dpr: float) -> QtGui.QTransform:
         half = size / 2
         outer_x, outer_y, inner_x, inner_y, angle, lift = self._poke_motion.sample(now)
-        bob = 1.25 * (math.cos(self._phase) - 1) if self._motion and not self._poke_motion.phase else 0.
+        working = self._motion and not self._poke_motion.phase and self._effective_expr() == "think"
+        bob = 1.25 * (math.cos(self._phase) - 1) if (self._motion and not self._poke_motion.phase and not working) else 0.
         pose = QtGui.QTransform()
-        pose.translate(self.width() - half, self.height() + bob + 2)
+        if working:
+            wx, wy = working_motion_sample(self._work_phase, size)
+            pose.translate(self.width(), self.height() + 2)
+            pose.scale(wx, wy)
+            pose.translate(-half, 0)
+        else:
+            pose.translate(self.width() - half, self.height() + bob + 2)
         pose.scale(self._scale_x * outer_x, self._scale_y * outer_y)
         pose.translate(0, lift - half)
         pose.scale(inner_x, inner_y)
@@ -2474,7 +2630,7 @@ class ClaudeMascotWidget(QtWidgets.QWidget):
             return
 
         expr = self._effective_expr()
-        pm = self._frames.get(expr) or self._frames.get("idle")
+        pm = self._frames[expr]
         if pm and not pm.isNull():
             sz = int(self.prefs.get("size", DEFAULT_PET_SIZE))
             p.save()

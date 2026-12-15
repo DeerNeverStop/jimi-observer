@@ -134,7 +134,14 @@ class WaveVoices:
         generation = self._stop
         def worker():
             voice = None
+            from_warm = False
             reusable = False
+            did_start = False
+            def on_started():
+                nonlocal did_start
+                did_start = True
+                if started:
+                    started()
             try:
                 data, channels, rate = pcm(path, path.stat().st_mtime_ns, gain)
                 reusable = (channels,rate) == (1,44100)
@@ -143,9 +150,16 @@ class WaveVoices:
                         return
                     if self._warm and reusable:
                         voice = self._warm.pop()
+                        from_warm = True
                 if voice is None:
                     voice = WaveDevice(channels,rate)
-                usable = voice.submit(data,generation,at,valid,started)
+                usable = voice.submit(data,generation,at,valid,on_started)
+                if not usable and from_warm and not did_start and not generation.is_set() and (not valid or valid()):
+                    voice.close()
+                    voice = None
+                    from_warm = False
+                    voice = WaveDevice(channels,rate)
+                    usable = voice.submit(data,generation,at,valid,on_started)
                 # An idle clean handle can also be reused after cancelling before submission.
                 reusable = reusable and (usable or generation.is_set() or (valid and not valid()))
             except (OSError, ValueError, wave.Error, EOFError):
@@ -171,7 +185,11 @@ class WaveVoices:
 
 def gemini_prefs_path() -> Path:
     config = Path(os.environ.get('ANTIGRAVITY_CONFIG_DIR') or Path.home() / '.gemini' / 'config')
-    return config / 'plugins' / 'jimi-observer-sidecar' / 'hud_prefs.json'
+    sidecar = config / 'plugins' / 'jimi-observer-sidecar' / 'hud_prefs.json'
+    if sidecar.is_file():
+        return sidecar
+    legacy = config / 'plugins' / 'gemini-neko-cockpit' / 'hud_prefs.json'
+    return legacy if legacy.is_file() else sidecar
 
 
 class Feedback:
@@ -234,6 +252,22 @@ class Feedback:
                 self.voices.warm()
             self._audio_state = state
 
+    def sound_dir(self) -> Path:
+        if (self.assets / 'boing_press.wav').is_file():
+            return self.assets
+        try:
+            local = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
+            hub = Path(os.environ.get('JIMI_OBSERVER_HOME') or Path(local) / 'JimiObserver')
+            active = json.loads((hub / 'active.json').read_text(encoding='utf-8-sig'))
+            rel = active.get('release') if isinstance(active, dict) else None
+            if isinstance(rel, str) and rel:
+                cand = hub / 'releases' / rel / 'claude' / 'assets' / 'sounds'
+                if (cand / 'boing_press.wav').is_file():
+                    return cand
+        except (OSError, ValueError):
+            pass
+        return self.assets
+
     def press(self):
         self.sync_audio()
         self.cancel_tap()
@@ -242,12 +276,13 @@ class Feedback:
         gain = self.gain()
         if name not in ('boing','nya','duck') or gain <= .001:
             return
+        assets = self.sound_dir()
         duration = {'boing':2557, 'nya':2425, 'duck':3616}[name] / 44100
         press = [self.clock(), duration, False]
         self.last_press = press
         def started():
             press[0] = self.clock()
-        self.voices.play(self.assets / (name + '_press.wav'), gain,
+        self.voices.play(assets / (name + '_press.wav'), gain,
                          valid=lambda: generation == self._generation and not press[2], started=started)
 
     def release(self, combo=False, preview=None):
@@ -257,12 +292,13 @@ class Feedback:
         name, gain = preview or self.selection(), self.gain()
         if gain <= .001:
             return
+        assets = self.sound_dir()
         delay = 0
         if combo or name == 'combo_chime':
-            path = self.assets / 'combo_chime.wav'
+            path = assets / 'combo_chime.wav'
             delay = .02 if combo else 0
         else:
-            path = self.assets / (name + '_release.wav')
+            path = assets / (name + '_release.wav')
             if pressed:
                 delay = max(0.0, pressed[0] + pressed[1] - self.clock() - .028)
         def started():
@@ -279,4 +315,5 @@ class Feedback:
         if name == 'completion' and self.shared and not prefs.get('completionSound'):
             return
         if gain > .001:
-            self.voices.play(self.assets / ('review_alert.wav' if name == 'review_alert' else 'combo_chime.wav'), gain)
+            assets = self.sound_dir()
+            self.voices.play(assets / ('review_alert.wav' if name == 'review_alert' else 'combo_chime.wav'), gain)

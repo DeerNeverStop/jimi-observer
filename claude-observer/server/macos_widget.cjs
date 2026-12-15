@@ -107,7 +107,7 @@ function createClaudeSampler() {
       summary.push(label + '额度 ' + (row ? '剩余 ' + row.remaining + '%' : '待采样'));
     }
     if (review) summary.push(reviewItem.label || '有请求待确认');
-    return {state, sessionId, model, contextPercent, quotaRemainingPercent, announceRevival, announceCompletion,
+    return {state, sessionId, turnId: status?.watchedTurnId ?? null, model, contextPercent, quotaRemainingPercent, announceRevival, announceCompletion,
       review, project: reviewItem?.projectName || active?.projectName || 'Claude', pose, quotaText: summary.join('\n')};
   }
   return {snapshot, onVisibility(visible) { if (!visible) previousTurn = null; }};
@@ -160,7 +160,7 @@ function startMacWidget(engine, root, {startWidget, listenPort, retryMs = 10000,
         const sampler = createClaudeSampler();
         const start = startWidget || require(bridgeFile).startWidget;
         stopWidget = start({role: 'claude', root,
-          getSnapshot: () => sampler.snapshot(engine.getStatus({noBackfill: true})),
+          getSnapshot: () => sampler.snapshot(engine.getStatus({noBackfill: true, summaryOnly: true})),
           onVisibility: sampler.onVisibility,
           onExit: () => { if (lease === server) retryLater(); }
         });

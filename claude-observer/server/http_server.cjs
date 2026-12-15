@@ -259,7 +259,7 @@ class ClaudeObserverHttpServer {
       }
 
       if (req.method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, pid: process.pid, port: this.actualPort, version: '1.0.0' });
+        sendJson(res, 200, { ok: true, pid: process.pid, port: this.actualPort, version: '1.2.0' });
         return;
       }
 
@@ -267,7 +267,7 @@ class ClaudeObserverHttpServer {
         const force = urlObj.searchParams.get('refresh') === '1';
         const convId = urlObj.searchParams.get('convId') || '';
         const sinceVersion = parseInt(urlObj.searchParams.get('sinceVersion') || '0', 10) || 0;
-        const st = this.engine.getStatus({ force, convId });
+        const st = this.engine.getStatus({ force, convId, summaryOnly: urlObj.searchParams.get('summary') === '1' });
         if (sinceVersion > 0 && sinceVersion === st.version && !force && !st.isThinking && st.waitingAlerts.length === 0) {
           sendJson(res, 200, { ok: true, unchanged: true, version: st.version, ts: st.ts });
           return;
@@ -334,7 +334,7 @@ class ClaudeObserverHttpServer {
       token: this.token,
       ownerPid: this.ownerPid,
       startedAt: Date.now(),
-      version: '1.0.0'
+      version: '1.2.0'
     };
     const tmp = `${SERVER_INFO_PATH}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(info, null, 2), 'utf8');

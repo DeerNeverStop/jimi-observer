@@ -19,10 +19,12 @@ function model(id, vendor = 'local') {
   };
 }
 
-function fixture(models = [], remembered = null) {
-  const state = {models, panels: [], notices: [], picks: [], updates: [], choice: () => undefined, remembered};
+function fixture(models = [], remembered = null, rageMode) {
+  const state = {models, enumerations: 0, copied: [], panels: [], notices: [], picks: [], updates: [], choice: () => undefined, remembered};
   let changed;
+  const focusListeners = new Set();
   const vscode = {
+    env: {clipboard:{async writeText(text) { state.copied.push(text); }}},
     ViewColumn: {Beside: -2},
     LanguageModelChatMessage: {
       User: text => ({role: 'user', text}), Assistant: text => ({role: 'assistant', text})
@@ -33,18 +35,26 @@ function fixture(models = [], remembered = null) {
       dispose() {}
     },
     lm: {
-      async selectChatModels() { return state.models; },
+      async selectChatModels() { state.enumerations++; return state.models; },
       onDidChangeChatModels(fn) { changed = fn; return {dispose() { changed = undefined; }}; }
     },
     window: {
+      state: {focused: true},
+      onDidChangeWindowState(fn) {
+        focusListeners.add(fn);
+        return {dispose: () => focusListeners.delete(fn)};
+      },
       async showQuickPick(items) { state.picks.push(items); return state.choice(items); },
       async showInformationMessage(message) { state.notices.push(message); },
       createWebviewPanel(id, title, column, options) {
         assert.equal(id, 'jimi.selectionChat');
         assert.equal(column, -2);
         assert.deepEqual(options, {enableScripts: true, localResourceRoots: []});
-        let receive, closed;
+        let receive, closed, viewChanged;
         const panel = {
+          active: true,
+          setActive(value) { this.active = value; viewChanged?.(); },
+          onDidChangeViewState(fn) { viewChanged = fn; return {dispose() { viewChanged = undefined; }}; },
           states: [], send(message) { receive?.(message); }, onDidDispose(fn) { closed = fn; },
           dispose() { closed?.(); this.disposed = true; },
           webview: {
@@ -57,9 +67,49 @@ function fixture(models = [], remembered = null) {
       }
     }
   };
-  const chat = createChat(vscode, {onModel: value => state.updates.push(value), getRememberedModelId: () => state.remembered});
-  return Object.assign(state, {chat, catalogChanged: () => changed?.()});
+  const chat = createChat(vscode, {rageMode, onModel: value => state.updates.push(value), getRememberedModelId: () => state.remembered});
+  return Object.assign(state, {chat, catalogChanged: () => changed?.(), focus(value) {
+    vscode.window.state.focused = value;
+    for (const fn of focusListeners) fn();
+  }});
 }
+
+test('saved roles and native changes defer discovery, concurrent menus share one enumeration', async () => {
+  const m = model('claude'), f = fixture([m]);
+  assert.equal(f.chat.restoreSavedModel(m), true);
+  assert.equal(f.chat.getModel().persona, 'claude');
+  await f.catalogChanged();
+  assert.equal(f.enumerations,0);
+  await Promise.all([f.chat.getModelGroups(),f.chat.getModelGroups()]);
+  assert.equal(f.enumerations,1);
+  await f.chat.ask({selections:['x']});
+  f.panels[0].send({type:'ready'});
+  assert.equal(f.enumerations,2);
+  assert.equal(m.calls.length,1);
+});
+
+test('the first chunk appears immediately and copy is limited to answers or their fragments', async () => {
+  const m = model('claude'), f = fixture([m],'local/claude');
+  let resume;
+  m.sendRequest = async () => ({text:(async function*() {
+    yield '第一段';
+    await new Promise(resolve=>{resume=resolve;});
+    yield '第二段';
+  })()});
+  const pending = f.chat.ask({selections:['private']});
+  await tick();
+  const panel = f.panels[0];
+  assert.equal(panel.states.at(-1).messages[1].text,'第一段');
+  assert.equal(panel.states.at(-1).busy,true);
+  resume();
+  await pending;
+  for (const [id,index,code] of [[1,0,undefined],[2,1,'private'],[3,1,'第二段'],[4,1,undefined]]) {
+    panel.send({type:'copy',id,index,code});
+  }
+  await tick();
+  assert.deepEqual(f.copied,['第二段','第一段第二段']);
+  assert.deepEqual(panel.states.filter(s=>s.type==='copyResult').map(s=>[s.id,s.ok]),[[3,true],[4,true]]);
+});
 
 test('model picker changes only an explicit window choice; cancellation and follow are reversible', async () => {
   const m = model('claude'), f = fixture([m]);
@@ -218,6 +268,76 @@ test('stop and tab close cancel only their own request and stale chunks cannot e
   runs[1].finish();
   await tick();
   assert.ok(!JSON.stringify(panel.states).includes('迟到'));
+});
+
+test('rage speech requires an opted-in, continuously foreground model request and clears on stop or completion', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const m = model('claude');
+  let enabled = false, awake = true, acceptCount, finish;
+  const mode = {enabled: () => enabled, awake: () => awake, async setEnabled(value) { enabled = value; }};
+  const f = fixture([m], 'local/claude', mode);
+  m.countTokens = () => new Promise(resolve => { acceptCount = resolve; });
+  m.sendRequest = () => new Promise(resolve => {
+    finish = () => resolve({text: (async function* () { yield 'ok'; })()});
+  });
+  const pending = f.chat.ask({selections: ['x']});
+  await tick();
+  const panel = f.panels[0];
+  const speeches = () => panel.states.filter(s => s.type === 'rage' && s.speech).map(s => s.speech);
+  panel.send({type: 'setRageMode', enabled: true});
+  await tick();
+  t.mock.timers.tick(90000);
+  assert.equal(speeches().length, 0, 'token counting is not a model request');
+  acceptCount(5);
+  await tick();
+  t.mock.timers.tick(19000);
+  f.focus(false);
+  t.mock.timers.tick(90000);
+  f.focus(true);
+  t.mock.timers.tick(19000);
+  panel.setActive(false);
+  t.mock.timers.tick(90000);
+  panel.setActive(true);
+  t.mock.timers.tick(19999);
+  assert.equal(speeches().length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(speeches()[0].name, '克劳德大小姐');
+  assert.match(speeches()[0].portrait, /^data:image\/png;base64,/);
+  t.mock.timers.tick(59999);
+  assert.equal(speeches().length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(speeches().length, 2);
+  assert.notEqual(speeches()[0].line, speeches()[1].line);
+  panel.send({type: 'setRageMode', enabled: false});
+  await tick();
+  assert.equal(panel.states.filter(s => s.type === 'rage').at(-1).speech, null);
+  t.mock.timers.tick(90000);
+  assert.equal(speeches().length, 2);
+  panel.send({type: 'setRageMode', enabled: true});
+  await tick();
+  t.mock.timers.tick(10000);
+  awake = false;
+  f.chat.refreshRageMode();
+  t.mock.timers.tick(90000);
+  assert.equal(speeches().length, 2);
+  awake = true;
+  f.chat.refreshRageMode();
+  panel.send({type: 'stop'});
+  t.mock.timers.tick(90000);
+  assert.equal(speeches().length, 2);
+  finish();
+  await pending;
+  m.countTokens = async () => 1;
+  panel.send({type: 'send', text: 'again'});
+  await tick();
+  t.mock.timers.tick(20000);
+  assert.equal(speeches().length, 3);
+  finish();
+  await tick();
+  t.mock.timers.tick(90000);
+  assert.equal(speeches().length, 3);
+  assert.equal(panel.states.at(-1).busy, false);
+  f.chat.dispose();
 });
 
 test('the question names the file, lines and language and fences code safely', async () => {

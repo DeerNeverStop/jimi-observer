@@ -44,10 +44,66 @@ function createWidgetSampler(observeQuota = createQuotaRevivalTracker()) {
       if (seen.size > 16) seen.delete(seen.keys().next().value);
     }
     return {
-      state, sessionId, announceCompletion, announceRevival: selected ? observeQuota(selected, now) : false,
+      state, sessionId, turnId: state === 'working' ? selected?.turnId ?? null : null,
+      announceCompletion, announceRevival: selected ? observeQuota(selected, now) : false,
       contextPercent: selected?.context?.percent ?? null,
       quotaRemainingPercent: selected?.quotaRemainingPercent ?? null, model: selected?.model ?? null
     };
+  };
+}
+
+// File events are hints, not a replacement for the periodic quota/status check. Run at
+// most one read at a time and coalesce bursts without postponing a busy thread forever.
+function createLiveFeed(telemetry, send, observeQuota) {
+  let sample, unsubscribe, periodic, eventTimer, reading = false, dirty = false;
+  let lastRead = 0, lastSent = 0, lastJson = '';
+  function schedule() {
+    if (!sample) return;
+    if (reading) { dirty = true; return; }
+    if (eventTimer) return;
+    const elapsed = performance.now() - lastRead;
+    eventTimer = setTimeout(refresh, Math.max(65, 350 - elapsed));
+  }
+  async function refresh() {
+    clearTimeout(periodic);
+    clearTimeout(eventTimer);
+    eventTimer = null;
+    if (!sample || reading) return;
+    reading = true;
+    dirty = false;
+    lastRead = performance.now();
+    const current = sample;
+    let selected;
+    try { ({selected} = await telemetry.snapshot({recent:true,summaryOnly:true})); }
+    catch { selected = null; }
+    reading = false;
+    if (!sample) return;
+    if (sample !== current) { void refresh(); return; }
+    const result = current(selected), now = performance.now();
+    const json = JSON.stringify(result);
+    // Working states need a heartbeat even when the model and rounded usage stay identical.
+    if (json !== lastJson || result.announceCompletion || result.announceRevival || now-lastSent >= 4000) {
+      send(result);
+      lastJson = json;
+      lastSent = now;
+    }
+    periodic = setTimeout(refresh, selected?.status === 'working' ? 2500 : 6000);
+    if (dirty) schedule();
+  }
+  return visible => {
+    if (visible === Boolean(sample)) return;
+    clearTimeout(periodic);
+    clearTimeout(eventTimer);
+    eventTimer = null;
+    unsubscribe?.();
+    unsubscribe = null;
+    lastJson = '';
+    sample = visible ? createWidgetSampler(observeQuota) : null;
+    if (visible) {
+      try { unsubscribe = telemetry.watch?.(schedule); }
+      catch { unsubscribe = null; } // Periodic samples still work on unsupported filesystems.
+      void refresh();
+    }
   };
 }
 
@@ -89,12 +145,12 @@ function startWidget(telemetry, options = {}) {
   // An exhausted quota may genuinely reset while the window is away or the
   // view restarts; keep its evidence for the lifetime of this owner.
   const observeQuota = createQuotaRevivalTracker();
-  let lock, child, timer, retry, startedAt = 0, failures = 0;
+  let lock, child, feed, retry, startedAt = 0, failures = 0;
   let launched = false;
   let stopped = false;
 
   function release() {
-    clearTimeout(timer);
+    feed?.(false);
     if (child) {
       child.stdin.end();
       child = null;
@@ -117,7 +173,7 @@ function startWidget(telemetry, options = {}) {
     if (daemon) {
       if (!launched || code === WIDGET_TAKEN || !lock?.listening) return quit();
       // Keep ownership and restart a crashed view soon, backing off if it keeps failing.
-      clearTimeout(timer);
+      feed?.(false);
       if (child) { child.stdin.end(); child = null; }
       failures = Date.now() - startedAt > 120000 ? 1 : failures + 1;
       retry = setTimeout(launch, Math.min(60000, relaunchMs * 2 ** (failures - 1)));
@@ -141,43 +197,21 @@ function startWidget(telemetry, options = {}) {
       if (hostPid) args.push('-HostPid', String(hostPid));
       const proc = childProcess.spawn(executable, args, { cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
       child = proc;
-      let visible = false;
-      let reading = false;
-      // A tab switch interrupts observing work.
-      let sample = createWidgetSampler(observeQuota);
       function send(data) {
         if (child === proc && proc.stdin.writable && !proc.stdin.writableEnded) {
           proc.stdin.write(JSON.stringify(data) + '\n');
         }
       }
-      async function refresh() {
-        if (reading || !visible || child !== proc) return;
-        reading = true;
-        const currentSample = sample;
-        let nextDelay = 6000;
-        try {
-          const { selected } = await telemetry.snapshot({recent: true});
-          if (selected?.status === 'working') nextDelay = 2500;
-          if (visible && sample === currentSample) send(sample(selected));
-        } catch {
-          if (visible && sample === currentSample) send(sample(null));
-        } finally {
-          reading = false;
-          if (visible && child === proc) timer = setTimeout(refresh, nextDelay);
-        }
-      }
+      feed = createLiveFeed(telemetry, send, observeQuota);
       proc.stdin.on('error', () => {}); // A host can close the pipe while a sample is in flight.
       proc.once('error', () => { if (child === proc) retryLater(null); });
       proc.once('exit', code => { if (child === proc) retryLater(code); });
       createInterface({input: proc.stdout}).on('line', line => {
+        if (child !== proc) return;
         if (line === 'host-gone') return quit();
-        if (line !== 'visible' && line !== 'hidden') return;
-        visible = line === 'visible';
-        if (!visible) sample = createWidgetSampler(observeQuota);
-        clearTimeout(timer);
-        if (visible) void refresh();
+        if (line === 'visible' || line === 'hidden') feed(line === 'visible');
       });
-      send(sample(null));
+      send(createWidgetSampler(observeQuota)(null));
     } catch {
       retryLater(null);
     }
@@ -256,4 +290,4 @@ if (require.main === module && process.argv[2] === '--daemon') {
   }
 }
 
-module.exports = { startWidget, ensureWidgetDaemon, widgetPipeName, codexHomeIdentity, createWidgetSampler };
+module.exports = { startWidget, ensureWidgetDaemon, widgetPipeName, codexHomeIdentity, createWidgetSampler, createLiveFeed };

@@ -12,7 +12,7 @@
     --text: var(--color-text-primary, #2C211B);
     --muted: var(--color-text-secondary, #7A6355);
     --border: var(--color-border-primary, rgba(168, 102, 66, 0.2));
-    --accent: #D97757;
+    --accent: #B65130;
     --accent-soft: rgba(217, 119, 87, 0.15);
     --amber: #D99038;
     --green: #3A9666;
@@ -23,6 +23,14 @@
     --hm4: #B8522E;
   }
   [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: var(--color-background-primary, #171717);
+    --card: var(--color-background-secondary, #212120);
+    --soft: var(--color-background-tertiary, #2B2927);
+    --text: var(--color-text-primary, #F6F2EC);
+    --muted: var(--color-text-secondary, #BDB5AE);
+    --border: var(--color-border-primary, #3B3835);
+    --accent: #FFAD88;
     --hm0: rgba(232, 165, 130, 0.12);
     --hm1: #543326;
     --hm2: #844830;
@@ -50,7 +58,10 @@
     border: 1px solid var(--border); background: var(--soft); color: var(--text);
     border-radius: 999px; padding: 4px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
-  .tab.active { background: var(--accent); color: #fff; border-color: transparent; }
+  .tab.active, .btn { background: var(--text); color: var(--bg); border-color: transparent; }
+  .tab:focus-visible,.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row span,.brand div,#contentArea,.stat { min-width: 0; overflow-wrap: anywhere; }
+  .stat-v { font-variant-numeric: tabular-nums; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
   .stat { background: var(--soft); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
   .stat-k { font-size: 11px; color: var(--muted); font-weight: 600; }
@@ -73,10 +84,17 @@
     max-height: 280px; overflow: auto; margin: 0;
   }
   .btn {
-    border: 1px solid var(--border); background: var(--accent); color: #fff;
+    border: 1px solid var(--border);
     border-radius: 8px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
   }
-  .hidden { display: none !important; }
+  @media (max-width: 420px) {
+    body { padding: 6px; }
+    .shell { padding: 12px; }
+    .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+    .tab { padding: 6px; }
+    .grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
+    .stat { padding: 9px 10px; }
+  }
 </style>
 </head>
 <body>
@@ -85,7 +103,7 @@
     <div class="brand">
       <img src="__LOGO_DATA_URI__" alt="Claude 娘" />
       <div>
-        <h1>Claude 娘观察台</h1>
+        <h1>Claude 观察台</h1>
         <div class="sub" id="subLine">等待接收观测数据…</div>
       </div>
     </div>
@@ -96,14 +114,26 @@
       <button class="tab" data-view="handoff">交接提示词</button>
     </div>
   </div>
-  <div id="contentArea">正在加载 Claude 娘实时遥测…</div>
+  <div id="contentArea" aria-live="polite">正在读取本地用量…</div>
 </div>
 
 <script>
 (() => {
   let reqId = 1;
   const pending = new Map();
-  let currentView = 'status';
+  let currentView = 'status', revision = 0, destroyed = false, frame;
+  function select(view) {
+    currentView = view;
+    document.querySelectorAll('.tab').forEach(button => {
+      const active = button.dataset.view === view;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+  }
+  function resize() {
+    cancelAnimationFrame(frame);
+    if (!destroyed) frame = requestAnimationFrame(reportSize);
+  }
 
   function fmtTok(n) {
     const v = Number(n) || 0;
@@ -123,14 +153,12 @@
   function callHost(method, params = {}) {
     const id = reqId++;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      postRpc({ jsonrpc: '2.0', id, method, params });
-      setTimeout(() => {
-        if (pending.has(id)) {
-          pending.delete(id);
-          reject(new Error('timeout'));
-        }
+      if (destroyed) return reject(new Error('页面已关闭'));
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) reject(new Error('请求超时，请重试'));
       }, 8000);
+      pending.set(id, { resolve, reject, timer });
+      postRpc({ jsonrpc: '2.0', id, method, params });
     });
   }
   function reportSize() {
@@ -185,7 +213,7 @@
       area.innerHTML = cats + (tools ? `<div style="margin-top:8px;font-size:11.5px;color:var(--muted)">高频工具：${tools}</div>` : '');
     } else if (sc.view === 'handoff' && typeof sc.markdown === 'string') {
       currentView = 'handoff';
-      sub.textContent = `Smart Handoff · ${sc.projectName || 'Claude'}`;
+      sub.textContent = `交接提示词 · ${sc.projectName || 'Claude'}`;
       area.innerHTML = `<div style="display:flex;justify-content:flex-end;margin-bottom:8px"><button class="btn" id="btnCopyHo">复制交接提示词</button></div><pre>${esc(sc.markdown)}</pre>`;
       const b = document.getElementById('btnCopyHo');
       if (b) {
@@ -199,9 +227,9 @@
       const c = sc.activeConv;
       const t = sc.today || {};
       sub.textContent = `已监控 ${sc.totalConversations || 0} 个会话 · ${sc.isThinking ? 'Claude 思考中…' : '静默守候中'}`;
-      const fhRem = q.fiveHourRemainingPct !== null && q.fiveHourRemainingPct !== undefined ? q.fiveHourRemainingPct : null;
-      const wkRem = q.weeklyRemainingPct !== null && q.weeklyRemainingPct !== undefined ? q.weeklyRemainingPct : null;
-      const ctxPct = c ? c.contextPct : 0;
+      const fhRem = q.available !== false && Number.isFinite(q.fiveHourRemainingPct) ? q.fiveHourRemainingPct : null;
+      const wkRem = q.available !== false && Number.isFinite(q.weeklyRemainingPct) ? q.weeklyRemainingPct : null;
+      const ctxPct = Number.isFinite(c?.contextPct) ? c.contextPct : null;
       area.innerHTML = `
         <div class="grid">
           <div class="stat">
@@ -216,7 +244,7 @@
           </div>
           <div class="stat">
             <div class="stat-k">活跃上下文 (${esc(c ? c.modelShort : 'Claude')})</div>
-            <div class="stat-v">${c ? ctxPct + '%' : '--'}</div>
+            <div class="stat-v">${ctxPct !== null ? ctxPct + '%' : '—'}</div>
             <div class="bar"><i style="width:${Math.min(100, ctxPct)}%"></i></div>
             <div class="stat-s">${c ? fmtTok(c.contextTokens) + ' / ' + fmtTok(c.maxContextTokens) : '暂无会话'}</div>
           </div>
@@ -229,8 +257,9 @@
         ${c ? `<div class="row"><span><b>${esc(c.projectName)}</b> · ${esc(c.title)}</span><span>缓存 ${c.cacheHitPct}%${c.tokPerSec ? ' · ' + c.tokPerSec + ' tok/s' : ''}</span></div>` : ''}
       `;
     }
-    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.view === currentView));
-    requestAnimationFrame(reportSize);
+    select(currentView);
+    document.getElementById('contentArea').setAttribute('aria-busy','false');
+    resize();
   }
 
   document.querySelectorAll('.tab').forEach((btn) => {
@@ -244,42 +273,66 @@
       };
       const spec = map[view];
       if (!spec) return;
-      document.getElementById('contentArea').textContent = '正在加载…';
+      const area = document.getElementById('contentArea');
+      if (destroyed || (currentView === view && area.getAttribute('aria-busy') === 'true')) return;
+      const ticket = ++revision;
+      select(view);
+      area.setAttribute('aria-busy','true');
+      area.textContent = '正在读取…';
       try {
         const res = await callHost('tools/call', spec);
-        if (res && res.structuredContent) renderStructured(res.structuredContent);
+        if (destroyed || ticket !== revision) return;
+        if (!res?.structuredContent || res.isError) throw Error(res?.content?.[0]?.text || '暂无数据');
+        renderStructured(res.structuredContent);
       } catch (e) {
-        document.getElementById('contentArea').textContent = '切换视图失败：' + e.message;
+        if (destroyed || ticket !== revision) return;
+        area.setAttribute('aria-busy','false');
+        area.textContent = '未能读取，' + e.message;
+        resize();
       }
     });
   });
 
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.id && pending.has(msg.id)) {
+    if (destroyed || ev.source !== window.parent || msg?.jsonrpc !== '2.0') return;
+    if (msg.method === 'ui/resource-teardown') {
+      destroyed = true;
+      cancelAnimationFrame(frame);
+      for (const call of pending.values()) { clearTimeout(call.timer); call.reject(new Error('页面已关闭')); }
+      pending.clear();
+      postRpc({jsonrpc:'2.0', id:msg.id, result:{}});
+      return;
+    }
+    if (pending.has(msg.id)) {
       const p = pending.get(msg.id);
+      clearTimeout(p.timer);
       pending.delete(msg.id);
       if (msg.error) p.reject(new Error(msg.error.message || 'RPC error'));
       else p.resolve(msg.result);
       return;
     }
     if (msg.method === 'ui/notifications/tool-result' && msg.params) {
-      if (msg.params.structuredContent) renderStructured(msg.params.structuredContent);
+      if (msg.params.structuredContent) {
+        ++revision;
+        renderStructured(msg.params.structuredContent);
+      }
     } else if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
       applyHostContext(msg.params);
     }
   });
 
   callHost('ui/initialize', {
-    appInfo: { name: 'claude-observer', version: '1.1.0' },
+    appInfo: { name: 'claude-observer', version: '1.2.0' },
     appCapabilities: {},
     protocolVersion: '2026-01-26'
   }).then((res) => {
     if (res && res.hostContext) applyHostContext(res.hostContext);
     postRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
-    reportSize();
-  }).catch(() => {});
+    resize();
+  }).catch(() => {
+    if (!destroyed && revision === 0) document.getElementById('contentArea').textContent = '连接超时，请在 Claude 中重新打开观察台。';
+  });
 })();
 </script>
 </body>

@@ -8,13 +8,17 @@
 
 左键点角色听对白，再点角色或气泡接下句。1.5 秒内连点三次有独立回应。中键收起，点角标展开。右键查看 Claude 用量。Windows 上可以用 Shift + 右键调整大小、个人语录或本机静音。
 
+在详细用量页选择会话后，可以固定查看这一轮的上下文、剩余额度和交接提示词。切回跟随后会更新到当前会话。在「每日热力图」中可用方向键选择日期。收起页面后会暂停刷新。Windows 挂件会按需加载表情，后台启用完成提示音时仍会检查任务是否结束。
+
+Windows 上想让大小姐用粗口把你赶走，可以右键打开额度面板，勾选「暴躁模式」。单独安装时也可以按 Shift + 右键，在挂件设置里勾选并保存。当前 Claude Code 会话在前台持续工作约 20 秒后冒第一句，继续停留约 60 秒才会再催。切走、收起挂件或遇到审批都会清掉计时。
+
 有有效的额度采样时，剩余不足 20% 会显示头晕，降到 0% 会装死。如果挂件在同一会话见过耗尽，之后收到可核实的刷新读数，复活表情会显示约 5 秒。审批提示优先。合集的点击反馈可跟随 Gemini 面板的静音、音量和三种音色设置。默认播放完整动效；选择跟随系统后，启用系统减少动态效果会保留表情与对白。
 
 在对话里可以查询上下文、最近每日 Token 和额度，或请求生成交接摘要。统计来自本机的 Claude Desktop 和 Claude Code 数据，取决于已产生的本地记录。请求交接摘要时，工具会把选定会话的相关内容返回给调用它的宿主。
 
 ## 安装与检查
 
-Windows 需要 Node.js、Claude Desktop，以及已安装 PySide6 的 Python 3。可用 `python -m pip install PySide6` 安装图形依赖；缺少时安装器会停下，并给出针对本机 Python 的完整安装命令。若有多个环境，设置 `CLAUDE_OBSERVER_PYTHON` 指向目标 `python.exe`。安装前请至少打开过一次 Claude Desktop，否则安装器会提示找不到配置目录。如果 `claude_desktop_config.json` 不是有效的 JSON，安装器会停止并指出文件位置，不会改动它。
+Windows 需要 Node.js、Claude Desktop，以及装有 PySide6 基础组件的 Python 3。可用 `python -m pip install PySide6-Essentials` 安装图形依赖；缺少时安装器会停下，并给出针对本机 Python 的完整安装命令。若有多个环境，设置 `CLAUDE_OBSERVER_PYTHON` 指向目标 `python.exe`。安装前请至少打开过一次 Claude Desktop，否则安装器会提示找不到配置目录。如果 `claude_desktop_config.json` 不是有效的 JSON，安装器会停止并指出文件位置，不会改动它。
 
 Windows 挂件意外退出时，Claude Desktop 的连接会自动把她重新拉起，连续失败几次后停止，原因记录在本地数据目录的 `mcp.log`，向 Claude 查询实时状态时也会提示。`node setup.cjs --stop` 可暂时关闭挂件，下次打开 Claude Desktop 时恢复。
 

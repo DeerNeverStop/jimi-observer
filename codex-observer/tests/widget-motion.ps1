@@ -61,18 +61,31 @@ try {
     $idle = Capture 'idle'
     Mouse MouseDownEvent
     Pump 100
+    # Keep the two off-screen DPI renders out of the input duration. The feedback
+    # suite separately holds a real press for 760 ms and checks cancellation.
+    $ui.PressClock.Stop()
     $pressed = Capture 'pressed'
+    $ui.PressClock.Start()
     if ([math]::Abs($pressed.M11 - 1.06) -gt .001 -or [math]::Abs($pressed.M22 - .87) -gt .001) {
         throw "Missing held press: $pressed"
     }
     Mouse MouseUpEvent
-    if ($particles.Children.Count -ne 3) { throw 'Normal release must emit three particles' }
-    Pump 155
-    $over = Capture 'overshoot'
+    if ($particles.Children.Count -ne 3) { throw "Normal release expected 3 particles, got $($particles.Children.Count) after $($ui.PressClock.ElapsedMilliseconds) ms" }
+    # A dispatcher tick can arrive either side of the 171 ms keyframe. Sample
+    # the actual rebound instead of depending on a single timer callback.
+    $release = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Pump 16
+        $over = $sprite.RenderTransform.Value
+        if ($over.M22 -gt 1.015 -and $over.M11 -lt 1 -and [math]::Abs($over.M12) -ge .01) {
+            $over = Capture 'overshoot'
+            break
+        }
+    } while ($release.ElapsedMilliseconds -lt 380)
     if ($over.M22 -le 1.015 -or $over.M11 -ge 1 -or [math]::Abs($over.M12) -lt .01) {
         throw "Missing release overshoot or tilt: $over"
     }
-    Pump 285
+    Pump ([math]::Max(1,440-[int]$release.ElapsedMilliseconds))
     if (-not $sprite.RenderTransform.Value.IsIdentity) { throw 'Motion did not settle by 440 ms' }
     Pump 850
     Update-AutomaticSpeech
