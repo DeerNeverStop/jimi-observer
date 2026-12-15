@@ -60,7 +60,9 @@ jobs:
           node scripts/stage-desktop.cjs macos "$RUNNER_TEMP/mac-release/jimi-observer" --compact
           mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
           install -m 755 macos/bin/JimiWidget "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin/"
-          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/mac-release/jimi-observer" "$archive"
+          # Preserve POSIX permissions and mark Chinese filenames as UTF-8 for
+          # readers that otherwise assume the legacy ZIP code page.
+          (cd "$RUNNER_TEMP/mac-release" && python3 -m zipfile -c "$archive" jimi-observer)
           mkdir "$RUNNER_TEMP/jimi-unpacked"
           ditto -x -k "$archive" "$RUNNER_TEMP/jimi-unpacked"
           cd "$RUNNER_TEMP/jimi-unpacked/jimi-observer"

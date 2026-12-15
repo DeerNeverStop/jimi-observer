@@ -15,6 +15,7 @@ const key = path.join(home,'instance.key');
 const lockFile = path.join(home,'setup.lock');
 const releaseName = /^\d+\.\d+\.\d+-[0-9a-f]{16}$/;
 const releaseReceipt = '.files.json';
+const powershell = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
 const labels = {gemini:'Antigravity 基米小屋', claude:'Claude Desktop', codex:'Codex'};
 // Files that older releases shipped and later manifests no longer list.
 const legacyFiles = ['index.html','style.css','ui.js','gemini.webp','claude.png','codex.png','engines/claude.cjs'];
@@ -127,6 +128,28 @@ function buildPanel(dir, previousFiles, reserveNames) {
     return false;
   } finally { fs.rmSync(temp,{force:true}); }
 }
+// Two consecutive upgrades can push a running Claude MCP server past the
+// single rollback slot. Only ask Windows about older builds due for removal.
+function unusedReleases(releases, candidates) {
+  if (!candidates.length || process.platform !== 'win32') return candidates;
+  const query = [
+    "$ErrorActionPreference='Stop'",
+    "$pattern=[regex]::Escape($env:JIMI_RELEASES_DIR)+'([0-9a-f.-]+)\\\\'",
+    "Get-CimInstance Win32_Process -Property CommandLine | ForEach-Object {",
+    "  if ($_.CommandLine -and $_.CommandLine.Replace('/','\\') -match $pattern) { [Console]::WriteLine($Matches[1]) }",
+    "}"
+  ].join('\n');
+  // Only the matching version names cross the process boundary.
+  const result = spawnSync(powershell,['-NoProfile','-NonInteractive','-Command',query],{
+    encoding:'utf8',windowsHide:true,timeout:10000,env:{...process.env,JIMI_RELEASES_DIR:releases+path.sep}
+  });
+  if (result.error || result.status !== 0) {
+    console.warn('无法确认旧版观察台是否仍在运行，已保留旧文件。');
+    return [];
+  }
+  const used = new Set(result.stdout.toLowerCase().split(/\s+/));
+  return candidates.filter(name => !used.has(name));
+}
 function installCore() {
   const old = registered();
   if (mac) require('./macos/runtime.cjs').installRuntime('panel');
@@ -156,9 +179,8 @@ function installCore() {
   atomic(launcher,source('hub/launcher.cjs'));
   atomic(marker,JSON.stringify({product:'jimi-observer',version,release,...(previous && releaseName.test(previous) ? {previous} : {})},null,2));
   const releases = path.join(home,'releases');
-  for (const name of fs.readdirSync(releases)) {
-    if (releaseName.test(name) && name !== release && name !== previous) removeRelease(path.join(releases,name),[]);
-  }
+  const stale = fs.readdirSync(releases).filter(name => releaseName.test(name) && name !== release && name !== previous);
+  for (const name of unusedReleases(releases,stale)) removeRelease(path.join(releases,name),[]);
   console.log('基米观察台 ' + version + ' 已安装至 ' + home);
 }
 async function checkCore() {
@@ -234,7 +256,6 @@ const shortcutErrors = {
 // The shortcut opens the panel of an installed desktop host; --launch hands off to a hidden process at once.
 function shortcut(action, host = 'codex', folder = '') {
   if (process.platform !== 'win32') return;
-  const ps = path.join(process.env.SystemRoot || 'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
   const program = [
     "$ErrorActionPreference='Stop'",
     "$ProgressPreference='SilentlyContinue'",
@@ -246,7 +267,7 @@ function shortcut(action, host = 'codex', folder = '') {
     "exit [JimiSetup.Shortcut]::Update($file,$env:JIMI_LINK_ACTION,$env:JIMI_NODE,$env:JIMI_LAUNCHER,$env:JIMI_LINK_HOST,'打开基米观察台')",
     "} catch { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 1 }"
   ].join('\n');
-  const proc = spawnSync(ps,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(program,'utf16le').toString('base64')],
+  const proc = spawnSync(powershell,['-NoProfile','-NonInteractive','-STA','-EncodedCommand',Buffer.from(program,'utf16le').toString('base64')],
     {stdio:'pipe',encoding:'utf8',windowsHide:true,timeout:60000,env:{...process.env,
       JIMI_LINK_SOURCE:path.join(root,'hub','Shortcut.cs'),JIMI_LINK_ACTION:action,JIMI_LINK_HOST:host,
       JIMI_LINK_FOLDER:folder,JIMI_LAUNCHER:launcher,JIMI_NODE:process.execPath}});

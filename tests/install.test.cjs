@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {execFileSync} = require('node:child_process');
+const {execFileSync, fork} = require('node:child_process');
+const {once} = require('node:events');
 
 test('each host ships the original Gemini press, release and alert recordings', () => {
   const root = path.join(__dirname,'..');
@@ -64,6 +65,31 @@ test('an upgrade keeps the current and previous releases and prunes older ones b
   assert.ok(fs.existsSync(previous),'a repeated install keeps the release running hosts may still use');
   control('removeCore');
   assert.deepEqual(fs.readdirSync(releases).sort(),['1.2.0-cccccccccccccccc','escape.txt']);
+});
+
+test('a second upgrade keeps a running Windows bridge until its host exits',
+  {skip:process.platform !== 'win32',timeout:35000},async t => {
+    const {temp,control} = sandbox(t);
+    control('installCore');
+    const old = path.join(temp,'releases','1.3.0-aaaaaaaaaaaaaaaa');
+    const script = path.join(old,'claude','server','mcp_server.cjs');
+    fs.mkdirSync(path.dirname(script),{recursive:true});
+    fs.writeFileSync(script,"process.on('message',()=>process.exit(0)); process.send('ready');");
+    fs.writeFileSync(path.join(old,'overview.cjs'),'still needed');
+    const child = fork(script,[],{execArgv:[],windowsHide:true});
+    const exited = once(child,'exit');
+    try {
+      const [message] = await once(child,'message',{signal:AbortSignal.timeout(5000)});
+      assert.equal(message,'ready');
+      control('installCore');
+      assert.equal(fs.readFileSync(path.join(old,'overview.cjs'),'utf8'),'still needed');
+      assert.ok(fs.existsSync(script));
+    } finally {
+      if (child.connected) child.send('stop');
+      await exited;
+    }
+    control('installCore');
+    assert.ok(!fs.existsSync(old));
 });
 
 test('removal finishes leftovers even after an earlier attempt already deleted the install record', t => {
