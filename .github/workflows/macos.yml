@@ -17,11 +17,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version: ${{ matrix.runner == 'macos-15' && '26' || '22' }}
       - name: Build and check the universal native widget
         id: build
@@ -44,6 +45,10 @@ jobs:
         run: |
           npm install --global @openai/codex@0.177.4
           node macos/install-smoke.cjs
+      - name: Install the build-only image encoder
+        if: matrix.runner == 'macos-15'
+        working-directory: vscode-observer
+        run: npm install --include=dev --no-save --package-lock=false --no-audit --no-fund
       - name: Package the macOS download
         if: matrix.runner == 'macos-15'
         run: |
@@ -52,7 +57,7 @@ jobs:
           test -n "$version"
           mkdir -p "$RUNNER_TEMP/mac-release" "$RUNNER_TEMP/mac-dist"
           archive="$RUNNER_TEMP/mac-dist/jimi-observer-macos-universal-$version.zip"
-          git archive --format=tar --prefix=jimi-observer/ HEAD | tar -x -C "$RUNNER_TEMP/mac-release" -f -
+          node scripts/stage-desktop.cjs macos "$RUNNER_TEMP/mac-release/jimi-observer" --compact
           mkdir -p "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin"
           install -m 755 macos/bin/JimiWidget "$RUNNER_TEMP/mac-release/jimi-observer/macos/bin/"
           ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/mac-release/jimi-observer" "$archive"
@@ -62,13 +67,14 @@ jobs:
           test -f '对白改稿/三角色台词总表.xlsx'
           test -x macos/install.command
           test -x macos/bin/JimiWidget
-          node macos/install-smoke.cjs
+          python3 -B -X utf8 对白改稿/sync.py --check
+          node "$GITHUB_WORKSPACE/macos/install-smoke.cjs" "$PWD"
           cd "$RUNNER_TEMP/mac-dist"
           shasum -a 256 "$(basename "$archive")" > SHA256SUMS.txt
           { echo "Commit: $GITHUB_SHA"; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Save tested archive
         if: matrix.runner == 'macos-15'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-universal-release
           path: ${{ runner.temp }}/mac-dist/

@@ -7,7 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
 if (process.platform !== 'darwin') throw new Error('This check requires a Mac');
-const root = path.join(__dirname,'..');
+// The downloadable archive excludes test scripts. Exercise its extracted files
+// from this checkout, with the same isolated host profiles as the source test.
+const root = process.argv[2] ? fs.realpathSync(process.argv[2]) : path.join(__dirname,'..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(),'jimi mac smoke '));
 const env = {...process.env,
   JIMI_OBSERVER_HOME:path.join(temp,'core'), CODEX_HOME:path.join(temp,'codex'),

@@ -26,11 +26,12 @@ jobs:
       PYTHONUTF8: '1'
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version: ${{ matrix.node }}
       # PowerShell passes the globs through unchanged and node --test expands them.
       - name: Run project tests, including the Windows-only ones
@@ -56,6 +57,13 @@ jobs:
       - name: Run the Python tests
         if: matrix.python
         run: python -B -X utf8 -m pytest -q 对白改稿/test_sync.py claude-observer/tests/feedback_test.py claude-observer/tests/quota_widget_test.py
+      - name: Install the build-only image encoder and build the VSIX
+        if: matrix.node == '22'
+        working-directory: vscode-observer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm.cmd install --include=dev --no-save --package-lock=false --no-audit --no-fund
+          npm.cmd run package
       - name: Package the Windows download
         if: matrix.node == '22'
         run: |
@@ -67,10 +75,19 @@ jobs:
           $unpacked = Join-Path $env:RUNNER_TEMP 'windows-unpacked'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $archive = Join-Path $dist "jimi-observer-windows-$version.zip"
-          # Build with the same image encoder as the VSIX. No npm packages are shipped.
-          npm install --prefix vscode-observer --no-save --package-lock=false --no-audit --no-fund
+          $ext = Get-Content -Raw -LiteralPath vscode-observer/package.json | ConvertFrom-Json
+          $vsix = Join-Path $dist "jimi-companion-$($ext.version).vsix"
+          Copy-Item -LiteralPath vscode-observer/jimi-companion.vsix -Destination $vsix
+          $zip = [IO.Compression.ZipFile]::OpenRead($vsix)
+          try {
+            foreach ($entry in 'extension/package.json', 'extension/src/extension.cjs', 'extension/native/widget/VSCodeHost.ps1', 'extension/native/macos/Companion.swift') {
+              if (-not $zip.GetEntry($entry)) { throw "missing $entry" }
+            }
+            if ($zip.Entries.FullName -match '(^|/)node_modules/') { throw 'Build dependencies in VSIX' }
+          } finally { $zip.Dispose() }
+          # Both downloads share the same image encoder. No npm packages are shipped.
           $stage = Join-Path $env:RUNNER_TEMP 'jimi-stage/jimi-observer'
-          node scripts/stage-windows.cjs $stage --compact
+          node scripts/stage-desktop.cjs windows $stage --compact
           [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,'Optimal',$true,[Text.Encoding]::UTF8)
           Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
           $root = Join-Path $unpacked 'jimi-observer'
@@ -80,13 +97,14 @@ jobs:
           # cmd.exe needs CRLF in batch files with labels; .gitattributes provides it.
           if (-not ([IO.File]::ReadAllText((Join-Path $root '一键同步台词.bat')).Contains("`r`n"))) { throw 'batch files lost CRLF line endings' }
           python -B -X utf8 (Join-Path $root '对白改稿/sync.py') --check
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
           $sums = Join-Path $dist 'SHA256SUMS.txt'
-          Set-Content -LiteralPath $sums -Encoding utf8NoBOM -Value "$hash  $(Split-Path -Leaf $archive)"
+          Get-FileHash -Algorithm SHA256 -LiteralPath $archive,$vsix | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          } | Set-Content -LiteralPath $sums -Encoding utf8NoBOM
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @("Commit: $env:GITHUB_SHA", '```', (Get-Content -LiteralPath $sums), '```')
       - name: Save the packaged archive
         if: matrix.node == '22'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release
           path: ${{ runner.temp }}/windows-dist/
